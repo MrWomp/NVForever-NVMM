@@ -3684,10 +3684,19 @@ impl App {
         self.drop_gone_plugins();
         self.mod_rows = load_mod_rows(&home);
         let listed = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
+        // Names match folders ignoring ASCII case, as the layer logic in `mod_content_layers`
+        // does; a plain path join would miss `+Config` for a real `config` folder on Linux.
+        let folder_exists = |name: &str| {
+            std::fs::read_dir(home.mods())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && e.path().is_dir())
+        };
         for row in fnv_install::mod_order::read_mod_order(&listed) {
             if !row.separator
                 && fnv_install::plugins::not_a_mod_folder(&row.name)
-                && home.mods().join(&row.name).is_dir()
+                && folder_exists(&row.name)
                 && self.not_mods_logged.insert(row.name.to_ascii_lowercase())
             {
                 self.log_mod(&format!("left {} out of the mod list: a folder the game writes or an asset folder, not a mod", row.name));
