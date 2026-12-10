@@ -3685,7 +3685,11 @@ impl App {
         self.mod_rows = load_mod_rows(&home);
         let listed = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
         for row in fnv_install::mod_order::read_mod_order(&listed) {
-            if !row.separator && fnv_install::plugins::not_a_mod_folder(&row.name) && self.not_mods_logged.insert(row.name.to_ascii_lowercase()) {
+            if !row.separator
+                && fnv_install::plugins::not_a_mod_folder(&row.name)
+                && home.mods().join(&row.name).is_dir()
+                && self.not_mods_logged.insert(row.name.to_ascii_lowercase())
+            {
                 self.log_mod(&format!("left {} out of the mod list: a folder the game writes or an asset folder, not a mod", row.name));
             }
         }
