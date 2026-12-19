@@ -7,6 +7,16 @@ Bethesda content and contains no Bethesda or Gamebryo code.
 NVForever is not affiliated with or endorsed by Bethesda Softworks, ZeniMax Media,
 Microsoft or Obsidian Entertainment. See [LEGAL.md](LEGAL.md).
 
+> **About this fork.** This is MrWomp's working fork of
+> [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), kept for the
+> launcher's mod manager work (the Mods page, Code Mods, the Profiler channel) before it goes
+> upstream. Everything below is upstream's README. For testers and contributors:
+> **live status** is [upstream issue #8250](https://github.com/LootJunkieAzza/NVForever/issues/8250),
+> the Mod Organizer 2 parity plan is
+> [#7235](https://github.com/LootJunkieAzza/NVForever/issues/7235), and
+> [docs/fork-status.md](docs/fork-status.md) explains how this fork is used. Report problems
+> on the upstream repository's issues; Issues are off here.
+
 ## Getting started
 
 1. Own and install *Fallout: New Vegas* (base game; DLC optional).
