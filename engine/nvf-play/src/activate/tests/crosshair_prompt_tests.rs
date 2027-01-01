@@ -5,24 +5,6 @@ use crate::tiles::draw::{Look, Select, pieces};
 use fnv_script::vm::XVal;
 use fnv_ui::MemSource;
 
-fn query(a: &mut App, body: &str) -> XVal {
-    let mut script = a.world_mut().resource_mut::<ScriptState>();
-    let g = &mut script.rt.as_mut().unwrap().game;
-    let source = format!("Begin Function {{}}\n{body}\nEnd\n");
-    let compiled = fnv_script::compile::compile_runtime(
-        &source,
-        &g.data.table,
-        &fnv_game::game::GameEnv { g: &*g },
-    );
-    assert!(
-        compiled.errors().next().is_none(),
-        "physical-prompt-compile: {:?}",
-        compiled.diags
-    );
-    g.run_query(&source, Default::default())
-        .unwrap_or_else(|e| panic!("physical-prompt-source: {body}: {e}"))
-}
-
 fn prompt_scene() -> App {
     let mut a = scene(&[(CHEST_REF, 60.0)]);
     let mut script = ScriptState::over_no_plugins();
@@ -257,7 +239,7 @@ fn item_prompt_scene() -> App {
     // `RefTable` has private fields (its base-form index): no struct update from here.
     let mut refs = RefTable::default();
     refs.refs = sim.refs.refs.clone();
-    for (id, name, value) in [(COLA, "Nuka-Cola", 20), (MUG, "Coffee Mug", 1)] {
+    for (id, name, value) in [(COLA, "Fizz-Cola", 20), (MUG, "Coffee Mug", 1)] {
         let mut data = item(ItemKind::Misc);
         if let BaseData::Item(item) = &mut data {
             item.value = Some(value);
@@ -295,19 +277,6 @@ End)"#));
     app
 }
 
-fn set_ray_target(app: &mut App, old: Option<u32>, new: Option<u32>) {
-    let mut phys = app.world_mut().resource_mut::<PhysState>();
-    if let Some(old) = old {
-        phys.world.remove_ref(old);
-    }
-    if let Some(new) = new {
-        phys.world.add_ref(
-            &RefPose { form_id: new, position: [60.0, 0.0, 100.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            &[boxed(10.0)],
-        );
-    }
-}
-
 fn read_string(app: &mut App, path: &str) -> XVal {
     query(app, &format!(r#"SetFunctionValue (GetUIString "{path}")"#))
 }
@@ -329,8 +298,10 @@ fn hud_snapshot(app: &mut App, tiled: bool, stats: Option<(&str, &str, bool)>) {
         xp_level_up: String::new(),
         needs: Default::default(),
         sneak: None,
+        sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Frame {
             prompt: stats.map(|(value, weight, item)| Prompt {
                 name: "Fixture".into(), value: value.into(), weight: weight.into(),
@@ -426,6 +397,34 @@ fn crosshair_prompt_suppression_retains_both_strings_with_eager_and_deferred_hud
             assert_eq!(target(&app), None);
             assert!(!crate::tiles::settle_hud_for_test(app.world_mut(), eager));
             assert_hud_figures(&mut app, "prior value", "prior weight");
+        }
+    }
+}
+
+#[test]
+fn eager_and_deferred_hud_writers_hide_and_restore_the_same_target_prompt() {
+    use crate::codemod_hooks::ControlConsumeState;
+
+    let visibility = format!(r#"SetFunctionValue (GetUIFloat "{VALUE}/visible")"#);
+    for eager in [false, true] {
+        let mut app = item_prompt_scene();
+        app.init_resource::<ControlConsumeState>();
+        hud_snapshot(&mut app, eager, None);
+        set_ray_target(&mut app, None, Some(COLA));
+        app.update();
+
+        // Exercise the writers directly. The draw test covers holds added after the snapshot.
+        for (held, expected) in [(false, 1.0), (true, 0.0), (false, 1.0)] {
+            let mut controls = app.world_mut().resource_mut::<ControlConsumeState>();
+            if held {
+                assert!(controls.consume_control("sample", "prompt"));
+            } else {
+                controls.clear_prompt();
+            }
+            crate::tiles::settle_hud_for_test(app.world_mut(), eager);
+            // Reading the tile also flushes a deferred write.
+            assert_eq!(query(&mut app, &visibility), XVal::Num(expected), "eager={eager}, held={held}");
+            assert_eq!(target(&app), Some((COLA, Source::Collision)));
         }
     }
 }

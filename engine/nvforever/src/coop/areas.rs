@@ -13,8 +13,13 @@
 //!   host's actors there where the host's AI has them (`Residents::simulated_undrawn`,
 //!   sent on the actor stream as the drawn ones are, `share_npcs`).
 //!
-//! A guest in the host's drawn cells adds nothing. Doors and fast travel move only the
-//! one who uses them; a script moving the host's player takes everyone (`leash`).
+//! - **Arriving**: a guest that comes to such a place through a load door or by travelling
+//!   finds its people where their packages have them, as the host's own arrival does
+//!   (`Residents::guest_arrives`, #9464).
+//!
+//! A guest near the edge of the host's drawn cells can see into undrawn cells.
+//! Doors and fast travel move only the one who uses them. A script moving the
+//! host's player takes everyone (`leash`).
 
 use super::*;
 use fnv_nav::Space;
@@ -32,9 +37,18 @@ const LOG_EVERY: f32 = 10.0;
 pub(super) struct Areas {
     /// Each guest away from the host: its place and centre cell (exterior grid).
     last: Vec<(u8, Place, (i32, i32))>,
+    /// Where every guest was at the last frame, near the host or away ([`came_by_travel`]).
+    was: std::collections::BTreeMap<u8, (Place, (i32, i32))>,
     last_log: f32,
     frames: u32,
     frame_secs: f32,
+    /// Seconds since the last cost line in the poses of the residents the AI moves, in the
+    /// whole of `share_npcs` (those included) and in the far fights.
+    pub(super) poses_secs: f64,
+    pub(super) share_secs: f64,
+    pub(super) far_secs: f64,
+    /// `Residents::ai_seconds` at the last cost line.
+    ai_secs: f64,
 }
 
 /// The host's side, each frame: the guests' surroundings join what it simulates.
@@ -43,7 +57,7 @@ pub(super) fn coop_areas(
     time: Res<Time>,
     mut coop: ResMut<Coop>,
     mut streamer: ResMut<Streamer>,
-    (mut script, residents, world, loc): (Option<ResMut<nvf_play::script::ScriptState>>, Option<Res<Residents>>, Option<Res<WorldData>>, Option<Res<Location>>),
+    (mut script, mut residents, world, loc): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<Residents>>, Option<Res<WorldData>>, Option<Res<Location>>),
 ) {
     let coop = &mut *coop;
     let hosting = coop.link.as_ref().is_some_and(|l| l.is_host());
@@ -52,15 +66,20 @@ pub(super) fn coop_areas(
         if !streamer.coop_areas.is_empty() {
             streamer.coop_areas.clear();
         }
+        coop.areas.was.clear();
         return;
     };
     let here = place_of(&loc);
     let mut areas = Vec::new();
+    let mut edges = Vec::new();
     let mut now_list = Vec::new();
     let mut cells = BTreeSet::new();
+    let mut was = std::collections::BTreeMap::new();
+    let mut came = Vec::new();
     for (&id, p) in coop.peers.iter().filter(|(_, p)| !p.lost) {
         let Some((_, s)) = p.samples.back() else { continue };
         let centre = fnv_world::cell_of(s.feet[0], s.feet[1]);
+        was.insert(id, (s.place, centre));
         match s.place {
             Place::Interior(c) => {
                 if here == s.place {
@@ -71,24 +90,35 @@ pub(super) fn coop_areas(
             }
             Place::Exterior(w) => {
                 let same_world = here == s.place && w == world.world && streamer.interior.is_none();
-                // In the host's drawn cells: simulated there already.
-                if same_world && streamer.loaded.contains_key(&centre) {
-                    continue;
-                }
-                let around: BTreeSet<_> = exterior_cells_within_reach(s.feet, super::replication::REACH)
-                    .into_iter()
-                    .filter(|c| !same_world || !streamer.loaded.contains_key(c))
-                    .collect();
+                // Even a guest standing in a drawn cell can see across its edge.
+                let drawn = same_world && streamer.loaded.contains_key(&centre);
+                let around = undrawn_cells(s.feet, drawn, |c| same_world && streamer.loaded.contains_key(c));
                 if around.is_empty() {
                     continue;
                 }
-                areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
+                let area = fnv_ai::LoadedArea { space: Space::World(w), cells: around };
+                if drawn {
+                    edges.push(area);
+                    continue;
+                }
+                areas.push(area);
                 if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
             }
         }
+        if came_by_travel(coop.areas.was.get(&id).copied(), (s.place, centre)) {
+            came.push(areas.len() - 1);
+        }
         now_list.push((id, s.place, centre));
+    }
+    coop.areas.was = was;
+    append_edges(&mut areas, edges);
+    if let (Some(res), false) = (residents.as_deref_mut(), came.is_empty()) {
+        let others: Vec<_> = areas.iter().enumerate().filter(|(i, _)| !came.contains(i)).map(|(_, a)| a.clone()).collect();
+        for &i in &came {
+            res.guest_arrives(now_list[i].0, areas[i].clone(), others.clone());
+        }
     }
     if now_list != coop.areas.last {
         for (id, place, centre) in &now_list {
@@ -131,10 +161,39 @@ pub(super) fn coop_areas(
             if per.is_empty() { "" } else { "; " },
             per.join("; ")
         );
+        // What of it these actors cost, for a before and after (#9598).
+        let ms = |s: f64| 1000.0 * s / f64::from(a.frames.max(1));
+        let ai = residents.as_deref().map_or(0.0, |r| r.ai_seconds);
+        info!(
+            "co-op cost: per frame: residents' AI {:.3} ms, their poses {:.3} ms, NPC states {:.3} ms (poses included), far fights {:.3} ms; {} actors simulated undrawn",
+            ms((ai - a.ai_secs).max(0.0)),
+            ms(a.poses_secs),
+            ms(a.share_secs),
+            ms(a.far_secs),
+            undrawn.len()
+        );
+        (a.ai_secs, a.poses_secs, a.share_secs, a.far_secs) = (ai, 0.0, 0.0, 0.0);
         a.last_log = now;
         a.frames = 0;
         a.frame_secs = 0.0;
     }
+}
+
+fn undrawn_cells(feet: [f32; 3], drawn: bool, loaded: impl Fn(&(i32, i32)) -> bool) -> BTreeSet<(i32, i32)> {
+    let reach = if drawn { super::HIDE_REACH } else { super::replication::REACH };
+    exterior_cells_within_reach(feet, reach).into_iter().filter(|c| !loaded(c)).collect()
+}
+
+// The log zips the away guests with the prefix of this list.
+fn append_edges(areas: &mut Vec<fnv_ai::LoadedArea>, edges: Vec<fnv_ai::LoadedArea>) {
+    areas.extend(edges);
+}
+
+/// Whether a guest now at `now` came there through a load door or by travelling (or has just
+/// joined, `was` none), not on foot: another interior or worldspace, or farther off than the
+/// cells around it reached.
+fn came_by_travel(was: Option<(Place, (i32, i32))>, now: (Place, (i32, i32))) -> bool {
+    was.is_none_or(|(place, c)| place != now.0 || (matches!(place, Place::Exterior(_)) && ((c.0 - now.1.0).abs() > AROUND || (c.1 - now.1.1).abs() > AROUND)))
 }
 
 /// Exterior grid cells around `feet` whose nearest horizontal point lies within `reach`
@@ -193,6 +252,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_edge_area_does_not_take_an_away_guests_count() {
+        let feet = [fnv_world::CELL_SIZE - 1.0, 0.0, 0.0];
+        let cells = undrawn_cells(feet, true, |c| *c == (0, 0));
+        assert!(cells.contains(&(1, 0)) && !cells.contains(&(0, 0)) && !cells.contains(&(2, 0)));
+        let edge = fnv_ai::LoadedArea { space: Space::World(8), cells };
+        let mut areas = vec![fnv_ai::LoadedArea { space: Space::Interior(9), cells: Default::default() }];
+        append_edges(&mut areas, vec![edge]);
+        assert_eq!(areas[0].space, Space::Interior(9));
+        assert_eq!(areas[1].space, Space::World(8));
+    }
+
+    #[test]
     fn guest_at_cell_center_includes_only_25_cells_within_reach() {
         let half = fnv_world::CELL_SIZE * 0.5;
         let cells = exterior_cells_within_reach([half, half, 0.0], replication::REACH);
@@ -241,6 +312,18 @@ mod tests {
         assert!(!ne.contains(&(-2, -2)));
         assert!(!ne.contains(&(-2, 2)));
         assert!(!ne.contains(&(2, -2)));
+    }
+
+    #[test]
+    fn a_guest_arrives_by_door_or_travel_and_not_on_foot() {
+        let out = |x, y| (Place::Exterior(1), (x, y));
+        let room = |c, x| (Place::Interior(c), (x, 0));
+        assert!(came_by_travel(None, out(0, 0)), "joined there");
+        assert!(came_by_travel(Some(room(5, 0)), out(0, 0)), "out of a house");
+        assert!(came_by_travel(Some(room(5, 0)), room(6, 0)), "a door between interiors");
+        assert!(came_by_travel(Some(out(0, 0)), out(0, 4)), "a fast travel");
+        assert!(!came_by_travel(Some(out(0, 0)), out(1, 1)), "on foot");
+        assert!(!came_by_travel(Some(room(5, 0)), room(5, 9)), "across a big room");
     }
 
     #[test]

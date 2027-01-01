@@ -30,6 +30,7 @@ macro_rules! eprintln {
 }
 
 pub mod home_location;
+pub mod home_lock;
 pub mod mo2;
 pub mod mod_order;
 pub mod mod_tags;
@@ -171,8 +172,9 @@ pub struct EngineHome {
     /// damage a stable save, and never mixes its cache formats with a stable build's (every
     /// nightly is the same version to Cargo). The INI, `plugins.txt`, mods and logs stay
     /// shared. Set from the build ([`nvf_build::channel`]); [`EngineHome::for_channel`]
-    /// gives the other channel's view.
-    nightly: bool,
+    /// gives the other channel's view. The profiler channel is kept apart the same way, in
+    /// `saves/Profiler` and `<cache_root>/profiler` [design: #8602].
+    channel: nvf_build::Channel,
 }
 
 /// The nightly channel's folder in `saves` (docs/design/nightly-channel.md §6).
@@ -180,15 +182,16 @@ pub const NIGHTLY_SAVES: &str = "Nightly";
 /// The nightly channel's folder in the cache.
 pub const NIGHTLY_CACHE: &str = "nightly";
 
-fn this_build_is_nightly() -> bool {
-    nvf_build::channel() == nvf_build::Channel::Nightly
-}
+/// The profiler channel's folder in `saves` [design: #8602].
+pub const PROFILER_SAVES: &str = "Profiler";
+/// The profiler channel's folder in the cache [design: #8602].
+pub const PROFILER_CACHE: &str = "profiler";
 
 /// The per-user local data directory (`directories` crate): Windows
 /// `%LOCALAPPDATA%\NVForever` (the Local AppData known folder), macOS
 /// `~/Library/Application Support/NVForever`, other Unix `$XDG_DATA_HOME/nvforever` or
 /// `~/.local/share/nvforever`. The home of earlier builds on Windows.
-pub(crate) fn local_data_dir() -> Option<PathBuf> {
+pub fn local_data_dir() -> Option<PathBuf> {
     let name = if cfg!(any(windows, target_os = "macos")) { "NVForever" } else { "nvforever" };
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
@@ -213,7 +216,7 @@ impl EngineHome {
             Some(l) if cfg!(windows) && choice.source == home_location::HomeSource::Default => l.join("cache"),
             _ => choice.root.join("cache"),
         };
-        Some(EngineHome { root: choice.root, cache_root, nightly: this_build_is_nightly() })
+        Some(EngineHome { root: choice.root, cache_root, channel: nvf_build::channel() })
     }
 
     /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when the home is
@@ -225,24 +228,29 @@ impl EngineHome {
             return None;
         }
         // Earlier builds were all stable: their saves are stable saves.
-        local_data_dir().map(|d| EngineHome::new(d).for_channel(false))
+        local_data_dir().map(|d| EngineHome::new(d).for_channel(nvf_build::Channel::Stable))
     }
 
     /// A home with everything under `root` (tests, `--home`, `NVFOREVER_HOME`).
     pub fn new(root: impl Into<PathBuf>) -> EngineHome {
         let root = root.into();
-        EngineHome { cache_root: root.join("cache"), root, nightly: this_build_is_nightly() }
+        EngineHome { cache_root: root.join("cache"), root, channel: nvf_build::channel() }
     }
 
     /// This home as the given channel sees it: the stable launcher copies saves into the
     /// nightly's folder and removes the nightly's cache through it.
-    pub fn for_channel(&self, nightly: bool) -> EngineHome {
-        EngineHome { nightly, ..self.clone() }
+    pub fn for_channel(&self, channel: nvf_build::Channel) -> EngineHome {
+        EngineHome { channel, ..self.clone() }
+    }
+
+    /// The channel whose view of the home this is.
+    pub fn channel(&self) -> nvf_build::Channel {
+        self.channel
     }
 
     /// Whether this is the nightly channel's view of the home.
     pub fn is_nightly(&self) -> bool {
-        self.nightly
+        self.channel == nvf_build::Channel::Nightly
     }
 
     /// `NVForever.ini` in the home. When there is no file of exactly that name but one
@@ -252,14 +260,14 @@ impl EngineHome {
     pub fn config_file(&self) -> PathBuf {
         child_ci(&self.root, CONFIG_FILE).unwrap_or_else(|| self.root.join(CONFIG_FILE))
     }
-    /// The saves: `<home>/saves`, or `<home>/saves/Nightly` on the nightly channel. A stable
+    /// The saves: `<home>/saves`, `<home>/saves/Nightly` on the nightly channel, `<home>/saves/Profiler` on the profiler channel. A stable
     /// build never lists the nightly's (save lists read the folder's files, not its folders).
     pub fn saves(&self) -> PathBuf {
         let saves = self.root.join("saves");
-        if self.nightly {
-            saves.join(NIGHTLY_SAVES)
-        } else {
-            saves
+        match self.channel {
+            nvf_build::Channel::Stable => saves,
+            nvf_build::Channel::Nightly => saves.join(NIGHTLY_SAVES),
+            nvf_build::Channel::Profiler => saves.join(PROFILER_SAVES),
         }
     }
     pub fn logs(&self) -> PathBuf {
@@ -269,18 +277,61 @@ impl EngineHome {
     pub fn screenshots(&self) -> PathBuf {
         self.root.join("screenshots")
     }
-    /// The cache: [`EngineHome::cache_root`], or its `nightly` folder on the nightly channel.
+    /// The cache: [`EngineHome::cache_root`], or its `nightly` / `profiler` folder on those channels.
     pub fn cache(&self) -> PathBuf {
-        if self.nightly {
-            self.cache_root.join(NIGHTLY_CACHE)
-        } else {
-            self.cache_root.clone()
+        match self.channel {
+            nvf_build::Channel::Stable => self.cache_root.clone(),
+            nvf_build::Channel::Nightly => self.cache_root.join(NIGHTLY_CACHE),
+            nvf_build::Channel::Profiler => self.cache_root.join(PROFILER_CACHE),
         }
     }
     /// NVForever's own mod folder (plugins/archives/loose files layered over the
     /// read-only game Data). Mods are never installed into the game's Data folder.
     pub fn mods(&self) -> PathBuf {
         self.root.join("mods")
+    }
+    /// NVForever's overwrite folder: layered above all enabled mods and used as the
+    /// write root for runtime mod-generated files (created lazily on first write;
+    /// maintainer decision on #7235, 2026-12-29).
+    pub fn overwrite(&self) -> PathBuf {
+        self.root.join("overwrite")
+    }
+    /// Resolves `<home>/profiles/<name>` after validating that `name` is a single plain
+    /// folder segment (no path separators, drive prefixes, `.`, or `..`) and that an
+    /// existing target stays inside `<home>/profiles` after symlink resolution.
+    pub fn launcher_profile_dir(&self, name: &str) -> Result<PathBuf, InstallError> {
+        if name.is_empty()
+            || name.trim() != name
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(InstallError::Config(format!("invalid profile name: {name:?}")));
+        }
+        let mut comps = Path::new(name).components();
+        if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return Err(InstallError::Config(format!("invalid profile name: {name:?}")));
+        }
+        let profiles = self.root.join("profiles");
+        if std::fs::symlink_metadata(&profiles).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(InstallError::Config(format!(
+                "profiles folder {} must not be a symlink",
+                profiles.display()
+            )));
+        }
+        let dir = profiles.join(name);
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            let base = std::fs::canonicalize(&profiles).map_err(|e| InstallError::Io(profiles.clone(), e))?;
+            let resolved = std::fs::canonicalize(&dir).map_err(|e| InstallError::Io(dir.clone(), e))?;
+            if !is_within(&resolved, &base) || resolved == base {
+                return Err(InstallError::Config(format!(
+                    "profile folder {} leaves {}",
+                    dir.display(),
+                    profiles.display()
+                )));
+            }
+        }
+        Ok(dir)
     }
 
     pub fn subdirs(&self) -> [PathBuf; 4] {
@@ -377,8 +428,42 @@ pub fn first_unused(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .expect("a free number")
 }
 
+/// The files a program runs as, for the separation checks: always `exe` itself, and the
+/// AppImage file too when `exe` lies inside the AppImage's tree (the runtime sets `APPDIR` to
+/// that tree and `APPIMAGE` to the file, docs/design/linux-appimage.md). A check is only ever
+/// added, never dropped: a stray `APPDIR` or `APPIMAGE` (inherited from another AppImage, or
+/// set by hand) cannot hide the program itself. `APPIMAGE` counts only when it is absolute and
+/// a regular file, and `APPDIR` is compared in its resolved form, since the runtime builds it
+/// from `TMPDIR` as given while `current_exe()` is resolved [documented: type2-runtime
+/// runtime.c @20251108]. So an AppImage kept inside the game folder is refused as an
+/// unpacked release there is (#6630).
+pub fn running_files(exe: &Path, appdir: Option<&Path>, appimage: Option<&Path>) -> Vec<PathBuf> {
+    let mut files = vec![exe.to_path_buf()];
+    if let (Some(dir), Some(file)) = (appdir, appimage) {
+        let inside = !dir.as_os_str().is_empty() && std::fs::canonicalize(dir).is_ok_and(|d| exe.starts_with(&d));
+        if inside && file.is_absolute() && file.is_file() {
+            files.push(file.to_path_buf());
+            if let Ok(resolved) = std::fs::canonicalize(file) {
+                if resolved != file {
+                    files.push(resolved);
+                }
+            }
+        }
+    }
+    files
+}
+
+/// [`running_files`] for this process: its own program, and the AppImage file it was started
+/// from (the runtime's `APPDIR` and `APPIMAGE`). Empty when the program's path is unknown.
+pub fn running_exes() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let (dir, file) = (std::env::var_os("APPDIR").map(PathBuf::from), std::env::var_os("APPIMAGE").map(PathBuf::from));
+    running_files(&exe, dir.as_deref(), file.as_deref())
+}
+
 /// All the ways the two installs could interact. Empty = cleanly separated.
-pub fn check_separation(home: &EngineHome, game: &GameInstall, exe: Option<&Path>) -> Vec<Violation> {
+/// `exes` are the files NVForever runs as ([`running_exes`]): none of them may lie in the game.
+pub fn check_separation(home: &EngineHome, game: &GameInstall, exes: &[PathBuf]) -> Vec<Violation> {
     let mut v = Vec::new();
     if is_within(&home.root, &game.root) {
         v.push(Violation(format!(
@@ -394,7 +479,7 @@ pub fn check_separation(home: &EngineHome, game: &GameInstall, exe: Option<&Path
             home.root.display()
         )));
     }
-    if let Some(e) = exe {
+    for e in exes {
         if is_within(e, &game.root) {
             v.push(Violation(format!(
                 "the NVForever executable {} is inside the game install; install it in its own folder",
@@ -578,16 +663,23 @@ impl Config {
 /// switched off, #1982). The caller has passed `path` through [`guard_write`].
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     use std::io::Write;
+    replace_whole(path, |f| f.write_all(bytes))
+}
+
+/// [`write_whole`] with the new file filled by `fill`. The file beside it goes again when
+/// that, the flush or the change of names fails.
+fn replace_whole(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), InstallError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     let io = |e| InstallError::Io(path.to_path_buf(), e);
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(bytes).map_err(io)?;
-        f.sync_all().map_err(io)?;
-    }
-    std::fs::rename(&tmp, path).map_err(io)
+    let mut f = std::fs::File::create(&tmp).map_err(io)?;
+    let filled = fill(&mut f).and_then(|()| f.sync_all());
+    drop(f);
+    filled.and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 /// The name of an INI line's `[section]`, if it is one.
@@ -662,8 +754,20 @@ pub fn after_first_start(text: &str) -> String {
 /// `text` with `key=value` in `[section]`: the first such line replaced, else the key added
 /// after the section's last line, else the section added at the end. Other lines are kept.
 pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
+    ini_set_all(text, section, &[(key, value)])
+}
+
+/// `text` with every `key=value` of `pairs` in `[section]`: what [`ini_set`] called for one
+/// after the other gives, in one pass over the file. The settings page writes some 860 rows at
+/// a time, and a pass for each copied the whole file as often (#2248). `text` itself when
+/// `pairs` is empty.
+pub fn ini_set_all<K: AsRef<str>, V: std::fmt::Display>(text: &str, section: &str, pairs: &[(K, V)]) -> String {
+    if pairs.is_empty() {
+        return text.to_string();
+    }
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    let entry = format!("{key}={value}");
+    // The first line of each key of the section, and the section's last line that is not empty.
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut in_section = false;
     let mut last_in_section: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
@@ -673,24 +777,42 @@ pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
                 last_in_section = Some(i);
             }
         } else if in_section {
-            if ini_pair(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                lines[i] = entry;
-                return lines.join("\n") + "\n";
+            if let Some((k, _)) = ini_pair(line) {
+                at.entry(k.to_ascii_lowercase()).or_insert(i);
             }
             if !line.trim().is_empty() {
                 last_in_section = Some(i);
             }
         }
     }
-    match last_in_section {
-        Some(i) => lines.insert(i + 1, entry),
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
+    // The keys the section lacks, in the order given; they are numbered on from the file's lines.
+    let mut added: Vec<String> = Vec::new();
+    for (key, value) in pairs {
+        let key = key.as_ref();
+        let entry = format!("{key}={value}");
+        match at.entry(key.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Occupied(e) => match e.get().checked_sub(lines.len()) {
+                Some(new) => added[new] = entry,
+                None => lines[*e.get()] = entry,
+            },
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(lines.len() + added.len());
+                added.push(entry);
             }
-            lines.push(format!("[{section}]"));
-            lines.push(entry);
         }
+    }
+    if !added.is_empty() {
+        let to = match last_in_section {
+            Some(i) => i + 1,
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.len()
+            }
+        };
+        lines.splice(to..to, added);
     }
     lines.join("\n") + "\n"
 }
@@ -779,8 +901,51 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
     i == o || i.starts_with(&(o + "/"))
 }
 
+/// Reads `<profile_dir>/archives.txt` in order, skipping blank and comment (`#` / `;`)
+/// lines and deduplicating case-insensitively (first occurrence wins). Returns `None` when
+/// the file is missing, unreadable, or holds no entries.
+pub fn read_launcher_profile_archives(profile_dir: &Path) -> Option<(Vec<String>, PathBuf)> {
+    let path = profile_dir.join("archives.txt");
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let base = std::fs::canonicalize(profile_dir).ok()?;
+        let resolved = std::fs::canonicalize(&path).ok()?;
+        if !is_within(&resolved, &base) {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    (!out.is_empty()).then_some((out, path))
+}
+
 #[cfg(test)]
 mod tests {
+    /// #10911: a write that fails half way (a full disk) leaves the old file and nothing beside it.
+    #[test]
+    fn a_write_that_fails_half_way_leaves_the_old_file() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("nvf-write-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        write_whole(&path, b"[Game]\nPath=x\n").unwrap();
+        let full = replace_whole(&path, |f| f.write_all(b"[Ga").and(Err(std::io::ErrorKind::StorageFull.into())));
+        assert!(full.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Game]\nPath=x\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the cut file beside it is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The smoke runner starts every game launch without a home of its own from the INI a
     /// fresh install gets (tools/smoke/smoke/player.py, #7903): its fixture is this, with an
     /// empty `Path=` the runner fills in.
@@ -829,6 +994,64 @@ mod tests {
         std::fs::write(dir.join("done"), b"").unwrap();
     }
 
+    /// The AppImage file is checked beside the program, never in its place (#6630).
+    #[test]
+    fn running_files_add_the_appimage_inside_its_tree() {
+        let t = tmp("running");
+        let dir = t.join(".mount_NVForeABC");
+        let exe = dir.join("usr/lib/nvforever/nvforever");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let file = t.join("NVForever-x86_64.AppImage");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let exe = std::fs::canonicalize(&exe).unwrap();
+        let file = std::fs::canonicalize(&file).unwrap();
+        assert_eq!(running_files(&exe, Some(&dir), Some(&file)), vec![exe.clone(), file.clone()]);
+        // Not under the tree (a tarball started from an AppImage's child), no APPDIR, an empty
+        // one, APPDIR elsewhere, APPIMAGE empty, relative or missing: the program only.
+        let other = Path::new("/opt/nvf/nvforever");
+        assert_eq!(running_files(other, Some(&dir), Some(&file)), vec![other.to_path_buf()]);
+        assert_eq!(running_files(&exe, None, Some(&file)), vec![exe.clone()]);
+        assert_eq!(running_files(&exe, Some(Path::new("")), Some(&file)), vec![exe.clone()]);
+        assert_eq!(running_files(&exe, Some(&t.join("elsewhere")), Some(&file)), vec![exe.clone()]);
+        assert_eq!(running_files(&exe, Some(&dir), Some(Path::new(""))), vec![exe.clone()]);
+        assert_eq!(running_files(&exe, Some(&dir), Some(Path::new("NVForever-x86_64.AppImage"))), vec![exe.clone()]);
+        assert_eq!(running_files(&exe, Some(&dir), Some(&t.join("gone.AppImage"))), vec![exe.clone()]);
+        // APPDIR="/" puts every program inside, yet the program itself is still checked.
+        assert!(running_files(&exe, Some(Path::new("/")), Some(&file)).contains(&exe));
+        #[cfg(unix)]
+        {
+            // APPDIR through a symlinked base (the runtime keeps TMPDIR as given), the program
+            // resolved: still inside.
+            let link = t.join("link");
+            std::os::unix::fs::symlink(&t, &link).unwrap();
+            assert_eq!(running_files(&exe, Some(&link.join(".mount_NVForeABC")), Some(&file)), vec![exe.clone(), file.clone()]);
+            // Symlink outside game folder -> AppImage inside game folder (and vice versa):
+            // both the raw path and its resolved target are returned for separation checks.
+            let game_dir = t.join("game");
+            let outside_dir = t.join("outside");
+            std::fs::create_dir_all(&game_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let inside_img = game_dir.join("NVForever-x86_64.AppImage");
+            let outside_link = outside_dir.join("NVForever-x86_64.AppImage");
+            std::fs::write(&inside_img, b"").unwrap();
+            std::os::unix::fs::symlink(&inside_img, &outside_link).unwrap();
+            assert_eq!(
+                running_files(&exe, Some(&dir), Some(&outside_link)),
+                vec![exe.clone(), outside_link.clone(), std::fs::canonicalize(&inside_img).unwrap()]
+            );
+            let outside_img = outside_dir.join("real.AppImage");
+            let inside_link = game_dir.join("link.AppImage");
+            std::fs::write(&outside_img, b"").unwrap();
+            std::os::unix::fs::symlink(&outside_img, &inside_link).unwrap();
+            assert_eq!(
+                running_files(&exe, Some(&dir), Some(&inside_link)),
+                vec![exe.clone(), inside_link.clone(), std::fs::canonicalize(&outside_img).unwrap()]
+            );
+        }
+        std::fs::remove_dir_all(&t).ok();
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvf-install-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -859,8 +1082,8 @@ mod tests {
         assert!(matches!(guard_write(&lo.join("plugins.txt"), None), Err(InstallError::WriteDenied { .. })));
         let root = tmp("loadorder");
         let g = fake_game(&root.join("game"));
-        assert_eq!(check_separation(&EngineHome::new(lo.clone()), &g, None).len(), 1);
-        assert_eq!(check_separation(&EngineHome::new(lo.join("NVForever")), &g, None).len(), 1);
+        assert_eq!(check_separation(&EngineHome::new(lo.clone()), &g, &[]).len(), 1);
+        assert_eq!(check_separation(&EngineHome::new(lo.join("NVForever")), &g, &[]).len(), 1);
         // NVForever's own folder beside it is fine.
         let own = lo.parent().unwrap().join("NVForever-guard-test");
         assert!(guard_write(&own.join("plugins.txt"), None).is_ok());
@@ -944,12 +1167,16 @@ mod tests {
         let t = tmp("sep");
         let g = fake_game(&t.join("FNV"));
         let ok = EngineHome::new(t.join("NVForever"));
-        assert!(check_separation(&ok, &g, Some(&t.join("NVForever-bin/nvforever.exe"))).is_empty());
+        assert!(check_separation(&ok, &g, &[t.join("NVForever-bin/nvforever.exe")]).is_empty());
         let inside = EngineHome::new(t.join("FNV").join("NVForever"));
-        assert_eq!(check_separation(&inside, &g, None).len(), 1);
+        assert_eq!(check_separation(&inside, &g, &[]).len(), 1);
         let around = EngineHome::new(t.clone());
-        assert_eq!(check_separation(&around, &g, None).len(), 1);
-        assert_eq!(check_separation(&ok, &g, Some(&t.join("FNV/nvforever.exe"))).len(), 1);
+        assert_eq!(check_separation(&around, &g, &[]).len(), 1);
+        assert_eq!(check_separation(&ok, &g, &[t.join("FNV/nvforever.exe")]).len(), 1);
+        // The program outside, the AppImage file it came from inside: one violation, and the
+        // home's own checks are not listed twice (#6630).
+        assert_eq!(check_separation(&ok, &g, &[t.join("NVForever-bin/nvforever"), t.join("FNV/NVForever-x86_64.AppImage")]).len(), 1);
+        assert_eq!(check_separation(&inside, &g, &[t.join("NVForever-bin/nvforever"), t.join("FNV/NVForever-x86_64.AppImage")]).len(), 2);
         std::fs::remove_dir_all(&t).ok();
     }
 
@@ -1078,6 +1305,71 @@ c=2
         assert!(ini_pairs(t, "None").is_empty());
     }
 
+    /// One key at a time, a pass over the file for each (as `ini_set` was written before #2248).
+    fn ini_set_one(text: &str, section: &str, key: &str, value: &str) -> String {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        let entry = format!("{key}={value}");
+        let mut in_section = false;
+        let mut last_in_section: Option<usize> = None;
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(s) = ini_section(line) {
+                in_section = s.eq_ignore_ascii_case(section);
+                if in_section {
+                    last_in_section = Some(i);
+                }
+            } else if in_section {
+                if ini_pair(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    lines[i] = entry;
+                    return lines.join("\n") + "\n";
+                }
+                if !line.trim().is_empty() {
+                    last_in_section = Some(i);
+                }
+            }
+        }
+        match last_in_section {
+            Some(i) => lines.insert(i + 1, entry),
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.push(entry);
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn many_keys_in_one_pass_are_the_same_as_one_after_the_other() {
+        let texts = [
+            "",
+            "\n",
+            "a=1",
+            "[Settings]",
+            "[Settings]\nA=1\nb = 2\n\n; a note\nA=again\n\n[Other]\na=other\n",
+            "first=0\r\n[SETTINGS]\r\na=1\r\n\r\n[Game]\r\nPath=x\r\n[Settings]\r\nc=3\r\n\r\n",
+            "[Game]\nPath=F:\\FNV\n\n\n",
+            "[Settings]\n\n\n[Other]\nb=2\nno pair\n",
+        ];
+        let sets: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("a", "5")],
+            &[("new", "1"), ("a", "2"), ("B", "3"), ("other", "4")],
+            &[("new", "1"), ("NEW", "2"), ("a", "3"), ("A", "4")],
+            &[("c", ""), ("d", "x=y"), ("b", " spaced ")],
+            &[("z", "1"), ("y", "2"), ("x", "3")],
+        ];
+        for text in texts {
+            for pairs in sets {
+                for section in ["Settings", "Game", "Absent"] {
+                    let one_by_one = pairs.iter().fold(text.to_string(), |t, (k, v)| ini_set_one(&t, section, k, v));
+                    assert_eq!(ini_set_all(text, section, pairs), one_by_one, "{pairs:?} in [{section}] of {text:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn ini_keeps_other_lines() {
         let text = "; mine\n[Display]\nW=1\n\n[game]\n; the folder\npath = C:\\Old\nOther=2\n";
@@ -1096,16 +1388,32 @@ c=2
     fn the_nightly_keeps_its_saves_and_cache_apart() {
         let home = EngineHome::new("/h");
         assert!(!home.is_nightly(), "tests build as stable");
-        let nightly = home.for_channel(true);
+        let nightly = home.for_channel(nvf_build::Channel::Nightly);
         assert_eq!(nightly.saves(), Path::new("/h/saves/Nightly"));
         assert_eq!(nightly.cache(), Path::new("/h/cache/nightly"));
         // Shared: the settings, mods and logs.
         assert_eq!(nightly.config_file(), home.config_file());
         assert_eq!(nightly.mods(), home.mods());
         assert_eq!(nightly.logs(), home.logs());
-        let stable = nightly.for_channel(false);
+        let stable = nightly.for_channel(nvf_build::Channel::Stable);
         assert_eq!(stable.saves(), Path::new("/h/saves"));
         assert_eq!(stable.cache(), Path::new("/h/cache"));
+    }
+
+    #[test]
+    fn the_profiler_keeps_its_saves_and_cache_apart() {
+        let home = EngineHome::new("/h");
+        let profiler = home.for_channel(nvf_build::Channel::Profiler);
+        assert_eq!(profiler.channel(), nvf_build::Channel::Profiler);
+        assert!(!profiler.is_nightly());
+        assert_eq!(profiler.saves(), Path::new("/h/saves/Profiler"));
+        assert_eq!(profiler.cache(), Path::new("/h/cache/profiler"));
+        assert_eq!(profiler.config_file(), home.config_file());
+        assert_eq!(profiler.mods(), home.mods());
+        assert_eq!(profiler.logs(), home.logs());
+        let nightly = profiler.for_channel(nvf_build::Channel::Nightly);
+        assert_eq!(nightly.saves(), Path::new("/h/saves/Nightly"));
+        assert_eq!(nightly.for_channel(nvf_build::Channel::Stable).saves(), Path::new("/h/saves"));
     }
 
     #[test]
@@ -1156,6 +1464,77 @@ c=2
         assert!(g.addon_masters().is_empty());
         std::fs::write(g.data.join("honesthearts.esm"), b"TES4").unwrap();
         assert_eq!(g.addon_masters(), ["HonestHearts.esm"]);
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn overwrite_path_sits_under_home_without_eager_create() {
+        let t = tmp("overwrite-path");
+        let home = EngineHome::new(t.clone());
+        assert_eq!(home.overwrite(), t.join("overwrite"));
+        home.create().unwrap();
+        assert!(!home.overwrite().exists(), "subdirs() should stay lazy for overwrite/");
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn launcher_profile_dir_rejects_traversal_and_symlink_escapes() {
+        let t = tmp("profile-dir");
+        let home = EngineHome::new(t.join("home"));
+        let profiles = home.root.join("profiles");
+        std::fs::create_dir_all(profiles.join("Default")).unwrap();
+        assert_eq!(home.launcher_profile_dir("Default").unwrap(), profiles.join("Default"));
+        assert_eq!(home.launcher_profile_dir("NotCreatedYet").unwrap(), profiles.join("NotCreatedYet"));
+
+        for bad in ["", " ", " Default", "Default ", ".", "..", "a/b", "a\\b", "C:foo", "a\0b"] {
+            assert!(home.launcher_profile_dir(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = t.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let escape = profiles.join("Escape");
+            std::os::unix::fs::symlink(&outside, &escape).unwrap();
+            assert!(home.launcher_profile_dir("Escape").is_err());
+
+            let linked_home = EngineHome::new(t.join("linked-home"));
+            std::fs::create_dir_all(&linked_home.root).unwrap();
+            std::os::unix::fs::symlink(&outside, linked_home.root.join("profiles")).unwrap();
+            assert!(linked_home.launcher_profile_dir("Default").is_err());
+        }
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn read_launcher_profile_archives_preserves_order_and_dedups_ci() {
+        let t = tmp("profile-archives");
+        std::fs::create_dir_all(&t).unwrap();
+        assert!(read_launcher_profile_archives(&t).is_none());
+
+        let file = t.join("archives.txt");
+        std::fs::write(&file, "  # comment\n; semicolon\n\n   \n").unwrap();
+        assert!(read_launcher_profile_archives(&t).is_none());
+
+        std::fs::write(
+            &file,
+            "\u{feff}Fallout - Textures.bsa\r\n# header\n; another\nModB.bsa\nmodb.BSA\nModA.bsa\n\n",
+        )
+        .unwrap();
+        let (list, from) = read_launcher_profile_archives(&t).expect("non-empty list");
+        assert_eq!(from, file);
+        assert_eq!(list, ["Fallout - Textures.bsa", "ModB.bsa", "ModA.bsa"]);
+
+        #[cfg(unix)]
+        {
+            let outside_dir = tmp("profile-archives-outside");
+            let outside_file = outside_dir.join("archives.txt");
+            std::fs::write(&outside_file, "Outside.bsa\n").unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &file).unwrap();
+            assert!(read_launcher_profile_archives(&t).is_none());
+            std::fs::remove_dir_all(&outside_dir).ok();
+        }
         std::fs::remove_dir_all(&t).ok();
     }
 }

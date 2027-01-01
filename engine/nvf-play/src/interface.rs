@@ -35,11 +35,7 @@ pub const MENU_BACKING: f32 = 0.75;
 /// item 2, "on top level with nothing in front"].
 pub const TOP_MENU_Z: i32 = 107;
 
-/// How dark the sheet behind those menus makes the world: the container and barter
-/// menus' 0.93 (`crate::menu::look`) [design: list 7 item 2, "the backgrounds need to be
-/// darker", the 0.75 of [`MENU_BACKING`] and the files' 32 of 255 let the world show
-/// through the text].
-pub const TOP_MENU_SHADE: f32 = 0.93;
+pub use nvf_ui::interface::TOP_MENU_SHADE;
 
 /// The sheet those menus spread over the whole screen, on their root node: nothing of the
 /// world or of the HUD's messages shows beside them either.
@@ -54,94 +50,9 @@ pub fn top_menu_backing() -> BackgroundColor {
 /// docs/spec-notes/repair.md §3].
 pub const BACKGROUND_FILL_ALPHA: f32 = 32.0 / 255.0;
 
-/// [`AMBER`] as 0 to 255 per channel: the default of both interface colours.
-pub const AMBER_RGB: [u8; 3] = [255, 182, 66];
-
-/// The colour the HUD and the menus are drawn in, and the one of the Pip-Boy's screens
-/// (`crate::ui_colour` sets them from the settings page), packed as `0xRRGGBB`. Global,
-/// not a resource: [`amber`] is called from drawing code that has no world at hand.
-static HUD_RGB: AtomicU32 = AtomicU32::new(pack(AMBER_RGB));
-static PIPBOY_RGB: AtomicU32 = AtomicU32::new(pack(AMBER_RGB));
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_COLOURS: std::cell::Cell<Option<([u8; 3], [u8; 3])>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Isolate authored palette changes from other test apps.
-/// Systems that consume the override must run on this thread.
-#[cfg(test)]
-pub(crate) fn colours_at(hud: [u8; 3], pipboy: [u8; 3]) -> impl Drop {
-    struct Restore(Option<([u8; 3], [u8; 3])>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_COLOURS.set(self.0);
-        }
-    }
-    Restore(TEST_COLOURS.replace(Some((hud, pipboy))))
-}
-
-const fn pack([r, g, b]: [u8; 3]) -> u32 {
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
-}
-
-fn unpack(v: u32) -> [u8; 3] {
-    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
-}
-
-/// The HUD's and the menus' colour.
-pub fn hud_rgb() -> [u8; 3] {
-    #[cfg(test)]
-    if let Some((hud, _)) = TEST_COLOURS.get() {
-        return hud;
-    }
-    unpack(HUD_RGB.load(Ordering::Relaxed))
-}
-
-pub fn set_hud_rgb(rgb: [u8; 3]) {
-    #[cfg(test)]
-    if let Some((_, pipboy)) = TEST_COLOURS.get() {
-        TEST_COLOURS.set(Some((rgb, pipboy)));
-        return;
-    }
-    HUD_RGB.store(pack(rgb), Ordering::Relaxed);
-}
-
-/// The Pip-Boy screens' colour.
-pub fn pipboy_rgb() -> [u8; 3] {
-    #[cfg(test)]
-    if let Some((_, pipboy)) = TEST_COLOURS.get() {
-        return pipboy;
-    }
-    unpack(PIPBOY_RGB.load(Ordering::Relaxed))
-}
-
-pub fn set_pipboy_rgb(rgb: [u8; 3]) {
-    #[cfg(test)]
-    if let Some((hud, _)) = TEST_COLOURS.get() {
-        TEST_COLOURS.set(Some((hud, rgb)));
-        return;
-    }
-    PIPBOY_RGB.store(pack(rgb), Ordering::Relaxed);
-}
-
-/// `rgb` at a brightness (0 to 255).
-pub fn tint(rgb: [u8; 3], brightness: f32) -> Color {
-    let b = brightness / 255.0;
-    Color::srgb(f32::from(rgb[0]) / 255.0 * b, f32::from(rgb[1]) / 255.0 * b, f32::from(rgb[2]) / 255.0 * b)
-}
-
-/// The interface's colour (the HUD's, [`hud_rgb`]) at a brightness (0 to 255, as the
-/// interface files give it).
-pub fn amber(brightness: f32) -> Color {
-    tint(hud_rgb(), brightness)
-}
-
-/// The Pip-Boy screens' colour ([`pipboy_rgb`]) at a brightness, as [`amber`].
-pub fn pipboy_amber(brightness: f32) -> Color {
-    tint(pipboy_rgb(), brightness)
-}
+pub use nvf_ui::interface::{amber, hud_rgb, pipboy_amber, pipboy_rgb, set_hud_rgb, set_pipboy_rgb, tint, AMBER_RGB};
+#[cfg(any(test, feature = "test-support"))]
+pub use nvf_ui::interface::colours_at;
 
 /// The HUD scale the settings page shows and `NVForever.ini` keeps (`hud-scale-v2`),
 /// as a factor (1 the original's size). Legacy `ui-scale` is migrated separately.
@@ -441,50 +352,12 @@ pub fn set_split_ui(factors: Option<(f32, f32)>, build: Option<&mut HudBuild>) -
     true
 }
 
-std::thread_local! {
-    /// The scale [`u`] applies on this thread when a scope set one ([`units_at`]); `None`
-    /// is the menus' scale ([`menu_scale`]).
-    static UNIT_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
-}
-
-/// While alive, [`u`] (and so [`at`], the text and picture helpers) on this thread draw
-/// at the scale it was made with; dropped, they go back to what they drew at before.
-/// Outside every scope they draw at the independent menus' scale ([`menu_scale`], at
-/// most 100%) [design: #2519]; the HUD's systems take [`hud_units`]. The screens drawn into a texture (the Pip-Boy's pages,
-/// the terminal's) take [`original_units`]: their texture keeps its size, the picture of
-/// it on the window is what scales.
-#[must_use]
-pub struct HudUnits(Option<f32>);
-
-impl Drop for HudUnits {
-    fn drop(&mut self) {
-        UNIT_SCALE.with(|c| c.set(self.0));
-    }
-}
+pub use nvf_ui::interface::{original_units, unit_scale, units_at, HudUnits};
 
 /// Draw at the UI scale until the returned guard is dropped ([`HudUnits`]). The HUD's
 /// systems take one (#1766); outside any scope the menus draw at [`menu_scale`].
 pub fn hud_units() -> HudUnits {
     units_at(ui_scale())
-}
-
-/// Draw at the original's size until the returned guard is dropped: for nodes laid out
-/// in a texture of their own (a canvas camera's target), whose `Vh` is the texture's
-/// height, not the window's [design: #1631, the picture of the canvas scales instead],
-/// and for what fills the view rather than being a menu (the credits' roll).
-pub fn original_units() -> HudUnits {
-    units_at(1.0)
-}
-
-/// [`hud_units`] at a given scale.
-pub fn units_at(scale: f32) -> HudUnits {
-    HudUnits(UNIT_SCALE.with(|c| c.replace(Some(scale))))
-}
-
-/// The scale [`u`] applies here and now: a scope's ([`units_at`]), else the menus'
-/// ([`menu_scale`]).
-pub fn unit_scale() -> f32 {
-    UNIT_SCALE.with(|c| c.get()).unwrap_or_else(menu_scale)
 }
 
 /// A length of the interface (960 units high) as a part of the view's height, times the
@@ -503,9 +376,33 @@ pub fn font_units(units: f32) -> FontSize {
 static VIEW_PX: AtomicU32 = AtomicU32::new(0);
 static VIEW_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static TEST_VIEW: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard drops, this thread has a view size of its own ([`view_px`]), which
+/// [`follow_view`] on this thread keeps: another test app's window does not make this one's
+/// menus draw again. The app's systems must run on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn view_at(px: f32, scale: f32) -> impl Drop {
+    struct Restore(Option<(f32, f32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_VIEW.set(self.0);
+        }
+    }
+    Restore(TEST_VIEW.replace(Some((px, scale))))
+}
+
 /// Keep the view's size for [`line`].
 pub fn follow_view(windows: Query<&Window, With<bevy::window::PrimaryWindow>>) {
     if let Ok(w) = windows.single() {
+        #[cfg(any(test, feature = "test-support"))]
+        if TEST_VIEW.get().is_some() {
+            TEST_VIEW.set(Some((w.physical_height() as f32, w.scale_factor().max(0.01))));
+            return;
+        }
         VIEW_PX.store((w.physical_height() as f32).to_bits(), Ordering::Relaxed);
         VIEW_SCALE.store(w.scale_factor().max(0.01).to_bits(), Ordering::Relaxed);
     }
@@ -517,7 +414,7 @@ pub fn follow_view(windows: Query<&Window, With<bevy::window::PrimaryWindow>>) {
 /// apart [observed: playtest screenshots, 2026-11-27]. With a whole width a line's two
 /// edges round alike wherever it stands.
 pub fn line(units: f32) -> Val {
-    let (h, sf) = (f32::from_bits(VIEW_PX.load(Ordering::Relaxed)), f32::from_bits(VIEW_SCALE.load(Ordering::Relaxed)));
+    let (h, sf) = view_px();
     if h <= 0.0 {
         return u(units);
     }
@@ -527,6 +424,10 @@ pub fn line(units: f32) -> Val {
 /// The view's height in physical pixels as [`follow_view`] last saw it (0 before), and its
 /// physical pixels to a logical one.
 pub fn view_px() -> (f32, f32) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(view) = TEST_VIEW.get() {
+        return view;
+    }
     (f32::from_bits(VIEW_PX.load(Ordering::Relaxed)), f32::from_bits(VIEW_SCALE.load(Ordering::Relaxed)))
 }
 
@@ -1075,11 +976,15 @@ pub(crate) fn own_texture_size(path: &str, data: &GameData, bc: bool) -> Option<
 /// same picture; modded bitmap fonts often ship `.fnt` + `.tex`/`.Tex` without a sibling
 /// `.dds` [design]. None, with a warning for a broken file, when there is none.
 pub fn font_tex(font: &Font, data: &GameData) -> Option<fnv_font::Tex> {
-    let path = font.tex_path();
-    match fnv_font::Tex::parse(&data.read(&path)?) {
+    page_tex(&font.tex_path(), &font.texture_path(), data)
+}
+
+/// [`font_tex`] for a page's `.tex` at `path`, its `.dds` at `dds`.
+fn page_tex(path: &str, dds: &str, data: &GameData) -> Option<fnv_font::Tex> {
+    match fnv_font::Tex::parse(&data.read(path)?) {
         Ok(t) => Some(t),
         Err(e) => {
-            if data.vfs.exists(&font.texture_path()) {
+            if data.vfs.exists(dds) {
                 warn!("interface: {path}: {e}; the .dds is drawn instead");
             } else {
                 warn!("interface: {path}: {e}");
@@ -1087,6 +992,51 @@ pub fn font_tex(font: &Font, data: &GameData) -> Option<fnv_font::Tex> {
             None
         }
     }
+}
+
+/// One page of a font's picture by its name in the font file, four bytes a texel: its
+/// `.tex`, else its `.dds`'s largest level decoded (docs/spec-notes/fonts.md §2.2, §2.4).
+pub fn font_page(name: &str, data: &GameData) -> Option<fnv_font::Tex> {
+    let dds = fnv_font::page_dds_path(name);
+    if let Some(t) = page_tex(&fnv_font::page_tex_path(name), &dds, data) {
+        return Some(t);
+    }
+    let rgba = dds_rgba(&data.read(&dds)?);
+    if rgba.is_none() {
+        warn!("interface: {dds}: not decoded");
+    }
+    rgba
+}
+
+/// A `.dds`'s largest level as four bytes a texel.
+fn dds_rgba(bytes: &[u8]) -> Option<fnv_font::Tex> {
+    let bytes = fnv_dds::normalize_dds(bytes).ok()?;
+    let dds = fnv_dds::Dds::parse(&bytes).ok()?;
+    let (width, height) = (dds.header.width, dds.header.height);
+    let top = dds.levels.first()?.first()?;
+    let rgba = fnv_dds::to_rgba8(dds.format, top).or_else(|| fnv_dds::decode_blocks(dds.format, width, height, top))?;
+    (rgba.len() == width as usize * height as usize * 4).then_some(fnv_font::Tex { width, height, rgba })
+}
+
+/// A font's glyphs and its picture, four bytes a texel: a one-page font's own picture, a
+/// font of more pages (#8612) its pages stacked top to bottom with its glyphs moved onto
+/// them (`fnv_font::Paged::stack`, docs/spec-notes/fonts.md §2.4). None when a page cannot
+/// be read.
+pub fn font_picture(paged: &fnv_font::Paged, data: &GameData) -> Option<(Font, fnv_font::Tex)> {
+    let mut pages = Vec::with_capacity(paged.pages.len());
+    for name in &paged.pages {
+        let Some(page) = font_page(name, data) else {
+            if paged.pages.len() > 1 {
+                warn!("interface: font page {name} ({} of {}) cannot be read", pages.len() + 1, paged.pages.len());
+            }
+            return None;
+        };
+        pages.push(page);
+    }
+    let sizes: Vec<(u32, u32)> = pages.iter().map(|p| (p.width, p.height)).collect();
+    let font = paged.stack(&sizes)?;
+    let picture = if pages.len() == 1 { pages.pop()? } else { fnv_font::stack_pages(&pages)? };
+    Some((font, picture))
 }
 
 /// A `.tex` picture as an interface image, made as [`font_texture`] makes a `.dds` one.
@@ -1177,13 +1127,21 @@ pub fn face(path: &str, stand_in: Font, data: Option<&GameData>, images: &mut As
         return Face { font: stand_in, image: None, vector: None };
     }
     let read = data.and_then(|d| {
-        let font = match Font::parse(&d.read(path)?) {
+        let paged = match fnv_font::Paged::parse(&d.read(path)?) {
             Ok(f) => f,
             Err(e) => {
                 warn!("interface: {path}: {e}");
                 return None;
             }
         };
+        if paged.pages.len() > 1 {
+            // A font of more textures (#8612): drawn from its pages stacked in one picture.
+            let (font, picture) = font_picture(&paged, d)?;
+            debug!("interface: {path}: {} textures drawn from one {}x{} picture", paged.pages.len(), picture.width, picture.height);
+            let image = tex_image(path, picture, images)?;
+            return Some(Face { font, image: Some(image), vector: None });
+        }
+        let font = paged.font;
         let image = font_tex(&font, d).and_then(|t| tex_image(&font.tex_path(), t, images)).or_else(|| font_texture(&font.texture_path(), d, images, bc))?;
         Some(Face { font, image: Some(image), vector: None })
     });
@@ -1384,6 +1342,19 @@ pub fn set_marked(p: &mut ChildSpawnerCommands, face: &Face, line: &Line, x: f32
     set_scaled_bitmap_line(p, face, line, x, base, 1.0, color, mark);
 }
 
+/// Draw only the outline-fallback glyphs with an additional contrast halo.
+pub(crate) fn set_marked_with_fallback_halo(
+    p: &mut ChildSpawnerCommands,
+    face: &Face,
+    line: &Line,
+    x: f32,
+    base: f32,
+    color: Color,
+    mark: impl Bundle + Clone,
+) {
+    set_bitmap_line(p, face, line, x, base, 1.0, color, mark, true);
+}
+
 type RedrawLine = Box<dyn Fn(&mut ChildSpawnerCommands) + Send + Sync>;
 
 #[derive(Component)]
@@ -1416,14 +1387,29 @@ pub(crate) fn set_scaled_bitmap_line(
     color: Color,
     mark: impl Bundle + Clone,
 ) {
+    set_bitmap_line(p, face, line, x, base, scale, color, mark, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_bitmap_line(
+    p: &mut ChildSpawnerCommands,
+    face: &Face,
+    line: &Line,
+    x: f32,
+    base: f32,
+    scale: f32,
+    color: Color,
+    mark: impl Bundle + Clone,
+    fallback_halo: bool,
+) {
     if !needs_cjk_line(face, line) {
-        draw_marked(p, face, line, x, base, scale, color, mark);
+        draw_marked(p, face, line, x, base, scale, color, mark, false);
         return;
     }
     let advance: Vec<_> = line.glyphs.iter().map(|g| face.font.glyph_of(g.ch).advance()).collect();
     let unit_scale = unit_scale();
     let mut anchor = p.spawn(at(0.0, 0.0, 0.0, 0.0));
-    anchor.with_children(|p| draw_marked(p, face, line, x, base, scale, color, mark.clone()));
+    anchor.with_children(|p| draw_marked(p, face, line, x, base, scale, color, mark.clone(), fallback_halo));
     let face = face.clone();
     let line = line.clone();
     anchor.insert(CjkLine(Box::new(move |p| {
@@ -1435,12 +1421,21 @@ pub(crate) fn set_scaled_bitmap_line(
             delta += face.font.glyph_of(glyph.ch).advance() - old_advance;
         }
         line.width += delta;
-        draw_marked(p, &face, &line, x, base, scale, color, mark.clone());
+        draw_marked(p, &face, &line, x, base, scale, color, mark.clone(), fallback_halo);
     })));
 }
 
 pub(crate) fn needs_cjk_line(face: &Face, line: &Line) -> bool {
     crate::cjk_font::enabled() && line.glyphs.iter().any(|g| face.font.needs_cjk_fallback(g.ch))
+}
+
+/// Whether an outline font draws a letter of the line, the face having no picture for it.
+pub(crate) fn needs_outline_line(face: &Face, line: &Line) -> bool {
+    line.glyphs.iter().any(|g| outline(face, g).is_some()) || needs_cjk_line(face, line)
+}
+
+fn outline(face: &Face, placed: &fnv_font::Placed) -> Option<(crate::cjk_font::GlyphKey, std::sync::Arc<crate::cjk_font::Raster>)> {
+    crate::cjk_font::lookup(face.font.placed_outline(placed)?, face.font.size, face.font.bold_outlines())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,23 +1448,31 @@ fn draw_marked(
     scale: f32,
     color: Color,
     mark: impl Bundle + Clone,
+    fallback_halo: bool,
 ) {
+    // The layer is first among the line's children so neighbouring halos cannot
+    // darken primary or fallback ink. It is removed together with the line.
+    let halo_layer = |p: &mut ChildSpawnerCommands| {
+        fallback_halo.then(|| p.spawn((at(0.0, 0.0, 0.0, 0.0), Pickable::IGNORE)).id())
+    };
     if face.image.is_some() && face.vector.is_none() {
         // [observed: #1221] Snap the shared baseline once, keeping each glyph's
         // fractional texture box.
         p.spawn(line_anchor(base)).with_children(|p| {
+            let halo = halo_layer(p);
             for placed in &line.glyphs {
-                set_glyph(p, face, placed, x + placed.x * scale, 0.0, scale, color, mark.clone());
+                set_bitmap_glyph(p, face, placed, x + placed.x * scale, 0.0, scale, color, mark.clone(), halo);
             }
         });
         return;
     }
-    if !needs_cjk_line(face, line) {
+    if !needs_outline_line(face, line) {
         set_bevy_line(p, face, line.text_spaced(&face.font), x, base, color, mark);
         return;
     }
     // Keep Bevy's original shaping for consecutive primary glyphs. The fallback
     // images start at the same measured offsets and baseline as those text runs.
+    let halo = halo_layer(p);
     let mut run = Line::default();
     let mut start = 0.0;
     let flush = |p: &mut ChildSpawnerCommands, run: &mut Line, start: f32| {
@@ -1490,12 +1493,13 @@ fn draw_marked(
     let shift = face.vector.as_ref().map_or(0.0, |v| v.shift);
     for &placed in &line.glyphs {
         let mut native = placed;
+        if let Some((key, glyph)) = outline(face, &placed) {
+            flush(p, &mut run, start);
+            let place = face.font.outline_place(placed.ch, glyph.metrics);
+            set_cjk_glyph(p, key, glyph, place, x + shift + placed.x, base, 1.0, color, mark.clone(), halo);
+            continue;
+        }
         if face.font.needs_cjk_fallback(placed.ch) {
-            if let Some((key, glyph)) = crate::cjk_font::lookup(placed.ch, face.font.size) {
-                flush(p, &mut run, start);
-                set_cjk_glyph(p, key, glyph, x + shift + placed.x, base, 1.0, color, mark.clone());
-                continue;
-            }
             native.ch = '?';
         }
         if run.glyphs.is_empty() {
@@ -1567,7 +1571,7 @@ pub fn dark_ink(color: Color) -> bool {
 }
 
 /// Draw one bitmap glyph starting at `x` and standing on `base`. Its offsets and ink
-/// are in the face's units multiplied by `scale`. A missing CJK glyph can use an outline
+/// are in the face's units multiplied by `scale`. A missing glyph can use an outline
 /// atlas entry with precisely the metrics used in layout.
 #[allow(clippy::too_many_arguments)]
 pub fn set_glyph(
@@ -1580,11 +1584,25 @@ pub fn set_glyph(
     color: Color,
     mark: impl Bundle,
 ) {
-    if face.font.needs_cjk_fallback(placed.ch) {
-        if let Some((key, glyph)) = crate::cjk_font::lookup(placed.ch, face.font.size) {
-            set_cjk_glyph(p, key, glyph, x, base, scale, color, mark);
-            return;
-        }
+    set_bitmap_glyph(p, face, placed, x, base, scale, color, mark, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_bitmap_glyph(
+    p: &mut ChildSpawnerCommands,
+    face: &Face,
+    placed: &fnv_font::Placed,
+    x: f32,
+    base: f32,
+    scale: f32,
+    color: Color,
+    mark: impl Bundle,
+    halo: Option<Entity>,
+) {
+    if let Some((key, glyph)) = outline(face, placed) {
+        let place = face.font.outline_place(placed.ch, glyph.metrics);
+        set_cjk_glyph(p, key, glyph, place, x, base, scale, color, mark, halo);
+        return;
     }
     let Some((image, size)) = &face.image else {
         return;
@@ -1624,24 +1642,30 @@ fn set_cjk_glyph(
     p: &mut ChildSpawnerCommands,
     key: crate::cjk_font::GlyphKey,
     raster: std::sync::Arc<crate::cjk_font::Raster>,
+    g: fnv_font::Glyph,
     x: f32,
     base: f32,
     scale: f32,
     color: Color,
     mark: impl Bundle,
+    halo: Option<Entity>,
 ) {
-    let g = raster.metrics;
     if !g.drawn() {
         return;
     }
+    let (left, top, width, height) = (
+        x + g.before * scale,
+        base - g.ascent * scale,
+        g.width * scale,
+        g.height * scale,
+    );
+    let halo = halo.map(|parent| {
+        let pad = crate::cjk_font::halo_padding() * scale;
+        (parent, at(left - pad, top - pad, width + 2.0 * pad, height + 2.0 * pad))
+    });
     let entity = p
         .spawn((
-            at(
-                x + g.before * scale,
-                base - g.ascent * scale,
-                g.width * scale,
-                g.height * scale,
-            ),
+            at(left, top, width, height),
             LayoutConfig {
                 use_rounding: false,
             },
@@ -1650,11 +1674,42 @@ fn set_cjk_glyph(
         .id();
     p.commands().queue(move |world: &mut World| {
         if let Some(image) = crate::cjk_font::image_node(world, key, &raster, color) {
-            if let Ok(mut entity) = world.get_entity_mut(entity) {
-                entity.insert(image);
+            let Ok(mut ink) = world.get_entity_mut(entity) else { return };
+            ink.insert(image);
+            let Some((parent, node)) = halo.filter(|(e, _)| world.get_entity(*e).is_ok()) else { return };
+            if let Some(image) = crate::cjk_font::halo_node(world, key, &raster, fallback_halo_color(color)) {
+                world.spawn((
+                    ChildOf(parent),
+                    node,
+                    LayoutConfig { use_rounding: false },
+                    Pickable::IGNORE,
+                    image,
+                    FallbackHalo(entity),
+                ));
             }
         }
     });
+}
+
+#[derive(Component)]
+pub(crate) struct FallbackHalo(Entity);
+
+fn fallback_halo_color(ink: Color) -> Color {
+    Color::BLACK.with_alpha(if dark_ink(ink) { 0.0 } else { 0.8 * ink.alpha() })
+}
+
+/// Sync contrast with the actual glyph image after the menus have applied their fades
+/// and palette. Halos do not themselves take a menu's Ink/Part recolour marker.
+pub(crate) fn fallback_halo_follows_ink(
+    inks: Query<&ImageNode, Without<FallbackHalo>>,
+    mut halos: Query<(&FallbackHalo, &mut ImageNode)>,
+) {
+    for (halo, mut image) in &mut halos {
+        let color = inks.get(halo.0).map_or(Color::NONE, |ink| fallback_halo_color(ink.color));
+        if image.color != color {
+            image.color = color;
+        }
+    }
 }
 
 /// Where a picture lies in an atlas texture: the atlas's file name and the picture's
@@ -2292,5 +2347,50 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
+mod view_at_tests {
+    use super::*;
+
+    /// A thread's own view: its app's window sets it, no other thread sees it, and it ends
+    /// with the guard (#10210).
+    #[test]
+    fn a_threads_own_view_follows_its_window_and_stays_its_own() {
+        let own = |v: (f32, f32)| v.0 == 4321.0 || v.0 == 8642.0;
+        {
+            let _view = view_at(4321.0, 1.0);
+            assert_eq!(view_px(), (4321.0, 1.0));
+            let mut app = App::new();
+            app.world_mut().spawn((Window { resolution: bevy::window::WindowResolution::new(100, 8642), ..default() }, bevy::window::PrimaryWindow));
+            bevy::ecs::system::RunSystemOnce::run_system_once(app.world_mut(), follow_view).unwrap();
+            assert_eq!(view_px(), (8642.0, 1.0));
+            assert!(!own(std::thread::spawn(view_px).join().unwrap()));
+        }
+        assert!(!own(view_px()));
+    }
+}
+
+#[cfg(test)]
 #[path = "interface/hud_scale_extended_tests.rs"]
 mod hud_scale_extended_tests;
+
+#[cfg(test)]
+mod shared_state_tests {
+    use super::*;
+
+    #[test]
+    fn interface_guards_share_the_toolkit_palette_and_units() {
+        let _outer = colours_at([1, 2, 3], [4, 5, 6]);
+        let _units = units_at(0.625);
+        {
+            let _inner = nvf_ui::interface::colours_at([7, 8, 9], [10, 11, 12]);
+            let _original = nvf_ui::interface::original_units();
+            assert_eq!(hud_rgb(), [7, 8, 9]);
+            assert_eq!(pipboy_rgb(), [10, 11, 12]);
+            assert_eq!(unit_scale(), 1.0);
+            set_hud_rgb([13, 14, 15]);
+            assert_eq!(nvf_ui::interface::hud_rgb(), [13, 14, 15]);
+        }
+        assert_eq!(nvf_ui::interface::hud_rgb(), [1, 2, 3]);
+        assert_eq!(nvf_ui::interface::pipboy_rgb(), [4, 5, 6]);
+        assert_eq!(nvf_ui::interface::unit_scale(), 0.625);
+    }
+}

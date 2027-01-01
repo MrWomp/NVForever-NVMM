@@ -29,6 +29,70 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
 - The perk `0x00031DB7` (Light Step) stops all three: their OnTriggerEnter checks
   `actionref.HasPerk` [observed: decompiled].
 
+### 1.1 Loose items (#9035, #10030)
+
+- A loose object (a body that physics moves: clutter, a dropped or thrown item) sets off
+  these model volumes as an actor does, with itself as the action reference (wanted by the
+  owner, 2026-12-25). The three kinds go by one rule. Gas clouds and placed primitives
+  are not set off by objects.
+- **In the original it depends on the item's collision layer** [observed: jobs
+  `p75a_items_on_traps_10030`, `p75b_items_on_traps_by_layer_10030`; items dropped from 15
+  to 100 units on a fresh plate 0x00047A7F, tripwire 0x000290EE and bear trap 0x00028666 in
+  TestTraps; layers and masses from `fnvtool nif decode`]:
+
+  | Layer | Items | Set off |
+  |---|---|---|
+  | 4 | fission battery, garden gnome | 12 of 12 |
+  | 5 | knife, Fat Man | 24 of 24 |
+  | 10 | coffee mug, tin can, brahmin skull | 0 of 30 |
+
+  Mass (the heaviest weighs five times the lightest) and height made no difference, and an item that bounced off had set the trap off.
+  That the layer is what the engine tests is [hypothesis]: it is what splits the seven.
+  Ours goes by the layer the item's own model gives its body, and leaves out layer 10 only
+  (`fnv_phys::trap_zones::layer_sets_off_traps`); every other layer sets traps off
+  [hypothesis for all but 4 and 5]. Not seen: other layers, thrown or
+  grabbed items, disarmed traps, an item already lying there.
+- The plate's `justPressed` is back to 0 about 1 s after the Fat Man lands, though the gun
+  still lies on it [observed: p75a].
+- **Between two frames.** Each physics step also tests the way every moving body went in
+  it against the volumes, so an item that flies through a tripwire's box, or touches a
+  plate's volume and bounces off, enters on the next frame and leaves on the one after
+  [design] (`crates/fnv-phys/src/trap_zones.rs`). The turn a body makes within the step is
+  left out.
+- **Already lying there.** An object in a volume when the trap's cell loads, or when the
+  object itself comes into the world there, does not enter it until it has been out of it
+  [design: a trap must not go off by itself as its cell loads]. One that was inside when
+  the game was saved stays inside.
+- A disarmed or sprung trap is its script's own business: the item enters the volume and
+  the script does nothing.
+- A guest in co-op runs none of this: the host's world does, once for both.
+  A guest's drop is made in the host's world only when it has come to rest in the guest's,
+  so one lying in a trap's volume there has come onto the trap and enters it [design]
+  (`PhysWorld::will_have_fallen`). Until then it counted as already lying there, and
+  neither a bear trap nor a plate went off [observed: NVForever f99355eddf, two games,
+  2026-12-30, #10031]. The host never sees the way a guest's
+  item goes, only where it is carried to or comes to rest, so one through a tripwire set
+  nothing off. So the guest's game watches the volumes for the items its own player dropped,
+  carries or has just let go of, and tells the host which came into which (#10904,
+  `nvf_coop::repl::Trap::Crossed`) [design]; then a battery that falls through the tripwire in
+  TestTraps sets it off, once [observed: NVForever, two games, 2026-12-30, #10904].
+  Far from the host's player the host
+  has no collision, so the item gets no body: it is on the traps that its model's shapes
+  reach from where it lies, tested once as the drop is made, and it stays inside until it
+  is moved or taken or the trap's cell unloads [design, #10933]
+  (`fnv_phys::trap_zones::zones_around`). When the host comes near and the item gets its
+  body, it is inside already, so the trap does not go off a second time.
+- In TestTraps, NVForever f99355eddf [observed: 2026-12-30, #10031]: a battery (15 units)
+  and a garden gnome (40 units) set off a plate; a battery let go from the grab key sets
+  off a plate, one thrown at 600 units a second a tripwire; on a disarmed plate and a
+  sprung bear trap an item enters and nothing more happens; batteries lying on a plate, on
+  a bear trap and under a tripwire as the cell loads set off none (smoke
+  `traps-plate-item`, `traps-item-held-thrown`, `traps-item-lying`).
+- A drum made by script and dropped from 40 and from 120 units on the Jury Street plate
+  sets it off [observed: NVForever, #10101, 2026-12-26, smoke `ttw-jury-plate-drum-high`].
+  Before the step test a drop from 40 units set nothing off [observed: #9120]; that a touch
+  between two frames was the cause is not shown.
+
 ## 2. Activate parents
 
 - A trap "that gets activated" (swinging traps, pitching machine, grenade bouquet, rigged
@@ -41,6 +105,16 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
   behind switches; parents are 37 tripwires, 6 pressure plates, 2 bear traps, 3 switches
   and 20 other references. Delays: 0 for 63 links, 0.25 s for three, 1.1 and 3.2 s for the
   Sulphur cave's grenades. Every XAPD present reads 0 [observed: plugin scan 2026-10-21].
+- **XAPD is a byte of flags; "Parent Activate Only" is bit 0** (`byte & 1`), not the byte
+  being non-zero [documented: GECK wiki, Reference, Activate Parents, as cited in #9266:
+  "Parent Activate Only" prevents direct activation when checked; the bit number is the
+  issue's reading, no copy of that page is in the repository]. FalloutNV.esm and its DLCs
+  hold only 0, so the two readings agree there; Fallout3.esm (Tale of Two Wastelands) holds
+  0x00 (224 references), 0x01 (34), 0xcc (9) and 0xcd (4) [observed: #9266]. 0xcc has bit
+  0 clear: the tunnel-side switch (`0x0003BCC8`, RooseveltHS02) is one, and
+  the player's hand on it must work; 0xcd (the hatch `0x0003BCB1` it drives) is parent
+  activate only. The other bits are unnamed [hypothesis: editor fill] and not read.
+  `crates/fnv-sim/src/refs.rs`; schema `common.json` XAPD.
 - **What sets the children off** [hypothesis]: the parent's *default* activation — a
   script's `Activate` without the OnActivate flag (the tripwire's `activate self`, the
   pressure plate's `activate`) or the player's hand on a parent without an OnActivate
@@ -150,14 +224,60 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
       drawn apart. Each node is now placed under where its parent goes this frame.
     - Measured (`swings:` log lines, the most a joint's two ends come apart): 28-40 units
       before, about 5 after (23 once at the fastest moment).
-  - A trap whose cell unloads loses its ragdoll; drawn again it hangs held as the file
-    draws it [design]. Nothing is saved.
+  - A trap whose cell unloads loses its ragdoll; let go again when it is drawn again, it
+    starts where its bodies were last [design, #10116]. Nothing is saved: after a load it
+    falls again.
   - Checks: fnv-phys `an_object_ragdoll_swings_from_its_fixed_anchor`,
     `an_object_joint_starting_outside_its_limits_is_built_free`; nvforever
     `the_gap_to_an_upright_capsule`; smoke `swing-trap-log` (the log let go in TestTraps
     hits the player under it: 40 damage, knocked down) and `swing-trap-look` (frames).
   - Not built: the other TrapMaceSCRIPT bases were not run (same code); jointed
     references other than activators (hanging lamps) stay held.
+- **Let go by `Unequip`** (#9160, 2026-12-20): a jointed activator a script asks to play
+  `Unequip` is let go too, without `trapUpdate` [hypothesis: TrapMaceSCRIPT plays it in
+  its OnActivate block just before its `trapUpdate` calls, and it moves nothing itself].
+  TTW's sidewalk grates (TrapSidewalk, `traps\swtrapgrate01.nif`, TTW SCPT 0x0003A531)
+  play only `Unequip` and a sound on OnTriggerEnter or activation [observed: decompiled].
+  - The grate is a box body stored **keyframed** (motion system 6) **with mass 10** and an
+    inertia tensor, on a bhkLimitedHingeConstraint (−90° to 180° about x) to its frame,
+    a fixed body (motion system 7, mass 0); the `Unequip` sequence (0.03 s) has one
+    interpolator, on node "Grate", with no keys [observed: `fnvtool nif decode`].
+  - When let go, a body stored keyframed with a mass becomes dynamic [hypothesis: a body
+    that only ever holds still needs no mass; the swinging log's anchors are fixed with
+    mass 0 and keep holding]. The grate swings down on its hinge and the player falls
+    into the pit beneath it.
+  - The `swings:` log gives the heaviest moving body's turn since it was let go
+    (`turned N°`): the grate's node lies on the hinge axis, so its place never changes.
+  - Checks: nvforever `a_keyframed_body_with_mass_moves_once_let_go`,
+    `a_turn_about_x_is_measured_in_degrees`; smoke `ttw-sidewalk-grate-drops` (Fairfax,
+    0x0A03C946: turned 63-65°, the player in the pit, the hole open above).
+  - Not checked: what the original does with a shot at the grate (its script reacts
+    only to the trigger and to activation).
+- **The chandelier in Tranquility Lane** (#10116, 2026-12-27): `MQ04ChandelierRef`
+  (0x000311CE in Fallout3.esm), let go by `Unequip`.
+  - The trigger under it (`MQ04ChandelierTriggerRef`, 0x00059BAE, a box) has two
+    OnTriggerEnter blocks, each naming one reference: the woman's entry plays the
+    chandelier's `Unequip`; the chandelier's own entry pushes her, kills her by script and
+    marks the task done [observed: `fnvtool script decompile`]. No damage from the fall is
+    involved. The trigger pass let only actors into a placed volume, so she never died. An
+    object that a trigger block names now enters it (nvf-play `script_trigger.rs`,
+    `Named`).
+  - The model (`clutter\questitems\mq04chandellier01.nif`): 11 bodies, one fixed (static
+    layer, no mass), the chandelier (100), nine chain links (5 each); nine ragdoll
+    constraints join the moving ones in a row, none joins the chain to the fixed body
+    [observed: `fnvtool nif decode`].
+  - In a report's log it crept 8 units in 4 s after it was let go, then fell freely
+    [observed: the report's log]. [hypothesis] The top links start inside the fixed body
+    and its contacts held them. A let-go object's moving bodies now pass through the fixed
+    body of their own reference, as its parts pass through each other (above, "The
+    chains"). The log line `let go: … starts touching <references>` names any other
+    reference they start in.
+  - After its cell was drawn again its bodies started at the world's origin [observed: the
+    same log]: the nodes were read in the frame they were made, before they had a place.
+    A rig is now looked at from the next frame.
+  - Checks: fnv-phys `an_object_ragdoll_falls_out_of_its_own_fixed_body`; nvf-play
+    `an_object_the_triggers_block_names_enters_a_placed_volume`; smoke
+    `ttw-chandelier-kills`.
 
 ## 5. Checked
 

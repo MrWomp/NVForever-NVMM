@@ -143,6 +143,11 @@ const ARG_OVERRIDE: u8 = 2;
 /// hypothesis].
 const ARG_IN_OVERRIDE: u8 = 13;
 
+/// Parameter `k` of `f` is GetFormFromMod's hex ID text (ext-forms.md §3).
+fn hex_id_param(f: &XFn, k: usize) -> bool {
+    k == 1 && matches!(&f.func, FuncId::Name(n) if ["getformfrommod", "gffm"].iter().any(|g| n.eq_ignore_ascii_case(g)))
+}
+
 fn starts_operand(t: Option<&XTok>) -> bool {
     match t {
         Some(t) => match t.kind {
@@ -259,7 +264,7 @@ impl Gen<'_> {
                 }
                 let args = self.xargs(p, &f)?;
                 depth = args.iter().map(|a| a.depth_capped(CAP)).fold(depth, usize::max) + 1;
-                left = XExpr::Call { call: XCall { on: Some(Box::new(left)), func: f.func, args } };
+                left = XExpr::Call { call: XCall { on: Some(Box::new(left)), func: f.func, args, cache: Default::default() } };
                 continue;
             }
             if t.is(XKind::Op, "->") && POSTFIX >= min {
@@ -274,7 +279,15 @@ impl Gen<'_> {
             if t.sign && self.in_args {
                 break;
             }
-            let Some((lb, rb, op)) = infix(t) else { break };
+            let Some((mut lb, mut rb, op)) = infix(t) else { break };
+            // A vanilla line groups `||` before `&&`: the two change places.
+            if self.or_first {
+                (lb, rb) = match op {
+                    Infix::Bin(XOp::Or) => (5, 6),
+                    Infix::Bin(XOp::And) => (3, 4),
+                    _ => (lb, rb),
+                };
+            }
             if lb < min {
                 break;
             }
@@ -293,7 +306,7 @@ impl Gen<'_> {
                     if !matches!(left, XExpr::Var { .. } | XExpr::Binary { op: XOp::Subscript, .. } | XExpr::Member { .. }) {
                         self.diag("assignment_to_a_value", false, t.text.clone());
                     }
-                    XExpr::Assign { op, target: Box::new(left), value: Box::new(right) }
+                    XExpr::Assign { op, target: Box::new(left), value: Box::new(right), classic: self.set_line }
                 }
             };
         }
@@ -455,7 +468,9 @@ impl Gen<'_> {
         let u = self.table.unnumbered.get(&name.to_ascii_lowercase())?;
         // `Call udf [up to 15 arguments]` [documented: Call; User Defined Function]; the
         // catalogue's rows for it come from example pages.
-        let named = u.params.iter().filter(|p| !p.name.is_empty()).count();
+        // Every parameter counts, named or not: the catalogue leaves a name out where the
+        // page shows none (SetNoGunWobble's `0/1`), and that argument was dropped (#9158).
+        let count = u.params.len();
         let params = if u.name.eq_ignore_ascii_case("call") {
             Some(16)
         // A format string takes up to 20 values [documented: String Formatting]; the
@@ -481,7 +496,7 @@ impl Gen<'_> {
             // two filters and a `"priority"::n` pair, five arguments, with compiled bytes
             // holding all five, #2275].
             let repeats: usize = u.params.iter().filter_map(|p| p.wiki_type.as_deref().and_then(up_to).or_else(|| up_to(&p.name))).map(|n| n.saturating_sub(1)).sum();
-            Some(named + repeats)
+            Some(count + repeats)
         };
         Some(XFn { func: FuncId::Name(u.name.clone()), params, opcode: None, aware: u.aware })
     }
@@ -503,7 +518,7 @@ impl Gen<'_> {
             if let (Some(f), Some((q, v))) = (self.xfunction(fname), target.split_once('.')) {
                 let on = self.remote(q, v)?;
                 let args = self.xargs(p, &f)?;
-                return Some(XExpr::Call { call: XCall { on: Some(Box::new(val_expr(on))), func: f.func, args } });
+                return Some(XExpr::Call { call: XCall { on: Some(Box::new(val_expr(on))), func: f.func, args, cache: Default::default() } });
             }
         }
         let (head, name) = match w.split_once('.') {
@@ -527,14 +542,14 @@ impl Gen<'_> {
                         // that returns a reference"; observed: the projectile set's
                         // proj.reg rows compile in the original, #2036].
                         None => match self.xfunction(h) {
-                            Some(hf) => Some(Box::new(XExpr::Call { call: XCall { on: None, func: hf.func, args: Vec::new() } })),
+                            Some(hf) => Some(Box::new(XExpr::Call { call: XCall { on: None, func: hf.func, args: Vec::new(), cache: Default::default() } })),
                             None => return self.xerr("unresolved_name", h.to_string()),
                         },
                     },
                     None => None,
                 };
                 let args = self.xargs(p, &f)?;
-                return Some(XExpr::Call { call: XCall { on, func: f.func, args } });
+                return Some(XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } });
             }
         }
         // `Ref.Name args` or `Quest.refVar.Name args` where nothing knows `Name`, in a
@@ -606,7 +621,7 @@ impl Gen<'_> {
         self.diag("unknown_function", false, name.to_string());
         let f = XFn { func: FuncId::Name(name.to_string()), params: None, opcode: None, aware: false };
         let args = self.xargs(p, &f)?;
-        Some(XExpr::Call { call: XCall { on, func: f.func, args } })
+        Some(XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } })
     }
 
     /// Whether the catalogue gives `f` a first parameter that is not optional.
@@ -705,7 +720,7 @@ impl Gen<'_> {
         let f = XFn { func: FuncId::Opcode(opcode), params: Some(params), opcode: Some(opcode), aware: false };
         let mut p = P::new(toks);
         let args = self.xargs(&mut p, &f)?;
-        Some((XExpr::Call { call: XCall { on, func: f.func, args } }, p.i))
+        Some((XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } }, p.i))
     }
 
     fn xargs(&mut self, p: &mut P<'_>, f: &XFn) -> Option<Vec<XExpr>> {
@@ -775,7 +790,9 @@ impl Gen<'_> {
                     let was_any = std::mem::replace(&mut self.in_arg_any, true);
                     let was_paren = std::mem::replace(&mut self.in_paren, true);
                     let surplus = std::mem::replace(&mut p.inline_surplus, false);
+                    let or_first = std::mem::replace(&mut self.or_first, false);
                     let e = self.xexpr(p, 0);
+                    self.or_first = or_first;
                     p.inline_surplus = surplus;
                     self.in_args = was;
                     self.in_arg_any = was_any;
@@ -834,6 +851,22 @@ impl Gen<'_> {
                         args.push(XExpr::Str { s: t.text.clone() });
                         continue;
                     }
+                }
+            }
+            // GetFormFromMod's ID typed without its quotes (`5805`, `0x5805`) is that text,
+            // which the number it would make no longer tells [hypothesis: ext-forms.md §3,
+            // #7592]. What is worked out (`5800 + 5`, a variable) stays a number, no ID.
+            if hex_id_param(f, args.len()) {
+                let id = p.peek().filter(|t| match t.kind {
+                    XKind::Num => !t.text.contains('.'),
+                    XKind::Word => t.text.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("0x")) && u32::from_str_radix(&t.text[2..], 16).is_ok(),
+                    _ => false,
+                });
+                let ends = |n: &XTok| n.kind != XKind::LBracket && (n.kind != XKind::Op || matches!(n.text.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"));
+                if let Some(s) = id.filter(|_| p.peek2().is_none_or(ends)).map(|t| t.text.to_ascii_lowercase()) {
+                    p.next();
+                    args.push(XExpr::Str { s });
+                    continue;
                 }
             }
             // A global's name given alone to a plugin function's form parameter (or one
@@ -939,6 +972,7 @@ impl Gen<'_> {
             let was = std::mem::replace(&mut self.in_args, true);
             let was_any = std::mem::replace(&mut self.in_arg_any, true);
             let surplus = std::mem::replace(&mut p.inline_surplus, false);
+            let or_first = std::mem::replace(&mut self.or_first, false);
             let mut a = self.xarg(p, &enc, min);
             while nested_aware && a.is_some() {
                 let op = match p.peek() {
@@ -956,6 +990,7 @@ impl Gen<'_> {
             self.in_args = was;
             self.in_arg_any = was_any;
             p.inline_surplus = surplus;
+            self.or_first = or_first;
             let a = a?;
             if self.runtime {
                 self.runtime_refusal(f, args.len(), &a);

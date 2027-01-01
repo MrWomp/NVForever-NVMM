@@ -36,17 +36,36 @@ pub enum Condition {
     Or(Vec<Condition>),
 }
 
+/// Maximum nesting depth permitted by [`Condition::parse`], bounding recursion across
+/// parsing, evaluation, and `Drop`.
+const MAX_CONDITION_DEPTH: usize = 64;
+
 impl Condition {
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_depth(text, 0)
+    }
+
+    fn parse_depth(text: &str, depth: usize) -> Result<Self, String> {
+        if depth > MAX_CONDITION_DEPTH {
+            return Err(format!("condition nesting exceeds {MAX_CONDITION_DEPTH}"));
+        }
         let text = text.trim();
         if text.contains("||") {
-            return text.split("||").map(Self::parse).collect::<Result<_, _>>().map(Self::Or);
+            return text
+                .split("||")
+                .map(|part| Self::parse_depth(part, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Self::Or);
         }
         if text.contains("&&") {
-            return text.split("&&").map(Self::parse).collect::<Result<_, _>>().map(Self::And);
+            return text
+                .split("&&")
+                .map(|part| Self::parse_depth(part, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Self::And);
         }
         if let Some(rest) = text.strip_prefix('!') {
-            return Self::parse(rest).map(Box::new).map(Self::Not);
+            return Self::parse_depth(rest, depth + 1).map(Box::new).map(Self::Not);
         }
         if text.is_empty() || text.contains(['|', ':', '!']) {
             return Err(format!("malformed condition {text:?}"));
@@ -176,6 +195,9 @@ pub struct Lists {
     pub entries: Vec<Entry>,
     pub warnings: Vec<String>,
     pub duplicates: usize,
+    /// A list was found at all, so UIO (or a mod that needs it) is installed [design: the
+    /// plugin's file is not looked for, as its lists are followed without it too].
+    pub installed: bool,
 }
 
 impl Lists {
@@ -193,7 +215,7 @@ impl Lists {
         if src.read("uio/supported.txt").is_some() {
             paths.insert(0, "uio\\supported.txt".into());
         }
-        let mut out = Self::default();
+        let mut out = Self { installed: !paths.is_empty(), ..Self::default() };
         let mut seen = HashSet::new();
         for path in paths {
             let Some(bytes) = src.read(&path) else {
@@ -291,6 +313,8 @@ pub struct Decision {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    /// [`Lists::installed`].
+    pub installed: bool,
     pub decisions: Vec<Decision>,
     pub duplicates: usize,
     pub warnings: Vec<String>,
@@ -299,7 +323,7 @@ pub struct Report {
 impl Report {
     pub fn read(src: &dyn Source, plugin: &dyn Fn(&str) -> bool) -> Self {
         let lists = Lists::read(src);
-        let mut out = Self { duplicates: lists.duplicates, warnings: lists.warnings, ..Self::default() };
+        let mut out = Self { installed: lists.installed, duplicates: lists.duplicates, warnings: lists.warnings, ..Self::default() };
         for entry in lists.entries {
             if matches!(&entry.target, Target::Prefab(path) if !src.allows_uio_prefab_edits(path)) {
                 out.decisions.push(Decision {
@@ -586,6 +610,51 @@ mod tests {
     }
 
     #[test]
+    fn menu_entry_for_a_file_the_menu_already_includes_is_not_included_again() {
+        // #9269: MCM's start_menu.xml includes includes_StartMenu.xml, which includes
+        // MCM\MCM.xml; UIO's supported.txt lists the same file for StartMenu.
+        let src = MemSource::default()
+            .with("menus/options/start_menu.xml", r#"<menu name="StartMenu"><rect name="Vanilla"/><include src="includes_StartMenu.xml"/></menu>"#)
+            .with("menus/prefabs/includes_StartMenu.xml", r#"<include src="MCM\MCM.xml"/>"#)
+            .with("menus/prefabs/MCM/MCM.xml", r#"<rect name="MCM"><rect name="ModList"/></rect>"#)
+            .with("menus/prefabs/patch.xml", r#"<rect name="Patch"/>"#)
+            // [observed: UIO - User Interface Organizer/uio/supported.txt]
+            .with("uio/supported.txt", "mcm\\mcm.xml:startmenu\n?The Mod Configuration Menu.esp")
+            .with("uio/public/test.txt", "patch.xml::@Prefabs\\MCM\\MCM.xml::MCM\ntrue");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |p| p.eq_ignore_ascii_case("The Mod Configuration Menu.esp"));
+        for _ in 0..2 {
+            let root = ui.load_menu(&src, "menus/options/start_menu.xml").unwrap();
+            let names: Vec<_> = ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+            assert_eq!(names, ["Vanilla", "MCM"]);
+            let mcm = ui.find_tile("StartMenu/MCM").unwrap();
+            let names: Vec<_> = ui.tile(mcm).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+            assert_eq!(names, ["ModList", "Patch"]);
+        }
+        let menu = ui.uio.decisions.iter().find(|d| matches!(&d.entry.target, Target::Menu(_))).unwrap();
+        assert!(menu.enabled);
+        assert_eq!(menu.applied, 0);
+        assert_eq!(menu.reason, "already included by the menu");
+        // The prefab patch ran once per build (two builds), not twice per build.
+        let prefab = ui.uio.decisions.iter().find(|d| matches!(&d.entry.target, Target::Prefab(_))).unwrap();
+        assert_eq!(prefab.applied, 2);
+    }
+
+    #[test]
+    fn menu_entry_for_a_file_the_menu_does_not_include_is_still_added() {
+        let src = MemSource::default()
+            .with("menus/options/start_menu.xml", r#"<menu name="StartMenu"><rect name="Vanilla"/></menu>"#)
+            .with("menus/prefabs/MCM/MCM.xml", r#"<rect name="MCM"/>"#)
+            .with("uio/supported.txt", "mcm\\mcm.xml:startmenu\ntrue");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |_| false);
+        let root = ui.load_menu(&src, "menus/options/start_menu.xml").unwrap();
+        let names: Vec<_> = ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+        assert_eq!(names, ["Vanilla", "MCM"]);
+        assert_eq!(ui.uio.applied(), 1);
+    }
+
+    #[test]
     fn recursive_uio_includes_are_bounded_and_archived_ones_stay_hidden() {
         let src = MemSource::default()
             .with("menus/hud.xml", "<menu name=\"HUD\"/>")
@@ -602,12 +671,15 @@ mod tests {
 
     #[test]
     fn renderer_tracks_the_addition_not_every_use_of_its_filename() {
-        // [design] A loose prefab may be included normally and by UIO in the same menu.
+        // [design] One archived prefab may be included by the menu and, through a loose
+        // file, by UIO in the same menu. (UIO naming the very file the menu includes adds
+        // nothing, #9269.)
         let src = MemSource::default()
             .with("menus/hud.xml", "<menu name=\"HUD\"><include src=\"same.xml\"/></menu>")
             .with_loose("menus/prefabs/same.xml", "<include src=\"archived.xml\"/>")
+            .with_loose("menus/prefabs/added.xml", "<include src=\"archived.xml\"/>")
             .with("menus/prefabs/archived.xml", "<rect name=\"Same\"/>")
-            .with("uio/public/test.txt", "same.xml::HUD\ntrue");
+            .with("uio/public/test.txt", "added.xml::HUD\ntrue");
         let mut ui = Ui::new();
         ui.configure_uio(&src, |_| false);
         let root = ui.load_menu(&src, "menus/hud.xml").unwrap();
@@ -917,5 +989,32 @@ mod tests {
         ui.add_code_tile_from_template(&src, "MapMenu/ListHost", "RowTemplate", Some("Row0")).unwrap();
         ui.update();
         assert_eq!(ui.get_float("MapMenu/ListHost/Row0/RowExtra/systemcolor"), Some(4.0));
+    }
+
+    #[test]
+    fn condition_parse_bounds_recursion_depth_without_stack_overflow() {
+        let at_limit = format!("{}true", "!".repeat(MAX_CONDITION_DEPTH));
+        let parsed = Condition::parse(&at_limit).expect("nesting at MAX_CONDITION_DEPTH must parse");
+        let src = MemSource::default();
+        let mut unknown = Vec::new();
+        assert_eq!(parsed.evaluate(&src, &|_| false, &mut unknown), MAX_CONDITION_DEPTH.is_multiple_of(2));
+        assert!(unknown.is_empty());
+
+        let over_limit = format!("{}true", "!".repeat(MAX_CONDITION_DEPTH + 1));
+        assert!(Condition::parse(&over_limit).is_err(), "nesting past MAX_CONDITION_DEPTH must return Err");
+
+        // Regression for fuzz-discovered stack overflow on deep negation chains.
+        let deep_bangs = "!".repeat(4000);
+        assert!(Condition::parse(&deep_bangs).is_err());
+        let spaced_bangs = format!("{}true", "! ".repeat(4000));
+        assert!(Condition::parse(&spaced_bangs).is_err());
+
+        // Deep negation inside a UIO list warns and skips the bad entry while keeping valid neighbors.
+        let list_text = format!("bad.xml::HUDMainMenu\n{deep_bangs}\ngood.xml::HUDMainMenu\ntrue\n");
+        let parsed_list = Lists::parse("deep.txt", &list_text);
+        assert_eq!(parsed_list.entries.len(), 1);
+        assert_eq!(parsed_list.entries[0].include, "good.xml");
+        assert_eq!(parsed_list.entries[0].condition, Condition::True);
+        assert_eq!(parsed_list.warnings.len(), 1, "{:?}", parsed_list.warnings);
     }
 }

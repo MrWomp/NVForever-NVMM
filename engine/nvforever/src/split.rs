@@ -26,8 +26,16 @@
 //!   first frames, before its save is in, and the run handing over names it there as it
 //!   starts it: [`name_in_p1_file`]). It joins the lobby `p1.txt` names (`join=127.0.0.1:<port>#<secret>`,
 //!   [`p2_join`]) under the name [`P2_NAME`], as any guest does.
-//! - **Characters**: player 2 plays one of four premades (`fnv_game::split_premade`) or a
-//!   copy of player 1's current character. Player 1's game writes those five saves into
+//! - **Linux**: each window is placed on its half, which X11 allows and Wayland does not,
+//!   so split screen's games (`--split`, `--split-p2`, a load's restart of player 1's) take
+//!   an X11 window, XWayland under a Wayland desktop ([`window_system_at_start`]). Add
+//!   Player 2 in a game already on a Wayland window, or a desktop with no X11 at all, does
+//!   not start it and says why ([`split_refused`]). Whether a game is still running is read
+//!   from `/proc` ([`process_alive`]). Owning, stacking, the focus hand-back and the black
+//!   backdrop are Windows' only so far: on Linux the halves are two placed borderless windows.
+//! - **Characters**: player 2 plays one of the premades (`fnv_game::split_premade`: four, and
+//!   the ones code mods register beside them) or a copy of player 1's current character.
+//!   Player 1's game writes those saves into
 //!   player 2's home ([`premade_saves`], fresh each session, under the reserved names
 //!   `Premade - <Name>` and `Premade - Current character`) and starts player 2's on its
 //!   main menu, black, with the Load Game page up: its list of saves is the picker. Player
@@ -76,6 +84,8 @@
 //!   - should player 2's window have the focus all the same, its game hands it straight
 //!     back to player 1's window, the next frame ([`p2_give_focus_back`]; a program may give
 //!     the focus away while it holds it).
+//!   - when another program takes the focus, what player 2's controller held is let go in
+//!     the relay ([`p1_watch_focus`]), as player 1's own is (nvf-play `pad/focus.rs`).
 //! - **Player 2's start** ([`start_p2`]): its command line is player 1's as acted on
 //!   ([`p2_args`]; a game started with no arguments has its `--play` only there), its own
 //!   console goes to `split\p2-console.txt`, so what it says before its log is up is kept,
@@ -172,7 +182,7 @@ pub fn halves(pos: IVec2, size: UVec2, layout: Layout) -> [(IVec2, UVec2); 2] {
 
 /// Set in player 2's game (and kept by its restarts, `crate::handoff`): its window never
 /// takes the focus.
-pub const P2_ENV: &str = "NVF_SPLIT_P2";
+pub use nvf_platform::seams::P2_ENV;
 /// Set in player 1's game while split screen is on (kept by a load's restart): the secret of
 /// the lobby opened for player 2, so the new run opens it with the same one.
 const SECRET_ENV: &str = "NVF_SPLIT_SECRET";
@@ -287,6 +297,12 @@ pub struct PadState {
 }
 
 impl PadState {
+    /// Every button up and every axis at rest; still the same controller.
+    fn let_go(&mut self) {
+        self.buttons = Default::default();
+        self.axes = Default::default();
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut b = MAGIC.to_vec();
         b.push(u8::from(self.connected));
@@ -724,6 +740,77 @@ pub(crate) fn is_p1() -> bool {
 /// The variable [`is_p1`] reads.
 const P1_ENV: &str = "NVF_SPLIT_P1";
 
+/// The window system a game runs on, where it matters (Linux): split screen places each
+/// game's window on its half, which X11 allows and Wayland does not [documented: Wayland's
+/// xdg-shell has no request for a window's position on the screen; X11 windows are moved
+/// with ConfigureWindow].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowSystem {
+    /// Not Linux, or neither is there (winit then builds no window).
+    Other = 0,
+    X11 = 1,
+    Wayland = 2,
+}
+
+/// This run's [`WindowSystem`], decided before its window is made ([`window_system_at_start`]).
+static WINDOW_SYSTEM: AtomicU8 = AtomicU8::new(WindowSystem::Other as u8);
+
+fn window_system() -> WindowSystem {
+    match WINDOW_SYSTEM.load(Ordering::Relaxed) {
+        1 => WindowSystem::X11,
+        2 => WindowSystem::Wayland,
+        _ => WindowSystem::Other,
+    }
+}
+
+/// The window system a Linux game takes, from whether Wayland (`WAYLAND_DISPLAY` or
+/// `WAYLAND_SOCKET`) and X11 (`DISPLAY`) are there, read as winit reads them (set and not
+/// empty; vendor/winit `platform_impl/linux` `EventLoop::new`): winit takes Wayland first.
+/// A split screen game (`split`) takes X11 where it is there, which under a Wayland desktop
+/// is XWayland, so its window can be placed on its half [design: split screen keeps two
+/// placed windows; on Linux they are X11 windows].
+fn window_system_for(split: bool, wayland: bool, x11: bool) -> WindowSystem {
+    match (wayland, x11) {
+        (_, true) if split => WindowSystem::X11,
+        (true, _) => WindowSystem::Wayland,
+        (false, true) => WindowSystem::X11,
+        (false, false) => WindowSystem::Other,
+    }
+}
+
+/// Decides this game's window system before Bevy's window plugin builds its event loop
+/// (main.rs, before Bevy's plugins are added): on Linux a split screen game (`split`:
+/// `--split`, `--split-p2`, or [`is_p1`] kept by a load's restart) asks for X11 where
+/// Wayland would be taken (`bevy::winit::window_system`). The line for the log once it is
+/// up, when X11 was asked for. Other systems: nothing.
+pub fn window_system_at_start(split: bool) -> Option<String> {
+    let set = |name: &str| cfg!(target_os = "linux") && std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    let picked = window_system_for(split, wayland, set("DISPLAY"));
+    WINDOW_SYSTEM.store(picked as u8, Ordering::Relaxed);
+    (picked == WindowSystem::X11 && wayland).then(|| {
+        bevy::winit::window_system::set_x11(true);
+        "split: this game's window is an X11 one (XWayland): under Wayland split screen cannot place its windows".to_string()
+    })
+}
+
+/// Why split screen cannot start in this run, if it cannot: on Linux, a game whose window
+/// is a Wayland one (`run`) cannot place it on its half. Where X11 is there too (`x11`, XWayland), a
+/// run started with split screen on gets an X11 window ([`window_system_at_start`]): the
+/// main menu's Split Screen entry starts one (its load restarts the game with `--split`).
+fn split_refused(run: WindowSystem, x11: bool) -> Option<&'static str> {
+    match run {
+        WindowSystem::Wayland if x11 => Some(WAYLAND_RUN),
+        WindowSystem::Wayland => Some(NO_X11),
+        _ => None,
+    }
+}
+
+/// Shown when Add Player 2 is asked in a Linux game on a Wayland window [design].
+const WAYLAND_RUN: &str = "Split screen needs an X11 window here: start it from the main menu's Split Screen entry.";
+/// Shown when a Linux desktop has Wayland and no XWayland [design].
+const NO_X11: &str = "Split screen needs X11 or XWayland, which this desktop doesn't have.";
+
 /// A lobby for this PC only as `p1.txt` names it: `127.0.0.1:<port>#<secret in hex>`.
 pub(crate) fn join_text(port: u16, secret: u64) -> String {
     format!("127.0.0.1:{port}#{secret:x}")
@@ -737,6 +824,28 @@ pub(crate) fn parse_join(text: &str) -> Option<(SocketAddr, u64)> {
     let at: SocketAddr = at.parse().ok().filter(|a: &SocketAddr| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && a.port() != 0)?;
     let secret = u64::from_str_radix(secret, 16).ok().filter(|s| *s != 0)?;
     Some((at, secret))
+}
+
+/// The token player 2's game says Hello with to the lobby whose secret is `secret`: the
+/// same for every run of player 2's game in that lobby, so a run started again (a pick or a
+/// load hands over to a new process, on a new loopback port, without a goodbye) takes back
+/// the slot the last run held, as a known token does (`nvf_coop::net`, a known token is a
+/// guest coming back). A token of its own each run made the host, still holding the last
+/// run's slot, give the new run the next one: player 2's game said `co-op: Joined the
+/// host's game as player 3` [observed: split screen with TTW, a pick from the Load page, logs
+/// nvforever-20261221-053404-23968.log (player 1) and nvforever-20261221-053515-73776.log
+/// (player 2)]. A guest over the network keeps its key's token across runs in the same way
+/// (`coop::connect`). Any join by a loopback code (`127.0.0.1:port#secret`) takes it, which on
+/// this PC is only ever player 2's game; a second game joining by the same code would share
+/// player 2's slot. The token tells the host nothing the Hello's proof does not already carry,
+/// and the host sees the same run's next process by its new loopback port (`Event::Restarted`),
+/// so it forgets the last run's trades and duels [design].
+pub(crate) fn p2_token(secret: u64) -> u64 {
+    // SplitMix64's finaliser over the secret and a constant of this use.
+    let mut z = secret ^ 0x5049_4C41_5945_5232;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).max(1)
 }
 
 /// The lobby player 2's game joins, from player 1's session file in `dir`.
@@ -790,6 +899,7 @@ fn split_asks(
     layout: Res<SplitLayout>,
     mut to_menu: MessageReader<nvf_play::pause::MainMenuRequest>,
     (mut lobby, mut switch, coop): (MessageWriter<nvf_play::lobby::LobbyRequest>, ResMut<nvf_play::lobby::CoopSwitch>, Option<Res<crate::coop::Coop>>),
+    mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     // Quit to Main Menu ends split screen: player 2's game closes and the main menu's run
     // starts without `--split` [design: quitting to the main menu ends split screen; before, the main menu came back in player 1's half with player 2's
@@ -811,8 +921,16 @@ fn split_asks(
     if split.available == elsewhere {
         split.available = !elsewhere;
     }
+    let refused = split_refused(window_system(), std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()));
     match split.ask.take() {
         Some(true) if elsewhere => warn!("split: this game is in a network lobby (a guest, or its host): no split screen here"),
+        Some(true) if p1.is_none() && refused.is_some() => {
+            let why = refused.unwrap_or_default();
+            warn!("split: not started: this game's window is a Wayland one, which cannot be placed on its half ({why})");
+            if let Some(c) = corner.as_mut() {
+                c.push(fnv_util::words::tr(why).to_string().into());
+            }
+        }
         Some(true) if p1.is_none() => {
             // Co-op is off by default: starting split screen from the command line turns
             // it on for this run (not kept).
@@ -1098,8 +1216,7 @@ fn p1_route_pads(
                     if r.p2 == Some(c.gamepad) {
                         r.p2 = None;
                         r.state.connected = false;
-                        r.state.buttons = Default::default();
-                        r.state.axes = Default::default();
+                        r.state.let_go();
                         say("Player 2's controller unplugged".to_string(), tr("Player 2's controller unplugged").to_string());
                     } else if r.p1 == Some(c.gamepad) {
                         r.p1 = None;
@@ -1231,8 +1348,15 @@ fn p1_watch_focus(mut p1: ResMut<P1>, windows: Query<&Window, With<PrimaryWindow
         info!("split: focus: player 1's window has it (the keyboard, mouse and controllers reach this game)");
     } else {
         let fg = foreground_window();
-        let whose = if fg.is_some() && fg == p1.p2_hwnd { "player 2's window (which gives it back)" } else { "another program's window" };
+        let given_back = fg.is_some() && fg == p1.p2_hwnd;
+        let whose = if given_back { "player 2's window (which gives it back)" } else { "another program's window" };
         info!("split: focus: player 1's window lost it to {whose}");
+        // Nothing more is told of player 2's controller while the focus is away: what it
+        // held is let go in player 2's game too, as this game lets go of its own (nvf-play
+        // `pad/focus.rs`, #10909).
+        if !given_back {
+            p1.pads.state.let_go();
+        }
     }
 }
 
@@ -1375,7 +1499,9 @@ fn p1_session(
                         (Some(data), Some(sim), Some(play)) => {
                             let opening = fnv_game::split_premade::Opening::find(data, sim.refs);
                             let location = opening.outside.map(|o| nvf_play::console::place_name(&play.0, o.cell.0));
-                            Some(PremadeData { data, forms: sim.forms, plugins: nvf_play::save::plugin_list(&play.0), opening, location })
+                            // The four premades, and what code mods registered beside them (#9735).
+                            let premades = fnv_game::split_premade::offered(script.as_deref().and_then(|s| s.rt.as_ref()).map_or(&[], |rt| &rt.game.split_premades));
+                            Some(PremadeData { data, forms: sim.forms, plugins: nvf_play::save::plugin_list(&play.0), opening, location, premades })
                         }
                         _ => None,
                     };
@@ -1387,9 +1513,12 @@ fn p1_session(
                     match start_p2(&p1.dir, p2_half, game.as_ref()) {
                         Ok(child) => p1.p2_child = Some(child),
                         Err(e) => {
-                            warn!("split: player 2's game not started: {e}");
+                            warn!("split: player 2's game not started: {}", e.why);
                             if let Some(c) = corner.as_mut() {
-                                c.push(fnv_util::words::tr(P2_STOPPED).to_string().into());
+                                let home = p1.dir.parent().unwrap_or(&p1.dir);
+                                let text = p2_not_started_text(e.kind, &crate::crash::redact(&home.display().to_string()));
+                                // Long enough to read the folder and what to allow.
+                                c.push(nvf_play::script_events::Note { text, seconds: Some(P2_REFUSED_SECONDS), ..Default::default() });
                             }
                             split.ask = Some(false);
                             return;
@@ -1542,24 +1671,27 @@ struct PremadeData {
     opening: fnv_game::split_premade::Opening,
     /// The name of the place outside Doc Mitchell's house, for the load list.
     location: Option<String>,
+    /// The premade characters player 2 picks from (`fnv_game::split_premade::offered`).
+    premades: Vec<fnv_game::split_premade::Premade>,
 }
 
 /// Starts player 2's game: this program again, joining this game's lobby for this PC
-/// ([`p2_join`]), in its own home on player 2's half. Its saves are the four premades
+/// ([`p2_join`]), in its own home on player 2's half. Its saves are the premades
 /// ([`premade_saves`]), and it starts on its main menu, black, with the Load Game page up
 /// ([`p2_picker`]), so player 2 picks one there.
-fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) -> Result<std::process::Child, String> {
+fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) -> Result<std::process::Child, NotStarted> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let home = dir.join("p2-home");
-    std::fs::create_dir_all(home.join("saves")).map_err(|e| e.to_string())?;
-    let mine = fnv_install::EngineHome::user().ok_or("no home folder")?;
+    let mine = fnv_install::EngineHome::user().ok_or_else(|| NotStarted::from("no home folder".to_string()))?;
     let theirs = fnv_install::EngineHome::new(&home);
+    std::fs::create_dir_all(theirs.saves()).map_err(|e| NotStarted::io(&theirs.saves(), e))?;
     // Player 2 plays with player 1's settings (the game's folder among them) and load order.
+    nvf_play::ini_file::finish(nvf_play::ini_file::FINISH_WAIT);
     let _ = std::fs::copy(mine.config_file(), theirs.config_file());
     if mine.plugins_file().is_file() {
         let _ = std::fs::copy(mine.plugins_file(), theirs.plugins_file());
     }
-    let made = premade_saves(&mine.saves(), &home, game)?;
+    let made = premade_saves(&mine.saves(), &theirs, game)?;
     let args = p2_args(&crate::command_line(), dir, (at, size));
     // What player 2's game writes before its log is up (a refused command line, a game
     // folder it cannot use) and its console after, where player 1's game can read it
@@ -1567,8 +1699,8 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
     let console_path = dir.join(P2_CONSOLE);
     // Appended to, so [`trim_console`] can cut it down while player 2's game writes it.
     let _ = std::fs::write(&console_path, b"");
-    let console = std::fs::OpenOptions::new().create(true).append(true).open(&console_path).map_err(|e| format!("{}: {e}", console_path.display()))?;
-    let console2 = console.try_clone().map_err(|e| e.to_string())?;
+    let console = std::fs::OpenOptions::new().create(true).append(true).open(&console_path).map_err(|e| NotStarted::io(&console_path, e))?;
+    let console2 = console.try_clone().map_err(|e| NotStarted::io(&console_path, e))?;
     info!("split: player 2's command line: {} {}", exe.display(), args.join(" "));
     let mut cmd = std::process::Command::new(exe);
     cmd.stdin(std::process::Stdio::null()).stdout(console).stderr(console2);
@@ -1588,7 +1720,7 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
         .env_remove(SECRET_ENV)
         .env_remove(test_pads::ENV)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| NotStarted { kind: Some(e.kind()), why: e.to_string() })?;
     info!("split: player 2's game started (pid {}) to pick from {made}", child.id());
     write_file(&dir.join("p2.txt"), &format!("pid={}\n{}", child.id(), started_line(child.id())));
     Ok(child)
@@ -1621,6 +1753,62 @@ fn trim_console(path: &Path, max: u64, keep: u64) -> bool {
 /// What player 1 is told when player 2's game could not start or stopped (its corner
 /// messages; the reason is in the log).
 const P2_STOPPED: &str = "Player 2's game stopped. Split screen ended; the log says why.";
+
+/// What player 1 is told when player 2's game could not start because a file it needs in
+/// NVForever's home could not be written (#9225: a player's `p2-console.txt` open was
+/// refused, "Access is denied. (os error 5)", while the same home was read). `{folder}` is
+/// the home, with the player's own folder as `%USERPROFILE%` ([`crate::crash::redact`]).
+/// What may refuse it is a [hypothesis] from that report: Windows Security's Controlled
+/// Folder Access, the folder's permissions, or a OneDrive-kept Documents folder.
+const P2_WRITE_REFUSED: &str = "Player 2's game could not start: Windows refused writing to {folder}. Allow NVForever in Windows Security's Controlled folder access, or check the folder's permissions or OneDrive, then try again.";
+
+/// The seconds [`P2_WRITE_REFUSED`] and [`P2_STOPPED`] stay when player 2's game did not
+/// start [design: long enough to read a folder and what to allow].
+const P2_REFUSED_SECONDS: f32 = 8.0;
+
+/// Why player 2's game did not start ([`start_p2`]): what the log says, and the kind of
+/// the file error behind it when there was one, which chooses the corner message
+/// ([`p2_not_started_text`]).
+#[derive(Debug)]
+struct NotStarted {
+    why: String,
+    kind: Option<std::io::ErrorKind>,
+}
+
+impl NotStarted {
+    /// A file error on `path`.
+    fn io(path: &Path, e: std::io::Error) -> NotStarted {
+        NotStarted { kind: Some(e.kind()), why: format!("{}: {e}", path.display()) }
+    }
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> NotStarted {
+        NotStarted { why, kind: None }
+    }
+}
+
+/// A save that could not be written keeps its file error's kind.
+impl From<fnv_save::SaveError> for NotStarted {
+    fn from(e: fnv_save::SaveError) -> NotStarted {
+        let kind = match &e {
+            fnv_save::SaveError::Io(_, io) => Some(io.kind()),
+            _ => None,
+        };
+        NotStarted { why: e.to_string(), kind }
+    }
+}
+
+/// Player 1's corner message when player 2's game did not start: a refused write
+/// (`PermissionDenied`, and `ReadOnlyFilesystem`) says which folder and what to allow
+/// ([`P2_WRITE_REFUSED`]); anything else is [`P2_STOPPED`], its reason in the log.
+fn p2_not_started_text(kind: Option<std::io::ErrorKind>, folder: &str) -> String {
+    use std::io::ErrorKind;
+    match kind {
+        Some(ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => fnv_util::words::tr(P2_WRITE_REFUSED).replace("{folder}", folder),
+        _ => fnv_util::words::tr(P2_STOPPED).to_string(),
+    }
+}
 
 /// Player 2's command line, from this game's as acted on (`line`: main.rs `command_line`,
 /// with the mode a start without one gets, `--play --menu`): without this game's load,
@@ -1725,7 +1913,7 @@ fn premade_stem(name: &str) -> String {
 
 /// The file name (stem) of the copy of player 1's current character.
 fn continue_stem() -> String {
-    format!("{GENERATED_PREFIX}Current character")
+    premade_stem(fnv_game::split_premade::CURRENT_CHARACTER)
 }
 
 /// One save [`premade_saves`] makes: its file name (stem), header, picture and body.
@@ -1736,22 +1924,66 @@ struct Generated {
     body: Vec<u8>,
 }
 
-/// Writes `saves` into `dir` (each over its own last session's file) and nothing else:
-/// player 2's own saves in `dir` stay where they are. Errors if a stem is not a name a
-/// save may be written under, or does not carry [`GENERATED_PREFIX`].
-fn write_generated(dir: &Path, saves: &[Generated]) -> Result<(), String> {
+/// Writes `saves` into the saves folder of player 2's home `theirs` (each over its own last
+/// session's file), takes away those of the last session that are not among them
+/// ([`remove_stale`]), and touches nothing else: player 2's own saves there stay where they
+/// are. The folder is [`fnv_install::EngineHome::saves`], the one player 2's Load Game page
+/// lists: a nightly's is `saves\Nightly`, and characters written to plain `saves` never
+/// showed there. Errors if a stem is not a name a save may be written under, or does not
+/// carry [`GENERATED_PREFIX`].
+fn write_generated(theirs: &fnv_install::EngineHome, saves: &[Generated]) -> Result<(), NotStarted> {
+    let dir = &theirs.saves();
+    if let Some(g) = saves.iter().find(|g| !g.stem.starts_with(GENERATED_PREFIX)) {
+        return Err(format!("{}: not a reserved name", g.stem).into());
+    }
+    remove_stale(dir, saves);
+    let mut list = String::new();
     for g in saves {
-        if !g.stem.starts_with(GENERATED_PREFIX) {
-            return Err(format!("{}: not a reserved name", g.stem));
+        let to = fnv_save::path_of(dir, &g.stem)?;
+        fnv_save::write(&to, &g.header, &g.shot, &g.body, false)?;
+        if let Ok(bytes) = std::fs::read(&to) {
+            list.push_str(&format!("{:016x} {}\n", fingerprint(&bytes), g.stem));
         }
-        let to = fnv_save::path_of(dir, &g.stem).map_err(|e| e.to_string())?;
-        fnv_save::write(&to, &g.header, &g.shot, &g.body, false).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = std::fs::write(dir.join(GENERATED_LIST), list) {
+        warn!("split: the list of player 2's generated saves was not written: {e}");
     }
     Ok(())
 }
 
-/// Player 2's generated saves, in `<p2 home>\saves`: one per premade (`Premade - <Name>`:
-/// the premade's defaults on top of this game's newest save,
+/// The list of the saves [`write_generated`] wrote last, beside them: a line each, the
+/// file's [`fingerprint`] and its stem.
+const GENERATED_LIST: &str = "generated.txt";
+
+/// FNV-1a, 64 bits: enough to tell a file this wrote from one saved over it since.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3))
+}
+
+/// Removes the saves of premades this session does not offer (their mod is gone, or
+/// renamed one), so player 2's list no longer shows them. Only a file the list names and
+/// that is still as it was written goes: one a player saved under such a name, or over a
+/// generated one, stays.
+fn remove_stale(dir: &Path, saves: &[Generated]) {
+    let Ok(list) = std::fs::read_to_string(dir.join(GENERATED_LIST)) else { return };
+    for (print, stem) in list.lines().filter_map(|l| l.split_once(' ')) {
+        if !stem.starts_with(GENERATED_PREFIX) || saves.iter().any(|g| g.stem.eq_ignore_ascii_case(stem)) {
+            continue;
+        }
+        let Ok(path) = fnv_save::path_of(dir, stem) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if u64::from_str_radix(print, 16) != Ok(fingerprint(&bytes)) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => info!("split: removed {stem}: no premade of that name is offered now"),
+            Err(e) => warn!("split: {stem} was not removed: {e}"),
+        }
+    }
+}
+
+/// Player 2's generated saves, in the saves folder of its home `theirs`: one per premade
+/// (`Premade - <Name>`: the premade's defaults on top of this game's newest save,
 /// `fnv_game::split_premade::premade_snapshot`) and a copy of player 1's current character
 /// (`Premade - Current character`: this game's newest save as it is; joining takes only
 /// the character, the world is the host's). They are fresh templates, rewritten each
@@ -1760,16 +1992,15 @@ fn write_generated(dir: &Path, saves: &[Generated]) -> Result<(), String> {
 /// Player 2's own saves in that folder (those its game made, including any made from these)
 /// are not touched: they show on the Load Game page beside the generated ones. Returns what
 /// was made, for the log.
-fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) -> Result<String, String> {
-    use fnv_game::split_premade::{premade_snapshot, resolve, PREMADES};
-    let saves = p2_home.join("saves");
-    let Some(game) = game else { return Err("the game's data is not loaded yet".into()) };
+fn premade_saves(host_saves: &Path, theirs: &fnv_install::EngineHome, game: Option<&PremadeData>) -> Result<String, NotStarted> {
+    use fnv_game::split_premade::{premade_snapshot, resolve};
+    let Some(game) = game else { return Err("the game's data is not loaded yet".to_string().into()) };
     // The base of them all: this game's newest save, read once.
     let b = read_base(host_saves, &game.plugins)?;
     let mut made = Vec::new();
     let mut out = Vec::new();
-    for (n, p) in PREMADES.iter().enumerate() {
-        let r = resolve(p, |e| game.data.by_edid(e), game.forms, b.header.saved_unix ^ (n as u64 + 1));
+    for (n, p) in game.premades.iter().enumerate() {
+        let r = resolve(p, |e| game.data.by_edid(e), game.forms, b.header.saved_unix ^ (n as u64 + 1)).only_a_trait(p, game.data);
         if !r.missing.is_empty() {
             warn!("split: {}: not in the load order: {}", p.name, r.missing.join(", "));
         }
@@ -1782,7 +2013,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
         }
         let mut h = b.header.clone();
         h.kind = fnv_save::SaveKind::Manual;
-        h.player_name = p.name.to_string();
+        h.player_name = p.name.clone();
         h.level = 1;
         h.plugins = game.plugins.clone();
         // Its place: right outside Doc Mitchell's house (where a load starts it).
@@ -1792,8 +2023,8 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
                 h.location = l.clone();
             }
         }
-        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        out.push(Generated { stem: premade_stem(p.name), header: h, shot: b.shot.clone(), body: bytes });
+        let bytes = fnv_game::snapshot_serde::save_body_to_vec(&body).map_err(|e| e.to_string())?;
+        out.push(Generated { stem: premade_stem(&p.name), header: h, shot: b.shot.clone(), body: bytes });
         made.push(format!("{} (defaults)", p.name));
     }
     // Player 1's current character as it is: nothing held, nothing mid-reload.
@@ -1803,10 +2034,10 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
     let mut h = b.header.clone();
     h.kind = fnv_save::SaveKind::Manual;
     h.plugins = game.plugins.clone();
-    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let bytes = fnv_game::snapshot_serde::save_body_to_vec(&body).map_err(|e| e.to_string())?;
     made.push(format!("{} ({})", continue_stem(), h.player_name));
     out.push(Generated { stem: continue_stem(), header: h, shot: b.shot.clone(), body: bytes });
-    write_generated(&saves, &out)?;
+    write_generated(theirs, &out)?;
     Ok(made.join(", "))
 }
 
@@ -2096,7 +2327,7 @@ fn p2_session(time: Res<Time<Real>>, mut p2: ResMut<P2>, mut windows: Query<(&mu
 }
 
 /// Player 2's game starts on its main menu, black, joining player 1's lobby for this PC
-/// ([`p2_join`]). This opens the Load Game page once, which lists the four premades' saves
+/// ([`p2_join`]). This opens the Load Game page once, which lists the premades' saves
 /// ([`premade_saves`]) and is player 2's picker: picking one loads it (`nvf_play::save`,
 /// `crate::handoff`), in a new run started with `--load <Name>.nvfsave`, which joins again.
 /// Back from the page ends split screen [design: the simpler of reopening the picker and
@@ -2395,9 +2626,39 @@ fn process_started(pid: u32) -> Option<u64> {
     }
 }
 
-#[cfg(not(windows))]
+/// When process `pid` began (Linux: clock ticks after boot, `/proc/<pid>/stat`); `None` for
+/// one that is gone or has ended (a zombie).
+#[cfg(target_os = "linux")]
+fn process_started(pid: u32) -> Option<u64> {
+    proc_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).filter(|s| s.running).map(|s| s.started)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_started(_pid: u32) -> Option<u64> {
     None
+}
+
+/// What split screen reads of a Linux process's `/proc/<pid>/stat` line.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStat {
+    /// Not ended: a zombie (`Z`, ended but not yet waited for, as player 2's game is to
+    /// player 1's until it is reaped) or dead (`X`) process is not running.
+    running: bool,
+    /// Field 22, `starttime`: when it began, in clock ticks after boot.
+    started: u64,
+}
+
+/// A `/proc/<pid>/stat` line read [documented: proc(5), /proc/pid/stat: field 3 `state`,
+/// field 22 `starttime`]. Field 2 is the program's name in parentheses, which may itself
+/// hold spaces and parentheses, so the fields after it are counted from its last `)`.
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat(text: &str) -> Option<ProcStat> {
+    let mut rest = text[text.rfind(')')? + 1..].split_ascii_whitespace();
+    let state = rest.next()?;
+    // Fields 4 to 21, then 22.
+    let started = rest.nth(18)?.parse().ok()?;
+    Some(ProcStat { running: !matches!(state, "Z" | "X" | "x"), started })
 }
 
 /// Whether process `pid` is running.
@@ -2418,7 +2679,15 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Whether process `pid` is running (Linux: its `/proc` entry is there and it has not
+/// ended). Before, this was always true on Linux, so a player 2 whose player 1 had gone
+/// never quit ([`P1_GONE`]) and player 1 never saw player 2's game gone ([`P2_GONE`]).
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    process_started(pid).is_some()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_alive(_pid: u32) -> bool {
     true
 }
@@ -2560,6 +2829,27 @@ pub(crate) mod test_pads {
 
 #[cfg(test)]
 mod tests {
+    /// Player 2's game not started for a refused write (#9225): the corner message names
+    /// the folder and what to allow; for any other reason it is the plain one, the reason
+    /// in the log.
+    #[test]
+    fn a_refused_write_names_the_folder_and_what_to_allow() {
+        use std::io::ErrorKind;
+        let folder = r"%USERPROFILE%\Documents\My Games\NVForever";
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            let text = p2_not_started_text(Some(kind), folder);
+            assert!(text.contains(folder) && text.contains("Controlled folder access") && !text.contains("{folder}"), "{kind:?}: {text}");
+        }
+        for kind in [None, Some(ErrorKind::NotFound), Some(ErrorKind::Other), Some(ErrorKind::StorageFull)] {
+            assert_eq!(p2_not_started_text(kind, folder), P2_STOPPED, "{kind:?}");
+        }
+        // The kind is kept from a file error, and from a save's.
+        let denied = || std::io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(NotStarted::io(Path::new("p2-console.txt"), denied()).kind, Some(ErrorKind::PermissionDenied));
+        assert_eq!(NotStarted::from(fnv_save::SaveError::Io("a.fos".into(), denied())).kind, Some(ErrorKind::PermissionDenied));
+        assert_eq!(NotStarted::from("no save yet".to_string()).kind, None);
+    }
+
     /// A single player's frames never run the backdrop's system; split screen's do, and
     /// the frame after it ends runs it once more (the backdrop comes down), then never.
     #[test]
@@ -2723,8 +3013,12 @@ mod tests {
         let mut s = PadState { name: "Xbox Wireless Controller".into(), vendor: Some(0x045E), product: None, connected: true, ..default() };
         s.buttons[0] = 1.0;
         s.axes[3] = -0.25;
-        assert_eq!(PadState::decode(&s.encode()), Some(s));
+        assert_eq!(PadState::decode(&s.encode()), Some(s.clone()));
         assert_eq!(PadState::decode(b"XXXX"), None);
+        // The focus gone to another program (#10909): the same controller, nothing held.
+        s.let_go();
+        let still = PadState { name: s.name.clone(), vendor: s.vendor, connected: true, ..default() };
+        assert_eq!(PadState::decode(&s.encode()), Some(still));
         // A name that is too long is cut at a character, never in the middle of one.
         let long = PadState { name: "\u{e9}".repeat(100), connected: true, ..default() };
         let back = PadState::decode(&long.encode()).expect("the cut name still decodes");
@@ -2784,12 +3078,80 @@ mod tests {
         assert_eq!(live_pid(&format!("pid={me}\n{}", started_line(me))), Some(me));
         assert_eq!(live_pid("pid=nope\n"), None);
         assert_eq!(live_pid("hwnd=1\n"), None);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let began = process_started(me).expect("start time");
             assert_eq!(live_pid(&format!("pid={me}\nstarted={}\n", began + 10_000_000)), None, "a reused number");
             assert_eq!(live_pid(&format!("pid={me}\nstarted={began}\n")), Some(me));
         }
+    }
+
+    /// A Linux `/proc/<pid>/stat` line: the state and start time are counted from the
+    /// name's last `)`, so a name with spaces and parentheses reads right; an ended
+    /// (zombie or dead) process is not running; a cut or garbled line reads as nothing.
+    #[test]
+    fn a_linux_process_line_gives_its_state_and_start() {
+        let line = |name: &str, state: &str| format!("4242 ({name}) {state} 1 4242 4242 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 9 0 123456 1000000 300 18446744073709551615 1 1 0 0 0 0 0 4096 0 0 0 17 3 0 0 0 0 0\n");
+        assert_eq!(proc_stat(&line("nvforever", "S")), Some(ProcStat { running: true, started: 123456 }));
+        assert_eq!(proc_stat(&line("nv forever) (x", "R")), Some(ProcStat { running: true, started: 123456 }), "a name with spaces and parentheses");
+        assert_eq!(proc_stat(&line("nvforever", "Z")), Some(ProcStat { running: false, started: 123456 }), "ended, not yet waited for");
+        assert_eq!(proc_stat(&line("nvforever", "X")).map(|s| s.running), Some(false));
+        assert_eq!(proc_stat("4242 (nvforever) S 1 2 3"), None, "cut short");
+        assert_eq!(proc_stat("no name here"), None);
+        assert_eq!(proc_stat(&line("nvforever", "S").replace("123456", "soon")), None);
+    }
+
+    /// On Linux a split screen game takes X11 wherever it is there (XWayland under a
+    /// Wayland desktop), so its window can be placed; any other game keeps winit's own
+    /// pick (Wayland first). Without X11 a split screen game is on Wayland too.
+    #[test]
+    fn a_split_screen_game_takes_x11_where_there_is_one() {
+        use WindowSystem::*;
+        for (split, wayland, x11, want) in [
+            (true, true, true, X11),
+            (true, false, true, X11),
+            (true, true, false, Wayland),
+            (true, false, false, Other),
+            (false, true, true, Wayland),
+            (false, false, true, X11),
+            (false, true, false, Wayland),
+            (false, false, false, Other),
+        ] {
+            assert_eq!(window_system_for(split, wayland, x11), want, "split {split}, Wayland {wayland}, X11 {x11}");
+        }
+    }
+
+    /// Split screen does not start on a Wayland window: where XWayland is there the player
+    /// is sent to the main menu's entry (whose restart gets an X11 window), else told there
+    /// is no X11. Any other window starts it.
+    #[test]
+    fn split_screen_is_refused_only_on_a_wayland_window() {
+        assert_eq!(split_refused(WindowSystem::Wayland, true), Some(WAYLAND_RUN));
+        assert_eq!(split_refused(WindowSystem::Wayland, false), Some(NO_X11));
+        for x11 in [true, false] {
+            assert_eq!(split_refused(WindowSystem::X11, x11), None);
+            assert_eq!(split_refused(WindowSystem::Other, x11), None);
+        }
+    }
+
+    /// Linux: a process that has ended is not running, even before its parent has waited
+    /// for it (a zombie, as player 2's game is to player 1's until reaped), and its number
+    /// then names nothing; this game's own process is running and has a start time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_linux_process_is_not_running() {
+        let me = std::process::id();
+        assert!(process_alive(me) && process_started(me).is_some());
+        let mut child = std::process::Command::new("true").spawn().expect("a child that ends at once");
+        let pid = child.id();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_alive(pid) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid), "ended, not yet waited for");
+        assert_eq!(live_pid(&format!("pid={pid}\n")), None);
+        child.wait().expect("reaped");
+        assert!(!process_alive(pid), "reaped");
     }
 
     /// Player 2's console never grows without bound: past the limit it keeps its last lines.
@@ -2932,6 +3294,20 @@ mod tests {
         for bad in ["192.168.1.2:47960#abc", "10.0.0.1:1#1", "8.8.8.8:53#1", "127.0.0.1:0#1", "[::1]:5000#1", "127.0.0.2:5000#1", "127.255.255.254:5000#1", "localhost:5000#1", "127.0.0.1:5#0", "127.0.0.1:5", "127.0.0.1:5#zz", "#1", "ABCD-EFGH", "", " "] {
             assert_eq!(parse_join(bad), None, "{bad:?}");
         }
+    }
+
+    /// Every run of player 2's game in one lobby says Hello with one token, so a run started
+    /// again takes back its slot; another lobby's token differs, none is 0 and none is the
+    /// secret.
+    #[test]
+    fn player_twos_runs_in_one_lobby_share_a_token() {
+        for secret in [1u64, 0xabc, 0x5049_4C41_5945_5232, u64::MAX] {
+            assert_ne!(p2_token(secret), 0, "{secret:#x}");
+            assert_ne!(p2_token(secret), secret, "{secret:#x}");
+        }
+        assert_ne!(p2_token(0xabc), p2_token(0xabd));
+        let (_, secret) = parse_join(&join_text(51_234, 0xfeed)).unwrap();
+        assert_eq!(p2_token(secret), p2_token(0xfeed), "the token follows the join text's secret");
     }
 
     /// What `split_ui` asks for with neither player's resource and no ask: the run's own scales.
@@ -3165,10 +3541,10 @@ four
         Generated { stem: stem.into(), header, shot: Vec::new(), body: body.as_bytes().to_vec() }
     }
 
-    fn session(dir: &Path, tag: &str) {
+    fn session(home: &fnv_install::EngineHome, tag: &str) {
         let mut all: Vec<Generated> = ["Ranger", "Bruiser", "Talker", "Scout"].iter().map(|n| generated(&premade_stem(n), n, tag)).collect();
         all.push(generated(&continue_stem(), "Courier", tag));
-        write_generated(dir, &all).unwrap();
+        write_generated(home, &all).unwrap();
     }
 
     fn body_of(dir: &Path, stem: &str) -> Vec<u8> {
@@ -3177,9 +3553,11 @@ four
 
     #[test]
     fn generated_saves_are_written_and_player_2s_own_stay_across_sessions() {
-        let dir = std::env::temp_dir().join(format!("nvf-p2-saves-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        session(&dir, "one");
+        let root = std::env::temp_dir().join(format!("nvf-p2-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = fnv_install::EngineHome::new(&root);
+        let dir = home.saves();
+        session(&home, "one");
         for n in ["Ranger", "Bruiser", "Talker", "Scout"] {
             assert_eq!(body_of(&dir, &premade_stem(n)), b"one", "{n}");
         }
@@ -3194,27 +3572,81 @@ four
             fnv_save::write(&to, &g.header, &g.shot, &g.body, false).unwrap();
         }
         // The next session rewrites the generated ones and leaves player 2's alone.
-        session(&dir, "two");
+        session(&home, "two");
         for n in own {
             assert_eq!(body_of(&dir, n), format!("mine {n}").as_bytes(), "{n} untouched");
         }
         assert_eq!(body_of(&dir, &premade_stem("Ranger")), b"two", "a fresh template");
         assert_eq!(body_of(&dir, &continue_stem()), b"two");
         assert!(!dir.join("old-saves").exists() && !dir.parent().unwrap().join("old-saves").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each channel's build finds the characters in the folder its own Load Game page lists,
+    /// and leaves the other channels' files in the shared home alone.
+    #[test]
+    fn generated_saves_go_where_each_channels_load_page_lists_them() {
+        use nvf_build::Channel;
+        let root = std::env::temp_dir().join(format!("nvf-p2-channels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let channels = [(Channel::Stable, "saves"), (Channel::Nightly, "saves/Nightly"), (Channel::Profiler, "saves/Profiler")];
+        let mut want: Vec<String> = ["Ranger", "Bruiser", "Talker", "Scout"].map(premade_stem).to_vec();
+        want.push(continue_stem());
+        want.sort();
+        for (channel, folder) in channels {
+            let home = fnv_install::EngineHome::new(&root).for_channel(channel);
+            session(&home, channel.as_str());
+            // The Load Game page's own list (`fnv_save::list` of the home's saves).
+            let mut listed: Vec<String> = fnv_save::list(&root.join(folder)).into_iter().map(|(p, _)| p.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+            listed.sort();
+            assert_eq!(listed, want, "{channel:?}");
+        }
+        for (channel, folder) in channels {
+            assert_eq!(body_of(&root.join(folder), &continue_stem()), channel.as_str().as_bytes(), "{channel:?}: no other channel wrote over it");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A premade no longer offered goes from player 2's list; a save a player made under
+    /// such a name, or over a generated one, stays.
+    #[test]
+    fn a_premade_no_longer_offered_loses_its_generated_save() {
+        let root = std::env::temp_dir().join(format!("nvf-p2-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = fnv_install::EngineHome::new(&root);
+        let dir = home.saves();
+        let there = |n: &str| fnv_save::path_of(&dir, &premade_stem(n)).unwrap().exists();
+        let own = |n: &str| {
+            let g = generated(&premade_stem(n), "Mine", "mine");
+            fnv_save::write(&fnv_save::path_of(&dir, &g.stem).unwrap(), &g.header, &g.shot, &g.body, false).unwrap();
+        };
+        let with = |names: &[&str]| {
+            let all: Vec<Generated> = names.iter().map(|n| generated(&premade_stem(n), n, "x")).collect();
+            write_generated(&home, &all).unwrap();
+        };
+        with(&["Ranger", "Medic", "Cook"]);
+        own("Typed");
+        own("Cook");
+        with(&["Ranger"]);
+        assert!(there("Ranger") && !there("Medic"), "the mod's premade is gone");
+        assert!(there("Typed") && there("Cook"), "player 2's own saves stay");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn generated_names_cannot_be_the_names_player_2s_game_gives_its_saves() {
-        use fnv_game::split_premade::PREMADES;
-        let mut stems: Vec<String> = PREMADES.iter().map(|p| premade_stem(p.name)).collect();
+        // The four premades and names a mod may register (`split_premade::valid_name`).
+        let mut names: Vec<String> = fnv_game::split_premade::premades().map(|p| p.name).to_vec();
+        names.extend(["Test One", "Test-2", "x"].map(String::from));
+        assert!(names.iter().all(|n| fnv_game::split_premade::valid_name(n)));
+        let mut stems: Vec<String> = names.iter().map(|n| premade_stem(n)).collect();
         stems.push(continue_stem());
         for s in &stems {
             assert!(fnv_save::check_manual_name(s).is_ok(), "{s} is a name a save may have");
             assert!(s.starts_with(GENERATED_PREFIX));
             // Not `Save <n>`, not a rolling slot, not a bare premade name.
             assert!(!s.starts_with("Save ") && !["quicksave", "autosave", "systemsave"].iter().any(|r| r.eq_ignore_ascii_case(s)));
-            assert!(!PREMADES.iter().any(|p| p.name.eq_ignore_ascii_case(s)) && !s.eq_ignore_ascii_case("Continue"));
+            assert!(!names.iter().any(|n| n.eq_ignore_ascii_case(s)) && !s.eq_ignore_ascii_case("Continue"));
         }
         let mut sorted = stems.clone();
         sorted.sort_by_key(|s| s.to_lowercase());
@@ -3222,7 +3654,7 @@ four
         assert_eq!(sorted.len(), stems.len(), "no two generated saves share a name");
         // Never writes under a name outside the reserved prefix.
         let dir = std::env::temp_dir().join(format!("nvf-p2-reserved-{}", std::process::id()));
-        assert!(write_generated(&dir, &[generated("Save 1", "x", "")]).is_err());
+        assert!(write_generated(&fnv_install::EngineHome::new(&dir), &[generated("Save 1", "x", "")]).is_err());
         assert!(!dir.exists());
     }
 }

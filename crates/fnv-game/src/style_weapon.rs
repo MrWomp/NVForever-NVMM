@@ -94,7 +94,8 @@ impl Game<'_> {
     /// The weapon `actor` should swap to now, if any (module notes).
     pub fn style_weapon_swap(&mut self, actor: FormId) -> Option<FormId> {
         // SetPreventWeaponSwitch: no swap of its own (`Game::prevent_weapon_switch`).
-        if actor == FormId::PLAYER_REF || self.is_dead(actor) || self.prevent_weapon_switch(actor) {
+        // Nor of a grenade held to throw (`crate::rearm`, "Thrown at range").
+        if actor == FormId::PLAYER_REF || self.is_dead(actor) || self.prevent_weapon_switch(actor) || self.rearms.thrown.contains_key(&actor) {
             return None;
         }
         // An NPC, or a creature that takes up people's weapons (`Game::rearms`: a super
@@ -127,8 +128,8 @@ impl Game<'_> {
             .iter()
             .filter(|&(i, n)| n > 0 && Some(i) != held && inv.has_sound(i))
             .filter_map(|(i, _)| {
-                let it = forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs)?;
-                Some((i, it.weapon_damage.unwrap_or(0.0), reach(i)))
+                self.world.resolve_item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs)?;
+                Some((i, self.world.effective_weapon_damage(i).unwrap_or(0.0), reach(i)))
             })
             .collect();
         pick(&carried, restriction)

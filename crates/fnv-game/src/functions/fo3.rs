@@ -30,6 +30,11 @@ pub fn get_pc_is_race(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Strin
     yes(g.actor_race(FormId::PLAYER_REF) == Some(a.form(0)?))
 }
 
+/// Report the request even when the actor is stationary.
+pub fn get_force_run(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    yes(g.force_run(ctx.subject()?))
+}
+
 /// `actor.GetForceSneak`: SetForceSneak's flag on the caller [documented: catalogue
 /// summary].
 pub fn get_force_sneak(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
@@ -200,7 +205,7 @@ pub fn set_faction_reaction(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
 // ---- Cells and the world ----------------------------------------------------------------
 
 /// Whether `cell` is an exterior cell (in a worldspace).
-pub(crate) fn exterior(g: &Game, cell: FormId) -> bool {
+pub fn exterior(g: &Game, cell: FormId) -> bool {
     g.world.placed.cell_world.contains_key(&cell)
 }
 
@@ -232,6 +237,13 @@ pub fn reset_interior(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Strin
         return Err(format!("{} is an exterior cell: ResetInterior refused", g.data.name(cell)));
     }
     g.forms.expired_cells.insert(cell);
+    none()
+}
+
+/// `PurgeCellBuffers`: the cells left and still kept are dropped, so that coming back runs
+/// their OnLoad blocks (`crate::kept_cells`) [observed: observer capture p101].
+pub fn purge_cell_buffers(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    g.purge_kept_cells();
     none()
 }
 
@@ -290,10 +302,11 @@ pub fn trigger_lod_apocalypse(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Val
 /// `TriggerHitShader [strength]`: the screen blurs as when the player is staggered, at
 /// `strength` [documented: GECK wiki TriggerHitShader]. Without an argument (The Pitt
 /// calls it so, observed: ThePitt.esm SCPT 0x0800A740) the strength is 1 [hypothesis].
-/// Kept for the engine (`UiRequests::hit_shaders`); nothing draws it yet.
+/// Kept for the engine (`UiRequests::hit_shaders`, the newest
+/// [`crate::bounded_queue::MAX_QUEUED`]); nothing draws it yet.
 pub fn trigger_hit_shader(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let s = Some(a.num_or(0, 1.0)).filter(|v| v.is_finite()).unwrap_or(1.0);
-    g.ui.hit_shaders.push(s.max(0.0) as f32);
+    crate::bounded_queue::push_bounded(&mut g.ui.hit_shaders, s.max(0.0) as f32);
     none()
 }
 
@@ -310,10 +323,11 @@ pub fn trigger_screen_blood(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
 
 /// `FadeSFX seconds`: every sound but music fades out over `seconds` [documented:
 /// catalogue summary and notes; "it seems to come back only after a video plays"].
-/// Kept for the engine (`UiRequests::sfx_fades`); nothing plays by it yet.
+/// Kept for the engine (`UiRequests::sfx_fades`, the newest
+/// [`crate::bounded_queue::MAX_QUEUED`]); nothing plays by it yet.
 pub fn fade_sfx(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let s = Some(a.num_or(0, 0.0)).filter(|v| v.is_finite()).unwrap_or(0.0);
-    g.ui.sfx_fades.push(s.max(0.0) as f32);
+    crate::bounded_queue::push_bounded(&mut g.ui.sfx_fades, s.max(0.0) as f32);
     none()
 }
 

@@ -22,6 +22,27 @@
 //!   present in the load order, `MCM` is start-enabled, and the restored save has `MCM`
 //!   stopped, restore restarts `MCM` via `Game::start_quest` while preserving existing
 //!   quest script variables.
+//! - **Caravan cards carried as items** [design]. The original never keeps the player's
+//!   cards as items: each card's script runs `AddCardToPlayer` when it is added and takes
+//!   it away (docs/spec-notes/caravan.md §2). Until 2026-10-23 RemoveAllItems ran no OnAdd,
+//!   so the cards of Ringo's Caravan Deck stayed in the inventory, and a save made then
+//!   lists each as a barter and Misc row. On load every card item the player carries goes
+//!   into `PlayerState::caravan.cards`, one entry per card form, and the items go.
+//! - **Sergeant Montgomery, gone from the cliffs** (#9793) [design]. An earlier build
+//!   ended his package DLC02MontgomeryInitiallyLeaves as he reached its furniture. Its end
+//!   script disables him and sets DLC02OA2's `OA2MontgomeryLeaves` to 2; in the original it
+//!   does not run then [observed: p118a_montgomery_leaves_9793, activators.md], and no
+//!   script enables him again [observed: every script of Tale of Two Wastelands' plugins
+//!   that names him, `fnvtool script decompile`]. A save with both, the quest still
+//!   running, gets him enabled and the variable back at 1, as the original has them.
+//! - **Chris Haversam, who does not come to the player** (#10301) [design]. An earlier
+//!   build took his Dialogue package REPCONIntercomDialogPackage for done after a talk
+//!   through one of the REPCONN intercoms, so he stayed in his sandbox and Come Fly With Me
+//!   waited for the player to find him; the original keeps the package [observed:
+//!   p146_chris_after_both_intercoms_10301]. A save with it marked done, an intercom given
+//!   to him and the quest running below stage 20 (which the greeting owed sets) gets the
+//!   mark taken off. A save does not say whether a talk in person came in between: then he
+//!   greets the player once more.
 
 use crate::game::{Game, InstKey};
 use fnv_script::vm::Value;
@@ -38,7 +59,39 @@ pub fn after_restore(g: &mut Game) -> Vec<FormId> {
     if let Some(line) = stopped_mcm_quest(g) {
         tracing::info!("save repair: {line}");
     }
+    if let Some(line) = carried_caravan_cards(g) {
+        tracing::info!("save repair: {line}");
+    }
+    if let Some((r, line)) = montgomery_gone(g) {
+        tracing::info!("save repair: {line}");
+        changed.push(r);
+    }
+    if let Some(line) = haversam_talked_out(g) {
+        tracing::info!("save repair: {line}");
+    }
     changed
+}
+
+/// Caravan cards a save carries as items, see the module notes: each moves into the
+/// player's cards as the card's own script would have (`crate::caravan::add_card`, one per
+/// card form) and the items go. `None` when the player carries none.
+fn carried_caravan_cards(g: &mut Game) -> Option<String> {
+    use fnv_sim::forms::ItemKind;
+    let inv = g.world.peek(FormId::PLAYER_REF)?.inventory.as_ref()?;
+    let mut carried: Vec<(FormId, i32)> = Vec::new();
+    for (item, _, _) in inv.groups() {
+        let is_card = g.world.forms.item(item).is_some_and(|f| f.kind == ItemKind::CaravanCard) && g.data.caravan_cards.contains_key(&item);
+        if is_card && !carried.iter().any(|(i, _)| *i == item) {
+            carried.push((item, inv.count(item)));
+        }
+    }
+    let mut moved = 0;
+    for (item, n) in carried {
+        if n > 0 && g.world.remove_item(FormId::PLAYER_REF, item, n).is_ok() && crate::caravan::add_card(g, item) {
+            moved += 1;
+        }
+    }
+    (moved > 0).then(|| format!("{moved} Caravan cards carried as items moved into the player's cards: an earlier build left the cards Ringo's deck gave in the inventory, where the original's card scripts take them away"))
 }
 
 /// Restart a stopped start-enabled `MCM` quest when The Mod Configuration Menu (`MCM` +
@@ -58,6 +111,48 @@ fn stopped_mcm_quest(g: &mut Game) -> Option<String> {
     }
     Some(format!(
         "restarted stopped start-enabled MCM quest {mcm}: an earlier build could leave The Mod Configuration Menu stopped on restore (#3916, #6261, #6455)"
+    ))
+}
+
+/// Sergeant Montgomery disabled by his package's end script, see the module notes. `None`
+/// without Operation Anchorage's quest and reference, or when the save needs nothing.
+fn montgomery_gone(g: &mut Game) -> Option<(FormId, String)> {
+    let data = g.data;
+    let quest = data.by_edid("DLC02OA2")?;
+    let who = data.by_edid("DLC02MontgomeryRef")?;
+    if !g.quest_state(quest).running || g.world.is_enabled(who).ok()? {
+        return None;
+    }
+    let script = data.quests.get(&quest)?.script;
+    let index = data.script(script?)?.var_index("OA2MontgomeryLeaves")?;
+    let key = InstKey::Quest { quest };
+    if g.var(key, index).num() != 2.0 {
+        return None;
+    }
+    crate::functions::refs::enable_ref(g, who, false).ok()?;
+    g.store(key, script, index, Value::Num(1.0), "save repair", false);
+    Some((who, format!(
+        "Sergeant Montgomery {who} enabled and DLC02OA2.OA2MontgomeryLeaves back at 1: an earlier build ended his package as he reached the cliff, whose end script took him away for good (#9793)"
+    )))
+}
+
+/// Chris Haversam's Dialogue package used up by an intercom, see the module notes. `None`
+/// without his reference, package and quest, or when the save needs nothing.
+fn haversam_talked_out(g: &mut Game) -> Option<String> {
+    let data = g.data;
+    let quest = data.by_edid("VMS01")?;
+    let who = data.by_edid("ChrisHaversamREF")?;
+    let package = data.by_edid("REPCONIntercomDialogPackage")?;
+    let q = g.quest_state(quest);
+    if !q.running || q.stages_done.contains(&20) || g.is_dead(who) {
+        return None;
+    }
+    if g.extra.get(&who)?.talked_package != Some(package) || !g.extra.values().any(|e| e.talking_actor == Some(who)) {
+        return None;
+    }
+    g.extra.get_mut(&who)?.talked_package = None;
+    Some(format!(
+        "Chris Haversam {who} may choose {package} again and come to the player: an earlier build took it for done after a talk through the intercom (#10301)"
     ))
 }
 

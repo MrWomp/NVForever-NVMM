@@ -15,76 +15,23 @@ use crate::phase4a::{
     SkeletonInfo, SpeedClass, Stance,
 };
 use crate::phase4b::{self, Phase4bCommand};
+use crate::phase4c_bridge::{self, Phase4cBridgeHost};
+use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
+use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
-mod wit_v04 {
-    wasmtime::component::bindgen!({
-        path: "../../schemas/codemod/wit-v04",
-        world: "code-mod-host-v04",
-        exports: { default: async },
-        with: {
-            "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-            "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-            "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-            "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-            "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-            "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-            "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-            "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-            "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-            "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-            "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-            "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-            "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-            "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-            "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-            "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-            "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-            "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-            "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-            "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-            "nvforever:api/modifier-types@0.2.0": crate::runtime::v02::nvforever::api0_2_0::modifier_types,
-            "nvforever:api/mod-scope@0.2.0": crate::runtime::v02::nvforever::api0_2_0::mod_scope,
-            "nvforever:api/weather-sky@0.2.0": crate::runtime::v02::nvforever::api0_2_0::weather_sky,
-            "nvforever:api/vfx-render@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vfx_render,
-            "nvforever:api/audio-3d@0.2.0": crate::runtime::v02::nvforever::api0_2_0::audio_3d,
-            "nvforever:api/physics-movement@0.2.0": crate::runtime::v02::nvforever::api0_2_0::physics_movement,
-            "nvforever:api/input-camera@0.2.0": crate::runtime::v02::nvforever::api0_2_0::input_camera,
-            "nvforever:api/animations@0.2.0": crate::runtime::v02::nvforever::api0_2_0::animations,
-            "nvforever:api/spatial-query@0.2.0": crate::runtime::v02::nvforever::api0_2_0::spatial_query,
-            "nvforever:api/events-v02@0.2.0": crate::runtime::v02::nvforever::api0_2_0::events_v02,
-            "nvforever:api/hud-overlay@0.2.0": crate::runtime::v02::nvforever::api0_2_0::hud_overlay,
-            "nvforever:api/combat-pipeline@0.2.0": crate::runtime::v02::nvforever::api0_2_0::combat_pipeline,
-            "nvforever:api/content@0.2.0": crate::runtime::v02::nvforever::api0_2_0::content,
-            "nvforever:api/ai-patrols@0.2.0": crate::runtime::v02::nvforever::api0_2_0::ai_patrols,
-            "nvforever:api/dialogue-audio@0.2.0": crate::runtime::v02::nvforever::api0_2_0::dialogue_audio,
-            "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
-            "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
-            "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
-            "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
-            "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
-            "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
-            "nvforever:api/render-fx@0.3.0": crate::runtime::v03::render_fx,
-            "nvforever:api/mod-interop@0.3.0": crate::runtime::v03::mod_interop,
-            "nvforever:api/anim-ik@0.3.0": crate::runtime::v03::anim_ik,
-            "nvforever:api/ui-menus@0.3.0": crate::runtime::v03::ui_menus,
-            "nvforever:api/world-sim@0.3.0": crate::runtime::v03::world_sim,
-            "nvforever:api/events-v03@0.3.0": crate::runtime::v03::events_v03,
-            "nvforever:api/pad-input@0.3.0": crate::runtime::v03::pad_input,
-            "nvforever:api/input-camera-ext@0.3.1": crate::runtime::v031::input_camera_ext,
-            "nvforever:api/assets@0.3.1": crate::runtime::v031::assets,
-            "nvforever:api/world-builder-ext@0.3.1": crate::runtime::v031::world_builder_ext,
-            "nvforever:api/anim-ik-ext@0.3.1": crate::runtime::v031::anim_ik_ext,
-            "nvforever:api/events-v031@0.3.1": crate::runtime::v031::events_v031,
-            "nvforever:api/audio-3d-ext@0.3.1": crate::runtime::v031::audio_3d_ext,
-            "nvforever:api/spatial-query-ext@0.3.1": crate::runtime::v031::spatial_query_ext,
-            "nvforever:api/world-sim-ext@0.3.1": crate::runtime::v031::world_sim_ext,
-            "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
-        },
-    });
-}
+use fnv_game::functions::AV_NAMES;
+use fnv_sim::{forms::ItemKind, FormId};
+
+use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
-    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
+    actor_control_v04, coop_players, coop_revive_v04, lang_v04, screen_v04, second_action_v04,
+    split_premades_v04, water, world_read_v04,
+};
+pub(super) use wit_v04::nvforever::api0_4_0::{
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
+    content_v04, crosshair, dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug,
+    motion_kernels, motion_types, movement_control, physical_rig, pose_control, procedural_gfx,
+    radio_audio, vehicle_motion, vehicle_shot_boxes, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -519,19 +466,43 @@ impl motion_kernels::Host for Data {
     }
 }
 
+fn rig_error(reason: phase4a::RigRefusal) -> types::Error {
+    use phase4a::{RigRefusal, SuspendReason};
+    match reason {
+        RigRefusal::Guest => denied("only the co-op host can drive this actor"),
+        RigRefusal::NotOwned => denied("this mod does not hold a rig on this actor"),
+        RigRefusal::Suspended(why) => denied(match why {
+            SuspendReason::Dialogue => "the actor is in dialogue",
+            SuspendReason::Dead => "the actor is dead",
+            SuspendReason::OutCold => "the actor is unconscious",
+            SuspendReason::Scripted => "the actor is in a scripted animation",
+            SuspendReason::Other => "the engine controls the actor",
+        }),
+        RigRefusal::MissingRig => gameplay::error(ErrorCode::NotFound, "no rig built for this actor"),
+        RigRefusal::MissingBody(body) => {
+            gameplay::error(ErrorCode::NotFound, format!("rig body {body} is missing"))
+        }
+    }
+}
+
 impl Data {
     /// Rig commands: the motion instance, inside a motion stage.
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
+        let host = self.phase4a_host();
         let Some(buffer) = self.keys.as_mut() else {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
         };
         buffer
-            .push_rig(command)
-            .map_err(|e| invalid_arg(e.to_string()))
+            .check_rig(&command)
+            .map_err(|e| invalid_arg(e.to_string()))?;
+        host?.check_rig_command(&self.scope.owner, &command)
+            .map_err(rig_error)?;
+        buffer.rig.push(command);
+        Ok(())
     }
 
     /// Rig reads: the motion instance.
@@ -1010,6 +981,11 @@ fn from_wit_event_kind_v04(kind: events_v04::EventV04Kind) -> phase4b::EventV04K
         events_v04::EventV04Kind::CutsceneFinished => phase4b::EventV04Kind::CutsceneFinished,
         events_v04::EventV04Kind::PropStageChanged => phase4b::EventV04Kind::PropStageChanged,
         events_v04::EventV04Kind::PropFractured => phase4b::EventV04Kind::PropFractured,
+        events_v04::EventV04Kind::NetHttpResponse => phase4b::EventV04Kind::NetHttpResponse,
+        events_v04::EventV04Kind::NetWsMessage => phase4b::EventV04Kind::NetWsMessage,
+        events_v04::EventV04Kind::NetWsClosed => phase4b::EventV04Kind::NetWsClosed,
+        events_v04::EventV04Kind::DialogueChoice => phase4b::EventV04Kind::DialogueChoice,
+        events_v04::EventV04Kind::DialogueClosed => phase4b::EventV04Kind::DialogueClosed,
     }
 }
 
@@ -1103,6 +1079,67 @@ pub(super) fn to_wit_event_v04(event: &phase4b::EventV04) -> events_v04::EventV0
             breached: *breached,
             impact_point: to_wit_vec3(*impact_point),
         }),
+        phase4b::EventV04::NetHttpResponse {
+            ticket,
+            status,
+            headers,
+            body,
+            error,
+            ..
+        } => events_v04::EventV04::NetHttpResponse(events_v04::NetHttpResponseEvent {
+            ticket: *ticket,
+            status: *status,
+            headers: headers.clone(),
+            body: body.clone(),
+            error: error.clone(),
+        }),
+        phase4b::EventV04::NetWsMessage {
+            handle, payload, ..
+        } => events_v04::EventV04::NetWsMessage(events_v04::NetWsMessageEvent {
+            handle: handle.get(),
+            payload: match payload {
+                phase4b::NetWsPayload::Text(t) => events_v04::NetWsPayload::Text(t.clone()),
+                phase4b::NetWsPayload::Binary(b) => events_v04::NetWsPayload::Binary(b.clone()),
+            },
+        }),
+        phase4b::EventV04::NetWsClosed {
+            handle,
+            code,
+            reason,
+            ..
+        } => events_v04::EventV04::NetWsClosed(events_v04::NetWsClosedEvent {
+            handle: handle.get(),
+            code: *code,
+            reason: reason.clone(),
+        }),
+        phase4b::EventV04::DialogueChoice {
+            scene, choice_id, ..
+        } => events_v04::EventV04::DialogueChoice(events_v04::DialogueChoiceEvent {
+            scene: scene.get(),
+            choice_id: choice_id.clone(),
+        }),
+        phase4b::EventV04::DialogueClosed { scene, reason, .. } => {
+            events_v04::EventV04::DialogueClosed(events_v04::DialogueClosedEvent {
+                scene: scene.get(),
+                reason: match reason {
+                    phase4b::DialogueCloseReason::ChoiceClosed => {
+                        events_v04::DialogueCloseReason::ChoiceClosed
+                    }
+                    phase4b::DialogueCloseReason::ModClosed => {
+                        events_v04::DialogueCloseReason::ModClosed
+                    }
+                    phase4b::DialogueCloseReason::Escaped => {
+                        events_v04::DialogueCloseReason::Escaped
+                    }
+                    phase4b::DialogueCloseReason::OwnerRetired => {
+                        events_v04::DialogueCloseReason::OwnerRetired
+                    }
+                    phase4b::DialogueCloseReason::Interrupted => {
+                        events_v04::DialogueCloseReason::Interrupted
+                    }
+                },
+            })
+        }
     }
 }
 
@@ -1121,6 +1158,7 @@ impl Data {
     ) -> Result<HandleToken, types::Error> {
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         if state.handles().owner_kind_backends(&owner, kind).len() >= quota {
             return Err(failed(format!(
                 "{} quota exceeded (max {quota} per mod)",
@@ -1139,7 +1177,8 @@ impl Data {
     fn check_phase4b_handle(&self, raw: u64, kind: HandleKind) -> Result<HandleToken, types::Error> {
         let token = HandleToken::new(raw)
             .ok_or_else(|| invalid_arg(format!("invalid {} handle", kind.name())))?;
-        let state = self.scope.state();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         if state.handles().get(&self.scope.owner, token, kind).is_err() {
             return Err(gameplay::error(
                 ErrorCode::NotFound,
@@ -1158,6 +1197,7 @@ impl Data {
             return Ok(None);
         };
         let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         if state.handles().get(&self.scope.owner, token, kind).is_err() {
             return Ok(None);
         }
@@ -1168,7 +1208,121 @@ impl Data {
     }
 }
 
+impl crosshair::Host for Data {
+    fn discard_prompt(&mut self) {
+        self.scope.state().discard_prompt(&self.scope.owner);
+    }
+
+    fn prompt(&mut self, spec: crosshair::PromptSpec) -> Result<(), types::Error> {
+        use crate::phase2b::{Phase2bCommand, PromptLine, PromptSpec};
+        self.v04_claim_stage("crosshair", "ui.overlay")?;
+        if self.in_audio_decide || self.phase2b_host().is_some_and(|host| !host.accepts_prompts()) {
+            return Err(wrong_stage("request a crosshair prompt before the HUD update"));
+        }
+        if spec.lines.len() > 4 {
+            return Err(invalid_arg("prompt allows at most four extra lines"));
+        }
+        let spec = PromptSpec {
+            action: spec.action,
+            name: spec.name.unwrap_or_default(),
+            key: spec.key,
+            form: spec.form,
+            weight: spec.weight,
+            value: spec.value,
+            note: spec.note.filter(|s| !s.is_empty()),
+            grey: spec.grey,
+            lines: spec
+                .lines
+                .into_iter()
+                .map(|l| PromptLine {
+                    key: l.key,
+                    hold: l.hold,
+                    action: l.action,
+                })
+                .collect(),
+        };
+        spec.validate().map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            Phase2bCommand::Prompt {
+                owner: owner.clone(),
+                load_ordinal,
+                spec: Box::new(spec),
+            },
+        );
+        Ok(())
+    }
+}
+
 impl radio_audio::Host for Data {
+    fn discard_sources(&mut self) {
+        self.scope.state().discard_sources(&self.scope.owner);
+    }
+
+    fn game_stations(&mut self) -> Result<Vec<radio_audio::GameStation>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        Ok(self
+            .phase4b_host()?
+            .game_stations()
+            .into_iter()
+            .map(|(form, name, receivable)| radio_audio::GameStation {
+                form,
+                name,
+                receivable,
+            })
+            .collect())
+    }
+
+    fn set_source(
+        &mut self,
+        key: String,
+        spec: Option<radio_audio::RadioSource>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let spec = spec.map(|s| phase4b::RadioSource {
+            station: s.station,
+            pos: wit_vec3(s.pos),
+            range: s.range,
+            volume: s.volume,
+            listener_inside: s.listener_inside,
+            line: s.line.map(|l| phase4b::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }),
+        });
+        if let Some(spec) = &spec {
+            phase4b::validate_radio_source(&key, spec).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .stage_radio_source(&owner, key, spec)
+            .map_err(failed)
+    }
+
+    fn source_line_now(
+        &mut self,
+        key: String,
+    ) -> Result<Option<radio_audio::SourceLine>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        Ok(self
+            .phase4b_host()?
+            .radio_source_line(&owner, &key)
+            .map(|l| radio_audio::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }))
+    }
+
     fn register_radio_station(
         &mut self,
         spec: radio_audio::RadioStationSpec,
@@ -1199,7 +1353,7 @@ impl radio_audio::Host for Data {
             loop_playlist: spec.loop_playlist,
             initial_enabled: spec.initial_enabled,
         };
-        phase4b::validate_radio_station(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_radio_station(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::RadioStation, MAX_RADIO_STATIONS_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::RegisterRadioStation {
@@ -1228,6 +1382,13 @@ impl radio_audio::Host for Data {
         Ok(true)
     }
 
+    fn take_tune(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::RadioStation)?;
+        Ok(self.scope.state().take_tune(&self.scope.owner, token))
+    }
+
     fn queue_radio_dj_line(
         &mut self,
         station: u64,
@@ -1237,7 +1398,8 @@ impl radio_audio::Host for Data {
     ) -> Result<(), types::Error> {
         self.v04_api("radio-audio")?;
         self.permit_mutation("audio.radio")?;
-        phase4b::validate_dj_line(&asset, subtitle.as_deref()).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_dj_line(&asset, subtitle.as_deref()))
+            .map_err(invalid_arg)?;
         let token = self.check_phase4b_handle(station, HandleKind::RadioStation)?;
         let host = self.phase4b_host()?;
         host.execute(Phase4bCommand::QueueRadioDjLine {
@@ -1270,7 +1432,7 @@ impl radio_audio::Host for Data {
             crossfade_ms: spec.crossfade_ms,
             volume: spec.volume,
         };
-        phase4b::validate_music_stems(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_music_stems(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::MusicStems, MAX_MUSIC_STEMS_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::SetMusicStems {
@@ -1321,6 +1483,52 @@ impl radio_audio::Host for Data {
         })
         .map_err(failed)?;
         Ok(true)
+    }
+}
+
+impl vehicle_motion::Host for Data {
+    fn get_steering(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        host.steering(&self.scope.owner, token)
+            .map_err(super::v02::p2b_host_err)
+    }
+}
+
+impl vehicle_shot_boxes::Host for Data {
+    fn set_shot_boxes(
+        &mut self,
+        vehicle_key: String,
+        boxes: Vec<vehicle_shot_boxes::ShotBox>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-shot-boxes", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        if boxes.len() > crate::phase2d::MAX_SHOT_BOXES {
+            return Err(invalid_arg("a vehicle has at most four shot boxes"));
+        }
+        let boxes: Vec<_> = boxes
+            .into_iter()
+            .map(|b| crate::phase2d::ShotBox {
+                center: [b.center.x, b.center.y, b.center.z],
+                half_extents: [b.half_extents.x, b.half_extents.y, b.half_extents.z],
+            })
+            .collect();
+        crate::phase2d::validate_shot_boxes(&boxes).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        if !self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes },
+        ) {
+            return Err(failed("per-call command queue is full"));
+        }
+        Ok(())
     }
 }
 
@@ -1440,7 +1648,7 @@ impl camera_cinematic::Host for Data {
             lock_movement: spec.lock_movement,
             priority: spec.priority,
         };
-        phase4b::validate_cutscene(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_cutscene(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::Cutscene, MAX_CUTSCENES_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::PlayCutscene {
@@ -1519,7 +1727,7 @@ impl world_destruct::Host for Data {
             invalidate_navmesh: spec.invalidate_navmesh,
             disable_collision_on_breach: spec.disable_collision_on_breach,
         };
-        phase4b::validate_destructible(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_destructible(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::Destructible, MAX_DESTRUCTIBLES_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::RegisterDestructible {
@@ -1600,9 +1808,1364 @@ impl events_v04::Host for Data {
     }
 }
 
+impl Data {
+    fn phase4c_procedural_host(&self) -> Result<std::sync::Arc<dyn Phase4cProceduralHost>, String> {
+        self.scope
+            .state()
+            .phase4c_procedural()
+            .ok_or_else(|| "procedural-gfx host is not attached".to_owned())
+    }
+
+    fn phase4c_bridge_host(&self) -> Result<std::sync::Arc<dyn Phase4cBridgeHost>, String> {
+        self.scope
+            .state()
+            .phase4c_bridge()
+            .ok_or_else(|| "external-bridge host is not attached".to_owned())
+    }
+
+    fn phase4c_world_host(&self) -> Result<std::sync::Arc<dyn Phase4cWorldHost>, types::Error> {
+        self.scope
+            .state()
+            .phase4c_world()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "world-v04 host is not attached"))
+    }
+}
+
+fn from_wit_rgba8(c: procedural_gfx::Rgba8) -> phase4c_procedural::Rgba8 {
+    phase4c_procedural::Rgba8 {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+fn from_wit_canvas_op(op: procedural_gfx::CanvasOp) -> phase4c_procedural::CanvasOp {
+    match op {
+        procedural_gfx::CanvasOp::Clear(c) => phase4c_procedural::CanvasOp::Clear(from_wit_rgba8(c)),
+        procedural_gfx::CanvasOp::FillRect(r) => {
+            phase4c_procedural::CanvasOp::FillRect(phase4c_procedural::RectOp {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                color: from_wit_rgba8(r.color),
+                stroke_width: r.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::StrokeRect(r) => {
+            phase4c_procedural::CanvasOp::StrokeRect(phase4c_procedural::RectOp {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                color: from_wit_rgba8(r.color),
+                stroke_width: r.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::Line(l) => {
+            phase4c_procedural::CanvasOp::Line(phase4c_procedural::LineOp {
+                x0: l.x0,
+                y0: l.y0,
+                x1: l.x1,
+                y1: l.y1,
+                color: from_wit_rgba8(l.color),
+                thickness: l.thickness,
+            })
+        }
+        procedural_gfx::CanvasOp::FillCircle(c) => {
+            phase4c_procedural::CanvasOp::FillCircle(phase4c_procedural::CircleOp {
+                cx: c.cx,
+                cy: c.cy,
+                radius: c.radius,
+                color: from_wit_rgba8(c.color),
+                stroke_width: c.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::StrokeCircle(c) => {
+            phase4c_procedural::CanvasOp::StrokeCircle(phase4c_procedural::CircleOp {
+                cx: c.cx,
+                cy: c.cy,
+                radius: c.radius,
+                color: from_wit_rgba8(c.color),
+                stroke_width: c.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::Blit(b) => {
+            phase4c_procedural::CanvasOp::Blit(phase4c_procedural::BlitOp {
+                dst_x: b.dst_x,
+                dst_y: b.dst_y,
+                src_width: b.src_width,
+                src_height: b.src_height,
+                pixels: b.pixels,
+            })
+        }
+        procedural_gfx::CanvasOp::BitmapText(t) => {
+            phase4c_procedural::CanvasOp::BitmapText(phase4c_procedural::TextOp {
+                x: t.x,
+                y: t.y,
+                text: t.text,
+                color: from_wit_rgba8(t.color),
+                scale: t.scale,
+            })
+        }
+    }
+}
+
+fn from_wit_proc_mesh(spec: procedural_gfx::ProceduralMeshSpec) -> phase4c_procedural::ProceduralMeshSpec {
+    phase4c_procedural::ProceduralMeshSpec {
+        positions: spec.positions.into_iter().map(wit_vec3).collect(),
+        normals: spec.normals.into_iter().map(wit_vec3).collect(),
+        uvs: spec.uvs.into_iter().map(|v| [v.x, v.y]).collect(),
+        indices: spec.indices,
+        world_pos: spec.world_pos.map(wit_vec3),
+        double_sided: spec.double_sided,
+    }
+}
+
+impl procedural_gfx::Host for Data {
+    fn create_dynamic_texture(&mut self, width: u32, height: u32) -> Result<u64, String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        phase4c_procedural::validate_texture_dims(width, height)?;
+        let token = self
+            .alloc_phase4b_handle(
+                HandleKind::DynamicTexture,
+                phase4c_procedural::MAX_DYNAMIC_TEXTURES_PER_MOD,
+            )
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_procedural_host()?;
+        if let Err(err) = host.execute(Phase4cProceduralCommand::CreateDynamicTexture {
+            owner: self.scope.owner.clone(),
+            token,
+            width,
+            height,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::DynamicTexture);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn draw_canvas_ops(
+        &mut self,
+        tex: u64,
+        ops: Vec<procedural_gfx::CanvasOp>,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let token = self
+            .check_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?;
+        let ops: Vec<_> = ops.into_iter().map(from_wit_canvas_op).collect();
+        phase4c_procedural::validate_canvas_ops(&ops)?;
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DrawCanvasOps {
+            owner: self.scope.owner.clone(),
+            token,
+            ops,
+        })
+    }
+
+    fn bind_dynamic_texture(
+        &mut self,
+        target: procedural_gfx::TextureBindTarget,
+        tex: u64,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let tex_tok = self
+            .check_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?;
+        let target = match target {
+            procedural_gfx::TextureBindTarget::PropHandle(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::MeshInstance)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::PropHandle(tok)
+            }
+            procedural_gfx::TextureBindTarget::ProceduralMesh(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::ProceduralMesh)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::ProceduralMesh(tok)
+            }
+            procedural_gfx::TextureBindTarget::HudElement(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::HudElement)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::HudElement(tok)
+            }
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::BindDynamicTexture {
+            owner: self.scope.owner.clone(),
+            target,
+            tex: tex_tok,
+        })
+    }
+
+    fn create_procedural_mesh(
+        &mut self,
+        spec: procedural_gfx::ProceduralMeshSpec,
+    ) -> Result<u64, String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let spec = from_wit_proc_mesh(spec);
+        phase4c_procedural::validate_procedural_mesh(&spec)?;
+        let token = self
+            .alloc_phase4b_handle(
+                HandleKind::ProceduralMesh,
+                phase4c_procedural::MAX_PROCEDURAL_MESHES_PER_MOD,
+            )
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_procedural_host()?;
+        if let Err(err) = host.execute(Phase4cProceduralCommand::CreateProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::ProceduralMesh);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn update_procedural_mesh(
+        &mut self,
+        mesh: u64,
+        spec: procedural_gfx::ProceduralMeshSpec,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let token = self
+            .check_phase4b_handle(mesh, HandleKind::ProceduralMesh)
+            .map_err(|e| e.message)?;
+        let spec = from_wit_proc_mesh(spec);
+        phase4c_procedural::validate_procedural_mesh(&spec)?;
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::UpdateProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        })
+    }
+
+    fn destroy_dynamic_texture(&mut self, tex: u64) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let Some(token) = self
+            .release_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("dynamic texture handle {tex} not found"));
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DestroyDynamicTexture {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+    }
+
+    fn destroy_procedural_mesh(&mut self, mesh: u64) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let Some(token) = self
+            .release_phase4b_handle(mesh, HandleKind::ProceduralMesh)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("procedural mesh handle {mesh} not found"));
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DestroyProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+    }
+}
+
+impl external_bridge::Host for Data {
+    fn http_request(&mut self, req: external_bridge::HttpRequestSpec) -> Result<u64, String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        let has_localhost = self.permissions.contains("net.localhost");
+        let has_http = self.permissions.contains("net.http");
+        if !has_localhost && !has_http {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        if self.in_hook || self.in_shutdown || self.motion || self.visual_state.is_some() {
+            return Err("external-bridge is only available on the gameplay tier outside hooks/shutdown".into());
+        }
+        let spec = phase4c_bridge::HttpRequestSpec {
+            method: match req.method {
+                external_bridge::HttpMethod::Get => phase4c_bridge::HttpMethod::Get,
+                external_bridge::HttpMethod::Post => phase4c_bridge::HttpMethod::Post,
+                external_bridge::HttpMethod::Put => phase4c_bridge::HttpMethod::Put,
+                external_bridge::HttpMethod::Patch => phase4c_bridge::HttpMethod::Patch,
+                external_bridge::HttpMethod::Delete => phase4c_bridge::HttpMethod::Delete,
+                external_bridge::HttpMethod::Head => phase4c_bridge::HttpMethod::Head,
+            },
+            url: req.url,
+            headers: req
+                .headers
+                .into_iter()
+                .map(|h| phase4c_bridge::HttpHeader {
+                    name: h.name,
+                    value: h.value,
+                })
+                .collect(),
+            body: req.body,
+            timeout_ms: req.timeout_ms,
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.http_request(&self.scope.owner, has_localhost, has_http, spec)
+    }
+
+    fn ws_connect(&mut self, url: String) -> Result<u64, String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        let has_localhost = self.permissions.contains("net.localhost");
+        let has_http = self.permissions.contains("net.http");
+        if !has_localhost && !has_http {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        if self.in_hook || self.in_shutdown || self.motion || self.visual_state.is_some() {
+            return Err("external-bridge is only available on the gameplay tier outside hooks/shutdown".into());
+        }
+        let token = self
+            .alloc_phase4b_handle(HandleKind::WebSocket, phase4c_bridge::MAX_OPEN_WS_PER_MOD)
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_bridge_host()?;
+        if let Err(err) =
+            host.ws_connect(&self.scope.owner, token, has_localhost, has_http, url)
+        {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::WebSocket);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn ws_send(&mut self, ws: u64, msg: external_bridge::WsMessage) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        if !self.permissions.contains("net.localhost") && !self.permissions.contains("net.http") {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        let token = self
+            .check_phase4b_handle(ws, HandleKind::WebSocket)
+            .map_err(|e| e.message)?;
+        let msg = match msg {
+            external_bridge::WsMessage::Text(t) => phase4c_bridge::WsMessage::Text(t),
+            external_bridge::WsMessage::Binary(b) => phase4c_bridge::WsMessage::Binary(b),
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.ws_send(&self.scope.owner, token, msg)
+    }
+
+    fn ws_close(&mut self, ws: u64) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        if !self.permissions.contains("net.localhost") && !self.permissions.contains("net.http") {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        let Some(token) = self
+            .release_phase4b_handle(ws, HandleKind::WebSocket)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("WebSocket handle {ws} not found"));
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.ws_close(&self.scope.owner, token)
+    }
+
+    fn telemetry_broadcast(&mut self, channel: String, payload: Vec<u8>) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        self.permit_mutation("net.localhost").map_err(|e| e.message)?;
+        let host = self.phase4c_bridge_host()?;
+        host.telemetry_broadcast(&self.scope.owner, channel, payload)
+    }
+}
+
+fn from_wit_rgb(c: crate::runtime::v02::nvforever::api0_2_0::weather_sky::Rgb) -> crate::phase2a::Rgb {
+    crate::phase2a::Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    }
+}
+
+impl world_builder_v04::Host for Data {
+    fn define_worldspace(
+        &mut self,
+        spec: world_builder_v04::WorldspaceSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("world-builder-v04", "world.build")?;
+        let spec = phase4c_world::WorldspaceSpec {
+            key: spec.key,
+            name: spec.name,
+            parent_world_key: spec.parent_world_key,
+            climate: spec.climate,
+            default_cell_key: spec.default_cell_key,
+        };
+        phase4c_world::validate_worldspace_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::Worldspace,
+            phase4c_world::MAX_WORLDSPACES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::DefineWorldspace {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::Worldspace);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn define_cell(&mut self, spec: world_builder_v04::CellDefSpec) -> Result<u64, types::Error> {
+        self.v04_claim_stage("world-builder-v04", "world.build")?;
+        let spec = phase4c_world::CellDefSpec {
+            world_key: spec.world_key,
+            key: spec.key,
+            aliases: spec.aliases,
+            name: spec.name,
+            grid_x: spec.grid_x,
+            grid_y: spec.grid_y,
+            is_interior: spec.is_interior,
+            spawn_pos: [spec.spawn_pos.x, spec.spawn_pos.y, spec.spawn_pos.z],
+            spawn_yaw_deg: spec.spawn_yaw_deg,
+        };
+        phase4c_world::validate_cell_def_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token =
+            self.alloc_phase4b_handle(HandleKind::WorldCell, phase4c_world::MAX_CELLS_PER_MOD)?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::DefineCell {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::WorldCell);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn register_static_chunk(
+        &mut self,
+        spec: world_builder_v04::StaticChunkSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("world-builder-v04", "world.build")?;
+        let spec = phase4c_world::StaticChunkSpec {
+            world_key: spec.world_key,
+            cell_key: spec.cell_key,
+            chunk_key: spec.chunk_key,
+            placement_key: spec.placement_key,
+            visual_asset: spec.visual_asset,
+            collision_asset: spec.collision_asset,
+            position: [spec.position.x, spec.position.y, spec.position.z],
+            rotation_deg: [
+                spec.rotation_deg.x,
+                spec.rotation_deg.y,
+                spec.rotation_deg.z,
+            ],
+            scale: spec.scale,
+            stream_radius: spec.stream_radius,
+        };
+        phase4c_world::validate_static_chunk_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::StaticChunk,
+            phase4c_world::MAX_STATIC_CHUNKS_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::RegisterStaticChunk {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::StaticChunk);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn register_heightfield(
+        &mut self,
+        spec: world_builder_v04::HeightfieldSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("world-builder-v04", "world.build")?;
+        let spec = phase4c_world::HeightfieldSpec {
+            world_key: spec.world_key,
+            cell_key: spec.cell_key,
+            chunk_key: spec.chunk_key,
+            tile_x: spec.tile_x,
+            tile_y: spec.tile_y,
+            cols: spec.cols,
+            rows: spec.rows,
+            cell_size: spec.cell_size,
+            origin: [spec.origin.x, spec.origin.y, spec.origin.z],
+            heights: spec.heights,
+            register_collision: spec.register_collision,
+        };
+        phase4c_world::validate_heightfield_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::Heightfield,
+            phase4c_world::MAX_HEIGHTFIELDS_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::RegisterHeightfield {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::Heightfield);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn register_lighting_volume(
+        &mut self,
+        spec: world_builder_v04::LightingVolumeSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("world-builder-v04", "world.build")?;
+        let spec = phase4c_world::LightingVolumeSpec {
+            key: spec.key,
+            shape: match spec.shape {
+                world_builder_v04::LightingVolumeShape::BoxVolume => {
+                    phase4c_world::LightingVolumeShape::BoxVolume
+                }
+                world_builder_v04::LightingVolumeShape::SphereVolume => {
+                    phase4c_world::LightingVolumeShape::SphereVolume
+                }
+            },
+            center: [spec.center.x, spec.center.y, spec.center.z],
+            half_extents: [
+                spec.half_extents.x,
+                spec.half_extents.y,
+                spec.half_extents.z,
+            ],
+            radius: spec.radius,
+            priority: spec.priority,
+            feather: spec.feather,
+            ambient_color: spec.ambient_color.map(from_wit_rgb),
+            ambient_intensity: spec.ambient_intensity,
+            fog_color: spec.fog_color.map(from_wit_rgb),
+            fog_near: spec.fog_near,
+            fog_far: spec.fog_far,
+            probe_tint: spec.probe_tint.map(from_wit_rgb),
+            probe_intensity: spec.probe_intensity,
+        };
+        phase4c_world::validate_lighting_volume_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::LightingVolume,
+            phase4c_world::MAX_LIGHTING_VOLUMES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::RegisterLightingVolume {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::LightingVolume);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn current_place(&mut self) -> world_builder_v04::PlaceKey {
+        if self.v04_api("world-builder-v04").is_err()
+            || self.check_permission("world.build").is_err()
+        {
+            return world_builder_v04::PlaceKey {
+                mod_id: String::new(),
+                world_key: String::new(),
+                cell_key: String::new(),
+                chunk_key: None,
+            };
+        }
+        let place = self
+            .phase4c_world_host()
+            .map(|h| h.current_place())
+            .unwrap_or_default();
+        world_builder_v04::PlaceKey {
+            mod_id: place.mod_id,
+            world_key: place.world_key,
+            cell_key: place.cell_key,
+            chunk_key: place.chunk_key,
+        }
+    }
+}
+
+impl vfx_render_v04::Host for Data {
+    fn spawn_static_batch(
+        &mut self,
+        spec: vfx_render_v04::StaticBatchSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("vfx-render-v04", "vfx.draw")?;
+        let spec = phase4c_world::StaticBatchSpec {
+            key: spec.key,
+            asset: spec.asset,
+            instances: spec
+                .instances
+                .into_iter()
+                .map(|inst| phase4c_world::BatchInstance {
+                    position: [inst.position.x, inst.position.y, inst.position.z],
+                    rotation_deg: [
+                        inst.rotation_deg.x,
+                        inst.rotation_deg.y,
+                        inst.rotation_deg.z,
+                    ],
+                    scale: inst.scale,
+                })
+                .collect(),
+            cast_shadows: spec.cast_shadows,
+            max_draw_distance: spec.max_draw_distance,
+        };
+        phase4c_world::validate_static_batch_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::StaticBatch,
+            phase4c_world::MAX_STATIC_BATCHES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::SpawnStaticBatch {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::StaticBatch);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn register_reflection_probe(
+        &mut self,
+        spec: vfx_render_v04::ReflectionProbeSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("vfx-render-v04", "render.material")?;
+        let spec = phase4c_world::ReflectionProbeSpec {
+            key: spec.key,
+            center: [spec.center.x, spec.center.y, spec.center.z],
+            half_extents: [
+                spec.half_extents.x,
+                spec.half_extents.y,
+                spec.half_extents.z,
+            ],
+            priority: spec.priority,
+            feather: spec.feather,
+            sky_tint: from_wit_rgb(spec.sky_tint),
+            ground_tint: from_wit_rgb(spec.ground_tint),
+            intensity: spec.intensity,
+        };
+        phase4c_world::validate_reflection_probe_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::ReflectionProbe,
+            phase4c_world::MAX_REFLECTION_PROBES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::RegisterReflectionProbe {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::ReflectionProbe);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn texture_capabilities(&mut self) -> vfx_render_v04::TextureCaps {
+        let permitted = self.permissions.contains("assets.preload")
+            || self.permissions.contains("vfx.draw")
+            || self.permissions.contains("render.material");
+        let caps = if self.v04_api("vfx-render-v04").is_ok() && permitted {
+            self.phase4c_world_host()
+                .map(|h| h.texture_capabilities())
+                .unwrap_or_default()
+        } else {
+            phase4c_world::TextureCaps::default()
+        };
+        vfx_render_v04::TextureCaps {
+            bc7: caps.bc7,
+            astc: caps.astc,
+            etc2: caps.etc2,
+            ktx2: caps.ktx2,
+            dds: caps.dds,
+            max_texture_dim: caps.max_texture_dim,
+        }
+    }
+}
+
+impl anim_ik_v04::Host for Data {
+    fn move_rig_to_navmesh(
+        &mut self,
+        rig: u64,
+        goal: types::Vec3,
+        speed: f32,
+        max_replans: u32,
+    ) -> Result<bool, types::Error> {
+        self.v04_claim_stage("anim-ik-v04", "anim.rig")?;
+        if !(goal.x.is_finite() && goal.y.is_finite() && goal.z.is_finite()) {
+            return Err(invalid_arg("navmesh goal must have finite coordinates"));
+        }
+        if !speed.is_finite() || speed <= 0.0 || speed > 4096.0 {
+            return Err(invalid_arg("rig locomotion speed must be finite in (0, 4096]"));
+        }
+        if max_replans > phase4c_world::MAX_RIG_REPLANS {
+            return Err(invalid_arg(format!(
+                "max-replans exceeds {}",
+                phase4c_world::MAX_RIG_REPLANS
+            )));
+        }
+        let rig_token = self.check_phase4b_handle(rig, HandleKind::SkinnedRig)?;
+        let host = self.phase4c_world_host()?;
+        match host
+            .execute(Phase4cWorldCommand::MoveRigToNavmesh {
+                owner: self.scope.owner.clone(),
+                rig: rig_token,
+                goal: [goal.x, goal.y, goal.z],
+                speed,
+                max_replans,
+            })
+            .map_err(failed)?
+        {
+            Phase4cWorldResult::Bool(ok) => Ok(ok),
+            Phase4cWorldResult::Unit => Ok(true),
+        }
+    }
+
+    fn stop_rig_locomotion(&mut self, rig: u64) -> Result<bool, types::Error> {
+        self.v04_claim_stage("anim-ik-v04", "anim.rig")?;
+        let rig_token = self.check_phase4b_handle(rig, HandleKind::SkinnedRig)?;
+        let host = self.phase4c_world_host()?;
+        match host
+            .execute(Phase4cWorldCommand::StopRigLocomotion {
+                owner: self.scope.owner.clone(),
+                rig: rig_token,
+            })
+            .map_err(failed)?
+        {
+            Phase4cWorldResult::Bool(ok) => Ok(ok),
+            Phase4cWorldResult::Unit => Ok(true),
+        }
+    }
+
+    fn attach_rig_proxy(
+        &mut self,
+        rig: u64,
+        spec: anim_ik_v04::RigProxySpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("anim-ik-v04", "anim.rig")?;
+        if spec.vats_part {
+            self.permit("combat.vats")?;
+        }
+        let rig_token = self.check_phase4b_handle(rig, HandleKind::SkinnedRig)?;
+        let spec = phase4c_world::RigProxySpec {
+            part_id: spec.part_id,
+            display_name: spec.display_name,
+            joint: spec.joint,
+            shape: match spec.shape {
+                anim_ik_v04::ProxyShape::BoxShape => phase4c_world::ProxyShape::BoxShape,
+                anim_ik_v04::ProxyShape::CapsuleShape => phase4c_world::ProxyShape::CapsuleShape,
+            },
+            local_offset: [
+                spec.local_offset.x,
+                spec.local_offset.y,
+                spec.local_offset.z,
+            ],
+            half_extents: [
+                spec.half_extents.x,
+                spec.half_extents.y,
+                spec.half_extents.z,
+            ],
+            radius: spec.radius,
+            half_height: spec.half_height,
+            damage_mult: spec.damage_mult,
+            hit_chance_mod: spec.hit_chance_mod,
+            max_hp: spec.max_hp,
+            vats_part: spec.vats_part,
+        };
+        phase4c_world::validate_rig_proxy_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::RigHitProxy,
+            phase4c_world::MAX_RIG_PROXIES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::AttachRigProxy {
+            owner: self.scope.owner.clone(),
+            rig: rig_token,
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::RigHitProxy);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+}
+
+fn from_wit_dialogue_stage(stage: dialogue_v04::DialogueStageSpec) -> phase4c_world::DialogueStageSpec {
+    phase4c_world::DialogueStageSpec {
+        speaker: stage.speaker,
+        lines: stage.lines,
+        layout: match stage.layout {
+            dialogue_v04::DialogueLayout::ListLayout => phase4c_world::DialogueLayout::List,
+            dialogue_v04::DialogueLayout::WheelLayout => phase4c_world::DialogueLayout::Wheel,
+        },
+        choices: stage
+            .choices
+            .into_iter()
+            .map(|c| phase4c_world::DialogueChoiceSpec {
+                id: c.id,
+                label: c.label,
+                enabled: c.enabled,
+                closes_scene: c.closes_scene,
+            })
+            .collect(),
+        voice_asset: stage.voice_asset,
+        voice_actor: stage.voice_actor,
+        voice_duration_secs: stage.voice_duration_secs,
+    }
+}
+
+/// The BMDT biped flag bits in order [documented: xEdit ARMO BMDT; docs/spec-notes/actors.md].
+const BIPED_SLOTS: [forms_v04::BipedSlots; 20] = [
+    forms_v04::BipedSlots::HEAD,
+    forms_v04::BipedSlots::HAIR,
+    forms_v04::BipedSlots::UPPER_BODY,
+    forms_v04::BipedSlots::LEFT_HAND,
+    forms_v04::BipedSlots::RIGHT_HAND,
+    forms_v04::BipedSlots::WEAPON,
+    forms_v04::BipedSlots::PIP_BOY,
+    forms_v04::BipedSlots::BACKPACK,
+    forms_v04::BipedSlots::NECKLACE,
+    forms_v04::BipedSlots::HEADBAND,
+    forms_v04::BipedSlots::HAT,
+    forms_v04::BipedSlots::EYE_GLASSES,
+    forms_v04::BipedSlots::NOSE_RING,
+    forms_v04::BipedSlots::EARRINGS,
+    forms_v04::BipedSlots::MASK,
+    forms_v04::BipedSlots::CHOKER,
+    forms_v04::BipedSlots::MOUTH_OBJECT,
+    forms_v04::BipedSlots::BODY_ADDON1,
+    forms_v04::BipedSlots::BODY_ADDON2,
+    forms_v04::BipedSlots::BODY_ADDON3,
+];
+
+impl forms_v04::Host for Data {
+    async fn apparel(
+        &mut self,
+        f: u32,
+    ) -> wasmtime::Result<Result<forms_v04::ApparelStats, types::Error>> {
+        if let Err(e) = self.v04_api("forms-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self.inspect(move |g| apparel_stats(g, FormId(f))).await)
+    }
+}
+
+/// What [`forms_v04`]'s `apparel` answers: the figures the game itself uses now, so a
+/// value a script or another mod changed this session is the changed one.
+fn apparel_stats(
+    g: &super::Game<'_>,
+    item: FormId,
+) -> Result<forms_v04::ApparelStats, types::Error> {
+    let Some(armor) = g.world.resolve_item(item) else {
+        let known = g.data.sig(item).is_some() || g.world.forms.get(item).is_some();
+        return Err(if known {
+            gameplay::error(ErrorCode::WrongType, "form is not apparel")
+        } else {
+            gameplay::error(ErrorCode::NotFound, "unknown form")
+        });
+    };
+    if armor.kind != ItemKind::Armor {
+        return Err(gameplay::error(ErrorCode::WrongType, "form is not apparel"));
+    }
+    let mask = g.world.effective_slots(item).unwrap_or(0);
+    Ok(forms_v04::ApparelStats {
+        damage_threshold: g.world.effective_armor_dt(item).unwrap_or(0.0),
+        damage_resistance: g.world.effective_armor_dr(item).unwrap_or(0.0),
+        slots: BIPED_SLOTS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .fold(forms_v04::BipedSlots::empty(), |all, (_, slot)| all | *slot),
+        full_condition: g.world.effective_health(item).unwrap_or(0).max(0) as u32,
+        bonuses: g
+            .apparel_bonuses(item)
+            .into_iter()
+            .map(|b| forms_v04::ApparelBonus {
+                actor_value: AV_NAMES
+                    .get(usize::from(b.code))
+                    .map_or_else(|| b.code.to_string(), |n| (*n).to_owned()),
+                magnitude: b.amount as f32,
+                conditional: b.conditional,
+            })
+            .collect(),
+    })
+}
+
+/// The most a knock-down's shove may be on one axis (game units a second).
+const MAX_SHOVE: f32 = 2000.0;
+
+fn knockable_actor(g: &fnv_game::Game<'_>, r: u32) -> Result<fnv_sim::FormId, types::Error> {
+    let id = fnv_sim::FormId(r);
+    let is_actor = id == fnv_sim::FormId::PLAYER_REF
+        || matches!(fnv_game::functions::base_of(g, id).and_then(|b| g.data.sig(b)).as_ref(), Some(b"NPC_" | b"CREA"));
+    if is_actor {
+        Ok(id)
+    } else {
+        Err(gameplay::error(ErrorCode::WrongType, "reference is not an actor".to_string()))
+    }
+}
+
+impl container_rules::Host for Data {
+    async fn set_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        Ok(self.set_container_rules(container, rules).await)
+    }
+}
+
+impl Data {
+    async fn set_container_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2c::{self, ContainerItemRule, ContainerRules};
+
+        self.v04_claim_stage("container-rules", "game.write")?;
+        crate::phase2b::validate_ref_id(container, "container").map_err(invalid_arg)?;
+        let rules = rules.map(|r| ContainerRules {
+            only: r.only.map(|rows| {
+                rows.into_iter()
+                    .map(|row| ContainerItemRule {
+                        item: row.item,
+                        most: row.most,
+                        text: row.text,
+                    })
+                    .collect()
+            }),
+            text: r.text,
+            quest_text: r.quest_text,
+            max_weight: r.max_weight,
+            weight_text: r.weight_text,
+        });
+        if let Some(rules) = &rules {
+            phase2c::validate_container_rules(rules).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        let (container, token) = self
+            .phase2c_host()
+            .and_then(|host| host.container_target(&owner, container))
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "container is not live"))?;
+        let base = self
+            .game("game.write", move |game| {
+                let id = FormId(container);
+                let world = &game.world;
+                // A retired spawn can remain disabled in the world long after
+                // its alias and handle have gone. Its raw ID is not a new target.
+                if token.is_none() && world.is_transient_reference(id) {
+                    return Err(gameplay::error(
+                        ErrorCode::NotFound,
+                        "no live container handle",
+                    ));
+                }
+                let base = match world.peek(id) {
+                    Some(r) => (!r.deleted()).then_some(r.base),
+                    None => world.placed.get(id).map(|r| r.base),
+                }
+                .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "no such container"))?;
+                // A restored reference can precede its overlay. Check known clones now.
+                if world.forms.sig(base).is_some_and(|sig| sig != *b"CONT") {
+                    return Err(gameplay::error(ErrorCode::Denied, "expected a container"));
+                }
+                Ok(base.0)
+            })
+            .await?;
+        self.scope
+            .state()
+            .stage_container_rules(&owner, container, token, base, rules)
+    }
+}
+
+impl actor_control_v04::Host for Data {
+    /// `Game::knock_down`: the engine lays the body down (its ragdoll, the controls held).
+    async fn knock_down(&mut self, actor: u32, shove: types::Vec3) -> wasmtime::Result<Result<bool, types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let shove = [shove.x, shove.y, shove.z];
+        if shove.iter().any(|v| !v.is_finite() || v.abs() > MAX_SHOVE) {
+            return Ok(Err(invalid_arg(format!("shove must be finite and at most {MAX_SHOVE} on each axis"))));
+        }
+        let actor = self.live_ref(actor);
+        Ok(self
+            .game("game.write", move |g| {
+                let id = knockable_actor(g, actor)?;
+                Ok(g.knock_down(id, None, shove))
+            })
+            .await)
+    }
+
+    /// Held as SetUnconscious holds a lying actor. The engine bridge keeps who holds whom
+    /// and sets it on its next sync (`fnv_game::Game::set_codemod_hold`), so a call that
+    /// traps holds no one, one mod cannot end another's hold, and a hold ends with its mod.
+    async fn set_held_down(&mut self, actor: u32, held: bool) -> wasmtime::Result<Result<(), types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let actor = self.live_ref(actor);
+        let known = self.game("game.write", move |g| knockable_actor(g, actor).map(|_| ())).await;
+        if known.is_ok() {
+            let owner = self.scope.owner.clone();
+            self.scope
+                .state()
+                .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldDown { owner: owner.clone(), actor, held });
+        }
+        Ok(known)
+    }
+}
+
+impl split_premades_v04::Host for Data {
+    /// A premade character for split screen's player 2 (#9735). The shape is checked
+    /// here; what it is worth as a character is `fnv_game::split_premade::well_formed`.
+    fn register_premade(&mut self, spec: split_premades_v04::PremadeDef) -> Result<(), types::Error> {
+        self.v04_claim_stage("split-premades-v04", "content.define")?;
+        let (Ok(special), Ok(tags)) = (<[u8; 7]>::try_from(spec.special), <[u16; 3]>::try_from(spec.tags)) else {
+            return Err(invalid_arg("a premade needs seven S.P.E.C.I.A.L. values and three tagged skills"));
+        };
+        let trait_edid = spec.trait_editor_id.filter(|e| !e.is_empty());
+        if trait_edid.as_ref().is_some_and(|e| e.len() > 128 || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err(invalid_arg("trait-editor-id is not an Editor ID"));
+        }
+        let premade = fnv_game::split_premade::Premade { name: spec.name, special: special.map(i32::from), tags, trait_edid };
+        if !fnv_game::split_premade::well_formed(&premade) {
+            return Err(invalid_arg(
+                "a premade needs a name of letters, digits, spaces and hyphens (at most 24 bytes), three different skills and a S.P.E.C.I.A.L. of 1 to 10 each that adds up to the character creator's total",
+            ));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::RegisterPremade { owner: owner.clone(), premade });
+        Ok(())
+    }
+}
+
+impl coop_players::Host for Data {
+    async fn friendly_fire_on(&mut self) -> wasmtime::Result<Result<bool, types::Error>> {
+        if let Err(e) = self.v04_read_stage("coop-players", "net.sync") {
+            return Ok(Err(e));
+        }
+        use crate::phase3a::FriendlyFirePolicy;
+        let bridge = self.scope.state().phase3a();
+        Ok(self
+            .game("net.sync", move |g| {
+                let policy = bridge.map(|host| host.friendly_fire_policy()).unwrap_or_default();
+                match policy {
+                    FriendlyFirePolicy::FromGame => Ok(!g.coop_no_friendly_fire),
+                    FriendlyFirePolicy::WaitingForHost => Err(gameplay::error(
+                        ErrorCode::NotLoaded,
+                        "waiting for the host's rules",
+                    )),
+                    FriendlyFirePolicy::Known(on) => Ok(on),
+                }
+            })
+            .await)
+    }
+}
+
+impl water::Host for Data {
+    fn surface_at(&mut self, point: types::Vec3) -> Result<Option<f32>, types::Error> {
+        self.v04_read_stage("water", "game.read")?;
+        let point = [point.x, point.y, point.z];
+        crate::phase2a::validate_vec3(point, "point").map_err(invalid_arg)?;
+        let host = self.phase2b_host()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no spatial host"))?;
+        host.water_surface_at(point).map_err(|msg| gameplay::error(ErrorCode::NotLoaded, msg))
+    }
+}
+
+impl screen_v04::Host for Data {
+    /// The window's size as the HUD draws in it; none without the permission or a window.
+    fn size(&mut self) -> Option<screen_v04::ScreenSize> {
+        if self.v04_read_stage("screen-v04", "ui.overlay").is_err() {
+            return None;
+        }
+        let [width, height] = self.phase2b1_host()?.screen_size()?;
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0).then_some(screen_v04::ScreenSize { width, height })
+    }
+}
+
+impl lang_v04::Host for Data {
+    fn language(&mut self) -> String {
+        if self.extensions.language.is_empty() {
+            crate::lang::ENGLISH.to_owned()
+        } else {
+            self.extensions.language.clone()
+        }
+    }
+
+    /// The package's own line for `text` in the chosen language, else `text`.
+    fn translate(&mut self, text: String) -> String {
+        if self.api < crate::ApiVersion::V04 {
+            return text;
+        }
+        self.extensions.words.get(&text).cloned().unwrap_or(text)
+    }
+}
+
+impl second_action_v04::Host for Data {
+    /// A second action on `target` (#9732). The engine draws it and takes the press;
+    /// here the stage, the permission and the words.
+    fn set_second_action(&mut self, target: u32, word: String, activate_word: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("second-action-v04", "input.bind")?;
+        if target == 0 {
+            return Err(invalid_arg("target ref-id must be non-zero"));
+        }
+        crate::phase2c::validate_prompt_word(&word, "word").map_err(invalid_arg)?;
+        if let Some(w) = &activate_word {
+            crate::phase2c::validate_prompt_word(w, "activate-word").map_err(invalid_arg)?;
+        }
+        self.record_second_action(Some(crate::phase2c::SecondActionClaim { target, word, activate_word }));
+        Ok(())
+    }
+
+    fn clear_second_action(&mut self) {
+        if self.v04_claim_stage("second-action-v04", "input.bind").is_ok() {
+            self.record_second_action(None);
+        }
+    }
+}
+
+impl Data {
+    fn record_second_action(&mut self, claim: Option<crate::phase2c::SecondActionClaim>) {
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetSecondAction { owner: owner.clone(), load_ordinal, claim },
+        );
+    }
+}
+
+impl world_read_v04::Host for Data {
+    /// `fnv_game::world_read`: the references near a reference, body or no body.
+    async fn refs_near(
+        &mut self,
+        of: u32,
+        radius: f32,
+        form_types: Vec<String>,
+        max_count: u32,
+    ) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        let types = match crate::phase2b::validate_form_types(&form_types) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(invalid_arg(e))),
+        };
+        if of == 0 || !radius.is_finite() || radius < 0.0 {
+            return Ok(Err(invalid_arg("refs-near needs a reference and a radius of 0 or more")));
+        }
+        let of = self.live_ref(of);
+        Ok(self
+            .game("game.read", move |g| {
+                Ok(g.refs_near(fnv_sim::FormId(of), radius, &types, max_count as usize).into_iter().map(|r| r.0).collect())
+            })
+            .await)
+    }
+
+    /// The forms a base's script names.
+    async fn script_forms(&mut self, base: u32) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self
+            .game("game.read", move |g| Ok(g.data.script_forms(fnv_sim::FormId(base)).into_iter().map(|f| f.0).collect()))
+            .await)
+    }
+}
+
+impl coop_revive_v04::Host for Data {
+    /// A claim on what this player's co-op revives use (#9740). The engine checks the
+    /// item where it picks one; here only the stage, the permission and the form id.
+    fn set_revive_item(&mut self, item: Option<u32>) -> Result<(), types::Error> {
+        self.v04_claim_stage("coop-revive-v04", "game.write")?;
+        if item == Some(0) {
+            return Err(invalid_arg("item form-id must be non-zero"));
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetReviveItem { owner: owner.clone(), load_ordinal, item },
+        );
+        Ok(())
+    }
+
+    fn downed_peers(&mut self) -> Vec<u32> {
+        if self.v04_read_stage("coop-revive-v04", "game.read").is_err() {
+            return Vec::new();
+        }
+        self.phase2c_host().map(|host| host.coop_downed_peers()).unwrap_or_default()
+    }
+
+    fn subscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask |= coop_revive_kind_bit(kind);
+        }
+    }
+
+    fn unsubscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask &= !coop_revive_kind_bit(kind);
+        }
+    }
+}
+
+fn coop_revive_kind_bit(kind: coop_revive_v04::CoopReviveEventKind) -> u32 {
+    use crate::phase2c::CoopReviveEvent as E;
+    match kind {
+        coop_revive_v04::CoopReviveEventKind::PlayerDowned => E::PlayerDowned { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::PlayerUp => E::PlayerUp { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::ReviveGiven => E::ReviveGiven { target_peer: 0, item: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::Revived => E::Revived { by_peer: 0 }.bit(),
+    }
+}
+
+pub(super) fn to_wit_coop_revive_event(event: crate::phase2c::CoopReviveEvent) -> coop_revive_v04::CoopReviveEvent {
+    use crate::phase2c::CoopReviveEvent as E;
+    match event {
+        E::PlayerDowned { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerDowned(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::PlayerUp { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerUp(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::ReviveGiven { target_peer, item } => {
+            coop_revive_v04::CoopReviveEvent::ReviveGiven(coop_revive_v04::CoopReviveGivenEvent { target_peer, item })
+        }
+        E::Revived { by_peer } => coop_revive_v04::CoopReviveEvent::Revived(coop_revive_v04::CoopRevivedEvent { by_peer }),
+    }
+}
+
+impl content_v04::Host for Data {
+    /// `content.define-perk` with a picture, requirements and "only in co-op" (#6540).
+    /// The stage, permission, quota and validation are 0.2's `define-perk`'s.
+    fn define_perk_v04(
+        &mut self,
+        spec: crate::runtime::v02::nvforever::api0_2_0::content::PerkDef,
+        extras: content_v04::PerkExtras,
+    ) -> Result<crate::runtime::v02::nvforever::api0_2_0::content::RuntimeFormResult, types::Error> {
+        self.v04_api("content-v04")?;
+        self.define_runtime_form_inner(crate::phase2c::RuntimeFormSpec::Perk(crate::phase2c::PerkDef {
+            key: spec.key,
+            clone_from: spec.clone_from,
+            name: spec.name,
+            description: spec.description,
+            min_level: spec.min_level,
+            ranks: spec.ranks,
+            playable: spec.playable,
+            extras: Some(crate::phase2c::PerkExtras {
+                icon: extras.icon,
+                requirements: extras.requirements.into_iter().map(|r| (r.actor_value, r.at_least)).collect(),
+                coop_only: extras.coop_only,
+            }),
+        }))
+    }
+}
+
+impl dialogue_v04::Host for Data {
+    fn open_dialogue_scene(
+        &mut self,
+        spec: dialogue_v04::DialogueSceneSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("dialogue-v04", "dialogue.scene")?;
+        let spec = phase4c_world::DialogueSceneSpec {
+            key: spec.key,
+            stage: from_wit_dialogue_stage(spec.stage),
+            modal_input: spec.modal_input,
+            allow_escape: spec.allow_escape,
+        };
+        phase4c_world::validate_dialogue_scene_spec(&spec).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        let token = self.alloc_phase4b_handle(
+            HandleKind::DialogueScene,
+            phase4c_world::MAX_DIALOGUE_SCENES_PER_MOD,
+        )?;
+        if let Err(err) = host.execute(Phase4cWorldCommand::OpenDialogueScene {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::DialogueScene);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn set_dialogue_stage(
+        &mut self,
+        scene: u64,
+        stage: dialogue_v04::DialogueStageSpec,
+    ) -> Result<bool, types::Error> {
+        self.v04_claim_stage("dialogue-v04", "dialogue.scene")?;
+        let scene_token = self.check_phase4b_handle(scene, HandleKind::DialogueScene)?;
+        let stage = from_wit_dialogue_stage(stage);
+        phase4c_world::validate_dialogue_stage_spec(&stage).map_err(invalid_arg)?;
+        let host = self.phase4c_world_host()?;
+        match host
+            .execute(Phase4cWorldCommand::SetDialogueStage {
+                owner: self.scope.owner.clone(),
+                scene: scene_token,
+                stage,
+            })
+            .map_err(failed)?
+        {
+            Phase4cWorldResult::Bool(ok) => Ok(ok),
+            Phase4cWorldResult::Unit => Ok(true),
+        }
+    }
+
+    fn close_dialogue_scene(&mut self, scene: u64) -> Result<bool, types::Error> {
+        self.v04_claim_stage("dialogue-v04", "dialogue.scene")?;
+        let Some(scene_token) = self.release_phase4b_handle(scene, HandleKind::DialogueScene)?
+        else {
+            return Ok(false);
+        };
+        let host = self.phase4c_world_host()?;
+        match host
+            .execute(Phase4cWorldCommand::CloseDialogueScene {
+                owner: self.scope.owner.clone(),
+                scene: scene_token,
+            })
+            .map_err(failed)?
+        {
+            Phase4cWorldResult::Bool(ok) => Ok(ok),
+            Phase4cWorldResult::Unit => Ok(true),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_rig_reports_missing_and_denied_separately() {
+        use phase4a::{RigRefusal, SuspendReason};
+        assert_eq!(rig_error(RigRefusal::MissingRig).code, ErrorCode::NotFound);
+        assert_eq!(rig_error(RigRefusal::MissingBody(5)).code, ErrorCode::NotFound);
+        for (reason, text) in [
+            (SuspendReason::Dialogue, "dialogue"),
+            (SuspendReason::OutCold, "unconscious"),
+            (SuspendReason::Dead, "dead"),
+            (SuspendReason::Scripted, "scripted"),
+        ] {
+            let error = rig_error(RigRefusal::Suspended(reason));
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert!(error.message.contains(text));
+        }
+    }
 
     #[test]
     fn flags_convert_bit_for_bit() {

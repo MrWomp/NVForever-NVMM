@@ -51,6 +51,7 @@ fn layout_text_pieces(ui: &Ui, root: TileId) -> Vec<Piece> {
                     wrap: text.wrapwidth,
                     alignment: text.alignment,
                     scale: 1.0,
+                    fallback_halo: false,
                 },
                 rect: item.rect,
                 clip: item.clip,
@@ -74,7 +75,7 @@ fn check_screen_page(
     let mut app = App::new();
     let camera = app.world_mut().spawn_empty().id();
     let mut pip = PipBoy {
-        frame: super::super::frame_for(true, true),
+        frame: super::super::frame_for(true, true, false),
         page,
         ..default()
     };

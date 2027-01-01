@@ -35,6 +35,7 @@
 
 pub mod draw;
 
+use fnv_extender::traits::*;
 use crate::bindings::{ControlInput, InputDevice};
 use crate::control::PlayerControl;
 use crate::hotkeys::{self, Hotkeys, Slot, Used, CONTROLS, SLOTS};
@@ -157,6 +158,9 @@ pub struct WeaponWheel {
     closed_now: bool,
     /// The clock's full slowing was logged since it opened.
     told_slow: bool,
+    /// Weapons code mods asked the player to swap to (`player-weapons.swap-to`, #8671),
+    /// taken by the next `read`.
+    mod_swaps: Vec<u32>,
 }
 
 impl WeaponWheel {
@@ -353,11 +357,16 @@ impl Plugin for WeaponWheelPlugin {
             .add_message::<TouchHotkey>()
             .add_message::<UiSound>()
             .init_resource::<Hotkeys>()
+            .init_resource::<hotkeys::GoneHotkeys>()
             .init_resource::<WheelStats>()
             .insert_resource(WheelAid { steps, ..default() })
-            .add_systems(Update, (run_aid, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
-            .add_systems(Last, report);
+            .add_systems(Update, (run_aid, take_codemod_swaps, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
+            .add_systems(Last, report)
+            .add_systems(Last, (hotkeys::clear_gone_items.in_set(hotkeys::ClearGone), hotkeys::sync_script_hotkeys).chain())
+            // Before the frame's first scripts, the ones input runs, read the keys.
+            .add_systems(PreUpdate, hotkeys::sync_script_hotkeys.before(crate::script_input::ScriptPadBlockSet).before(crate::script_input::ScriptInputSet));
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
+        crate::save::add_save_hook(app, hotkeys::GONE_SAVE_HOOK);
         draw::build(app);
     }
 }
@@ -414,6 +423,7 @@ type Availability<'w> = (
     Option<Res<'w, crate::vats_mode::VatsMode>>,
     Res<'w, WheelAid>,
     Option<Res<'w, NextState<PlayState>>>,
+    Option<Res<'w, crate::control::IdleHold>>,
 );
 
 /// The wheel's scroll, the scope (whose wheel zoom it yields to) and combat (a reload under way).
@@ -457,7 +467,7 @@ fn read(
     ),
     (real, clock, state): Clocks,
     windows: Query<&Window, With<PrimaryWindow>>,
-    (vats, aid, next_play): Availability<'_>,
+    (vats, aid, next_play, idle_hold): Availability<'_>,
     mut wheel: ResMut<WeaponWheel>,
     mut control: ResMut<PlayerControl>,
     (hotkeys, mut sim, mut used, mut stats): (Res<Hotkeys>, ResMut<SimState>, MessageWriter<ItemUsed>, ResMut<WheelStats>),
@@ -484,15 +494,26 @@ fn read(
     let toggle_in_hand = tweaks.as_ref().is_some_and(|t| t.hotkey_toggles_in_hand);
     let quiet = tweaks.as_ref().is_some_and(|t| t.quiet_hotkeys);
     let hotkeys_off = tweaks.as_ref().is_some_and(|t| t.no_weapon_hotkeys);
+    let drinking = crate::control::drink_frozen(idle_hold.as_deref());
+    // A drink freezes weapon state, so any pending swap is cancelled before `SwapWait::step`
+    // rather than completing or resuming later [design, #8933].
+    if drinking && wheel.swap_pending() {
+        wheel.swap = SwapWait::default();
+        info!("hotkeys: pending weapon swap cancelled, {}", crate::control::idle_hold_why(idle_hold.as_deref()));
+    }
     // A swap waiting for the weapon in hand to go away: the clips of the last frame say
     // whether it has (`crate::combat::WeaponAnim`; no body to time it: at once).
     let away = anim.as_deref().is_none_or(|a| !a.ready && !a.drawing && !a.holstering);
+    // A code mod's swap waits as a hotkey's does, its item in a slot of its own (#8671).
+    let mod_item = wheel.swap.item;
+    let mod_slots = mod_item.map(mod_hotkeys);
+    let hotkeys_now: &Hotkeys = mod_slots.as_ref().unwrap_or(&hotkeys);
     match wheel.swap.step(clock.delta_secs(), control.weapon_out, away) {
         Some(SwapStep::Equip(n, redraw)) => {
-            match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
+            match slot_unmet(hotkeys_now, n, &mut sim, script.as_deref_mut()) {
                 Some(why) => info!("hotkeys: slot {}: refused, {why} (tweak)", n + 1),
                 None => {
-                    act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), true, away, toggle_in_hand, quiet);
+                    act(n, hotkeys_now, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), true, away, toggle_in_hand, quiet, mod_item);
                 }
             }
             // A weapon drawn at the press stays drawn across the swap: the new one, or
@@ -508,6 +529,19 @@ fn read(
             info!("hotkeys: slot {}: the weapon in hand drawn during the swap: put away again, the new one drawn after", n + 1);
         }
         None => {}
+    }
+    for item in std::mem::take(&mut wheel.mod_swaps) {
+        // As the hotkeys, a mod's swap is dropped during a drink, not kept for its end
+        // [design, #8933].
+        if drinking {
+            info!("codemod: weapon swap to {item:08X}: refused, {}", crate::seamless::fade::LockHolder::Drink.why());
+            continue;
+        }
+        let slots = mod_hotkeys(item);
+        // The item goes on the wait only if this swap started one: a failed swap leaves a
+        // player's waiting hotkey swap as it was.
+        let line = act(0, &slots, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, false, quiet, Some(item));
+        info!("codemod: weapon swap to {item:08X}: {line}");
     }
     // The player's tweak: holding a hotkey does not open the wheel [design: docs/design/tweaks.md].
     let mut f = Frame { dt: real.delta_secs(), no_hold_open: tweaks.as_ref().is_some_and(|t| t.no_hotkey_wheel), ..default() };
@@ -538,8 +572,8 @@ fn read(
             || (c == crate::bindings::Control::Hotkey4 && dpad(GamepadButton::DPadLeft, false))
             || crate::quick_loot::holds_hotkey(c, controller);
         let down = input.pressed(c);
-        // A hotkey held through a menu is no press when play comes back (#5904).
-        if !stale.keep(i, down, playing) || taken {
+        // A hotkey held through a menu or a drink is no press when play comes back (#5904) [design, #8933].
+        if !stale.keep(i, down, playing && !drinking) || taken {
             continue;
         }
         f.down[i] = down;
@@ -570,7 +604,8 @@ fn read(
     }
     f.click = input.mouse.just_pressed(MouseButton::Left) || aid.click;
     f.cancel = input.mouse.just_pressed(MouseButton::Right) || input.keys.just_pressed(KeyCode::Escape) || aid.cancel;
-    f.blocked = *state.get() != PlayState::Playing || vats.is_some_and(|v| v.holds_input()) || input.kill_cam.as_ref().is_some_and(|k| k.active());
+    // Drinking blocks the wheel and touch hotkeys just as menus, VATS and kill cams do [design, #8933].
+    f.blocked = *state.get() != PlayState::Playing || drinking || vats.is_some_and(|v| v.holds_input()) || input.kill_cam.as_ref().is_some_and(|k| k.active());
     // At most one touch action per frame. Covered/menu/controller/script-disabled
     // requests are discarded now, never replayed after their admission context changes.
     let touch_playing = next_play.as_deref().is_none_or(|next| !matches!(next,NextState::Pending(state)|NextState::PendingIfDifferent(state) if *state!=PlayState::Playing));
@@ -617,7 +652,7 @@ fn read(
                         info!("hotkeys: slot {}: refused, {why} (tweak)", n + 1);
                         why
                     }
-                    None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet),
+                    None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet, None),
                 };
                 if matches!(o, Outcome::Chose(_)) {
                     info!("weapon wheel: closed: slot {}: {line}", n + 1);
@@ -629,7 +664,7 @@ fn read(
     // mouse wheel steps to the next hotkey (up) or the one before holding a carried
     // weapon not in hand [design: docs/design/tweaks.md].
     let notches = scroll.as_ref().map_or(0.0, |s| s.delta.y);
-    let wheel_steps = tweaks.as_ref().is_some_and(|t| t.wheel_cycles_hotkeys) && notches != 0.0 && !crate::quick_loot::holds_input() && !control.third_person_view() && !scope.is_some_and(|s| s.on);
+    let wheel_steps = tweaks.as_ref().is_some_and(|t| t.wheel_cycles_hotkeys) && !input.wheel_consumed(notches) && notches != 0.0 && !crate::quick_loot::holds_input() && !control.third_person_view() && !scope.is_some_and(|s| s.on);
     // Up the list: the wheel rolled up, or the D-pad's right (the tweak above).
     let up = if wheel_steps { Some(notches > 0.0) } else { pad_step };
     if let (Some(up), false, false, false, false, false) = (up, f.blocked, was_open, wheel.is_open(), hotkeys_off, reloading_blocks) {
@@ -641,7 +676,7 @@ fn read(
         if let Some(n) = next {
             let line = match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
                 Some(why) => why,
-                None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet),
+                None => act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, toggle_in_hand, quiet, None),
             };
             info!("hotkeys: the mouse wheel or the D-pad steps to slot {}: {line} (tweak)", n + 1);
         }
@@ -682,10 +717,24 @@ fn sound_of(slot: Option<Slot>, outcome: &Used) -> Option<UiEvent> {
     }
 }
 
+/// The slots a code mod's swap uses: its item alone, in slot 1 (#8671).
+fn mod_hotkeys(item: u32) -> Hotkeys {
+    let mut slots = [None; SLOTS];
+    slots[0] = Some(hotkeys::Slot::new(item, 0));
+    Hotkeys(slots, true)
+}
+
+/// `player-weapons.swap-to` (#8671): the mods' swaps, for the next `read`.
+fn take_codemod_swaps(bridge: Option<Res<crate::codemod_hooks::CodemodCombatHooks>>, mut wheel: ResMut<WeaponWheel>) {
+    if let Some(bridge) = bridge {
+        wheel.mod_swaps.extend(bridge.0.drain_weapon_swaps().into_iter().map(|(_, item)| item));
+    }
+}
+
 /// Use slot `n` (a tap, or the wheel let go on it); returns what happened. `put_away`:
 /// a waiting swap whose weapon in hand has just gone away (`SwapWait`).
 #[allow(clippy::too_many_arguments)]
-fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerControl, used: &mut MessageWriter<ItemUsed>, sounds: &mut MessageWriter<UiSound>, wait: &mut SwapWait, mut script: Option<&mut crate::script::ScriptState>, put_away: bool, animation_away: bool, toggle_in_hand: bool, quiet: bool) -> String {
+fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerControl, used: &mut MessageWriter<ItemUsed>, sounds: &mut MessageWriter<UiSound>, wait: &mut SwapWait, mut script: Option<&mut crate::script::ScriptState>, put_away: bool, animation_away: bool, toggle_in_hand: bool, quiet: bool, mod_item: Option<u32>) -> String {
     // `quiet`: the player's No Hotkey Sounds tweak [design: docs/design/tweaks.md].
     if hotkeys.is_ammo_swap(n) {
         control.ammo_swap = true;
@@ -716,7 +765,7 @@ fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerCont
     // proceeds after the timeout even if the old clip is still busy.
     if !put_away && (control.weapon_out || !animation_away || wait.slot.is_some()) && hotkeys::takes_hand(&mut sim.world, slot) {
         let drawn = holster_for_new_weapon(control);
-        wait.ask(n, drawn);
+        wait.ask(n, drawn, mod_item);
         info!("hotkeys: slot {}: putting the weapon in hand away for {name}", n + 1);
         return format!("putting the weapon in hand away for {name}");
     }
@@ -786,6 +835,8 @@ const SWAP_WAIT_MAX: f32 = 4.0;
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct SwapWait {
     slot: Option<usize>,
+    /// The waiting swap is a code mod's, to this item, not a hotkey slot's (#8671).
+    item: Option<u32>,
     /// Game seconds since the first pick of this swap: a later pick does not restart it,
     /// so pressing again cannot keep a swap waiting past [`SWAP_WAIT_MAX`] (#5419).
     waited: f32,
@@ -813,10 +864,12 @@ enum SwapStep {
 impl SwapWait {
     /// Ask for slot `n`'s weapon, with the weapon in hand drawn now (`drawn`). Another
     /// pick while one waits takes its place and keeps its clock and its draw.
-    fn ask(&mut self, n: usize, drawn: bool) {
+    /// `item`: the code mod's item when the swap is a mod's, `None` for a hotkey's or the wheel's.
+    fn ask(&mut self, n: usize, drawn: bool, item: Option<u32>) {
         let waiting = self.slot.is_some();
         *self = SwapWait {
             slot: Some(n),
+            item,
             waited: if waiting { self.waited } else { 0.0 },
             redraw: drawn || (waiting && self.redraw),
             ready_pressed: false,
@@ -956,16 +1009,31 @@ mod tests {
         // #5297: drawn at the press, drawn after; holstered at the press, holstered after.
         for drawn in [true, false] {
             let mut w = SwapWait::default();
-            w.ask(2, drawn);
+            w.ask(2, drawn, None);
             assert_eq!(w.step(0.1, false, false), None);
             assert_eq!(w.step(0.1, false, true), Some(SwapStep::Equip(2, drawn)));
         }
         // A second pick during the holster (the weapon already going away, so not drawn
         // now) keeps the first pick's draw.
         let mut w = SwapWait::default();
-        w.ask(2, true);
-        w.ask(0, false);
+        w.ask(2, true, None);
+        w.ask(0, false, None);
         assert_eq!(w.step(0.1, false, true), Some(SwapStep::Equip(0, true)));
+    }
+
+    #[test]
+    fn only_the_swap_that_waits_carries_a_mods_item() {
+        // A code mod's swap that starts a wait tags it with its item (#8671); a hotkey's
+        // later pick takes its place and drops the tag. A mod's swap that starts no wait
+        // (an item not carried, a script's refusal) never calls `ask`, so a player's
+        // waiting hotkey swap keeps its slot and no item.
+        let mut w = SwapWait::default();
+        w.ask(2, true, None);
+        assert_eq!((w.slot, w.item), (Some(2), None));
+        w.ask(0, false, Some(0x0001_2345));
+        assert_eq!((w.slot, w.item, w.redraw), (Some(0), Some(0x0001_2345), true));
+        w.ask(3, false, None);
+        assert_eq!((w.slot, w.item), (Some(3), None));
     }
 
     #[test]
@@ -973,20 +1041,20 @@ mod tests {
         // #5419: picking again while it waits does not restart the wait, so a clip that
         // never ends cannot hold a swap off by the player pressing again.
         let mut w = SwapWait::default();
-        w.ask(2, true);
+        w.ask(2, true, None);
         assert_eq!(w.step(SWAP_WAIT_MAX - 0.5, false, false), None);
-        w.ask(3, false);
+        w.ask(3, false, None);
         assert_eq!(w.step(1.0, false, false), Some(SwapStep::Equip(3, true)));
         // A draw that is not the player's (a script's SetWeaponOut): the swap goes on,
         // and the new weapon comes out drawn even if it was asked for holstered.
         let mut w = SwapWait::default();
-        w.ask(1, false);
+        w.ask(1, false, None);
         assert_eq!(w.step(0.1, true, false), Some(SwapStep::PutAwayAgain(1)));
         assert_eq!(w.slot, Some(1));
         assert_eq!(w.step(0.1, false, true), Some(SwapStep::Equip(1, true)));
         // A Ready Item press is read once: it calls off only on the frame after it.
         let mut w = SwapWait::default();
-        w.ask(1, true);
+        w.ask(1, true, None);
         w.ready_pressed = true;
         assert_eq!(w.step(0.1, false, false), None, "the press took nothing out (a campfire, say)");
         assert_eq!(w.step(0.1, true, false), Some(SwapStep::PutAwayAgain(1)));

@@ -30,7 +30,7 @@ pub(super) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-type Objects = Arc<Vec<CollisionObject>>;
+pub(super) type Objects = Arc<Vec<CollisionObject>>;
 
 /// What a model contributes: its solid collision objects, its water volumes (phantoms
 /// on the Water layer, physics.md §6.6), its animation when its sequences move a node
@@ -424,6 +424,9 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
     out
 }
 
+/// (The clutter skeletons are held here too, until nvforever `loose_skeletons.rs` lays
+/// their joined bodies down in place of these, #9288.)
+///
 /// A placed reference with more than one dynamic collision object (a hanging lamp and its
 /// chain, a globe on its stand, a bucket and its handle: the parts the model's constraints
 /// join) keeps them keyframed where it was placed (physics.md §4.3.1): the constraints are
@@ -454,16 +457,28 @@ fn is_item_base(sig: &[u8; 4]) -> bool {
 /// hinges) is joined into one rigid body as a dropped one is ([`super::one_dynamic_body`]),
 /// instead of being held by [`hold_jointed`]: held, the grab key found no loose body on it,
 /// and shots and blasts could not move it (#3428). It moves as one piece in the pose its
-/// file draws [design: the hinges are not simulated]. Fixtures (a hanging lamp, a globe on
-/// its stand) are not items and stay held. One posed from its XRGD is joined in that pose.
-/// Tallied as `jointed_item_joined`.
+/// file draws [design: the hinges are not simulated]. Fixtures (a hanging lamp) are not
+/// items and stay held. One posed from its XRGD is joined in that pose. Tallied as
+/// `jointed_item_joined` (an item) or `jointed_pair_joined` (a moveable static, below).
+///
+/// A moveable static of exactly two dynamic bodies and nothing else is joined too (#9037):
+/// the bucket and its handle (`clutter\junk\bucket01.nif`), the flat mop, the globe on its
+/// stand. Held, TTW's Jury Street bucket stayed in the air once the pot under it was taken,
+/// and the trap's balls could not knock it over. Moveable statics of three or more (the
+/// skeletons' and gore's ragdolls), and any with a fixed part (a hanging lamp's mount),
+/// stay held [design; observed: `fnvtool collide objects` over the base game's and
+/// Fallout 3's meshes, every placed moveable static of FalloutNV.esm and TTW's interiors
+/// whose model is two or more dynamic bodies and nothing else: bucket01, flatmop01,
+/// globe01 and gorycorpseparts(02) have two, the skeletons and gore three or more].
 pub(super) fn join_jointed_item(base_sig: Option<[u8; 4]>, objects: &mut Vec<CollisionObject>, tallies: &mut Vec<&'static str>) {
-    if !base_sig.as_ref().is_some_and(is_item_base) {
+    let item = base_sig.as_ref().is_some_and(is_item_base);
+    let loose_pair = base_sig == Some(*b"MSTT") && objects.len() == 2;
+    if !item && !loose_pair {
         return;
     }
     if let Some(one) = super::one_dynamic_body(objects) {
         *objects = vec![one];
-        tallies.push("jointed_item_joined");
+        tallies.push(if item { "jointed_item_joined" } else { "jointed_pair_joined" });
     }
 }
 

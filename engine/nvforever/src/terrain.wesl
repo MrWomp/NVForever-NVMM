@@ -59,11 +59,12 @@ import bevy_pbr::{
     render::pbr_fragment::pbr_input_from_standard_material,
     render::pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, calculate_F0, calculate_tbn_mikktspace, apply_normal_mapping},
     render::pbr_lighting::{EnvBRDFApprox, F_AB},
-    render::mesh_view_bindings::{lights, view},
+    render::mesh_view_bindings::{lights, view, globals},
     render::mesh_bindings::mesh,
     render::mesh_functions::get_local_from_world,
     render::pbr_types::{StandardMaterial, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP},
 };
+@if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) import nvf_assets::terrain_pbr::wet_ground;
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
 @if(NVF_PHYSICAL_PBR && !SURFACE_BAKE) import nvf_assets::terrain_macro::terrain_macro_apply;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
@@ -81,6 +82,8 @@ import bevy_pbr::{
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
+// NVForever surface buffer, the general writer's encoding (#8634).
+@if(NVF_SURFACE_BUFFER) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
 
 struct TerrainLayers {
     // x: how many layers the material holds (0 to 6); y: bit i set when layer i has a
@@ -332,16 +335,17 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     }
 }
 
-// Height blending's reads beside the ordinary ones. The base's diffuse once more, as
-// pbr_input_from_standard_material reads it (same texture, sampler, coordinate and bias:
-// texels already in cache), for its colour before the tint, which the height is taken from.
-@if(TERRAIN_HEIGHT_BLEND) fn base_diffuse(instance_index: u32, uv: vec2<f32>) -> vec4<f32> {
+// Height blending's reads beside the ordinary ones. The base's diffuse once more with
+// explicit gradients (`dx`, `dy`: the coordinate's screen derivatives scaled by the view's
+// mip bias, as in [`layer_diffuse_grad`]): it sits inside a zero-share branch, and the
+// explicit gradient keeps the mip level defined when neighbouring fragments skip the read.
+@if(TERRAIN_HEIGHT_BLEND) fn base_diffuse(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     @if(BINDLESS) {
         let slot = material_slot(instance_index);
-        return textureSampleBias(bindless_textures_2d[material_indices[slot].base_color_texture], bindless_samplers_filtering[material_indices[slot].base_color_sampler], uv, view.mip_bias);
+        return textureSampleGrad(bindless_textures_2d[material_indices[slot].base_color_texture], bindless_samplers_filtering[material_indices[slot].base_color_sampler], uv, dx, dy);
     }
     @if(!BINDLESS) {
-        return textureSampleBias(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, view.mip_bias);
+        return textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, dx, dy);
     }
 }
 
@@ -859,6 +863,7 @@ fn fragment(
     // The layers' opacities, taken out of the attributes that carried them, which then
     // hold what the standard material expects: an opaque vertex colour and a tangent of
     // handedness +-1.
+    @if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) var weather_colour_depth = 0.0;
     var opacity = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var tint = vec3(1.0);
     @if(VERTEX_COLORS) opacity[0] = in.color.a;
@@ -885,9 +890,9 @@ fn fragment(
     // does not move what is drawn, and with no shift the blend is the one without parallax
     // [design, #3322 review].
     @if(TERRAIN_PARALLAX) var parallax_w = array<f32, 7>(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_taps = parallax_tap(vec2<f32>(0.0));
-    @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_w = array<f32, 7>(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_footprint = 0.0;
+    @if(TERRAIN_PARALLAX && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_taps = parallax_tap(vec2<f32>(0.0));
+    @if(TERRAIN_PARALLAX && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_w = array<f32, 7>(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    @if(TERRAIN_PARALLAX && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_footprint = 0.0;
     @if(TERRAIN_PARALLAX && TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) var parallax_base_cached = vec4<f32>(1.0);
     @if(TERRAIN_PARALLAX && TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) var parallax_base_has_cached = false;
     @if(TERRAIN_PARALLAX && TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) var parallax_layer_cached = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
@@ -940,7 +945,7 @@ fn fragment(
     @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) let parallax_n_pre = pbr_input.N;
     @if(TERRAIN_PARALLAX && VERTEX_UVS_A) let parallax_fp = TerrainFootprint((standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy, parallax_ddx, parallax_ddy);
     @if(TERRAIN_PARALLAX && VERTEX_UVS_A) let parallax_taps = parallax_tap(parallax_fp.uv);
-    @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) {
+    @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) {
         pom_shadow_taps = parallax_taps;
         pom_shadow_w = parallax_w;
         pom_shadow_footprint = parallax_footprint;
@@ -1043,37 +1048,55 @@ fn fragment(
             }
             @if(!TERRAIN_PARALLAX) {
                 let params = height_params(in.instance_index);
-                let base_raw = base_diffuse(in.instance_index, uv);
-                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 var paint = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                var layer_n = array<vec3<f32>, 6>(plain, plain, plain, plain, plain, plain);
                 for (var k = 0u; k < n; k += 1u) {
-                    let texel = layer_diffuse(k, in.instance_index, uv);
-                    texels[k] = texel;
                     paint[k] = saturate(opacity[k]);
-                    @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n[k] = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal(k, in.instance_index, uv));
-                    }
                 }
-                var w = terrain_ordered_shares(paint, n);
+                let w = terrain_ordered_shares(paint, n);
+                let bias_scale = exp2(view.mip_bias);
+                let uv_dx = height_dx * bias_scale;
+                let uv_dy = height_dy * bias_scale;
+                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 // One reference read per contributing texture, global or local. Heights
                 // use raw decoded colour before tint. A base without a texture is flat.
+                // Exact zero shares skip their diffuse fetches (tiny shares count); the
+                // gated reads use explicit gradients (#2868) so mip selection stays defined
+                // when neighbouring fragments skip a share.
                 var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 if w[0] > 0.0 && (standard.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+                    let base_raw = base_diffuse(in.instance_index, uv, uv_dx, uv_dy);
                     height[0] = terrain_height(base_raw.rgb, base_reference(in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                 }
                 for (var k = 0u; k < n; k += 1u) {
                     if w[k + 1u] > 0.0 {
-                        height[k + 1u] = terrain_height(texels[k].rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
+                        let texel = layer_diffuse_grad(k, in.instance_index, uv, uv_dx, uv_dy);
+                        texels[k] = texel;
+                        height[k + 1u] = terrain_height(texel.rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                     }
                 }
                 let f = terrain_height_weights(w, height, params.x);
+                // [design] Reuse pre-tint, reference-relative terrain relief.
+                // Negative height is a possible recess. Never darken a flat
+                // surface just because the texture itself is dark.
+                @if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) if globals.weather_params.y > 0.0 {
+                    for (var j = 0u; j <= n; j += 1u) {
+                        weather_colour_depth -= f[j] * height[j];
+                    }
+                }
                 // Colour and normal with the same weights; the normal made unit length once.
+                // A layer the height weights leave at zero skips its normal fetch too.
                 colour = f[0] * colour;
                 normal = f[0] * normal;
                 for (var k = 0u; k < n; k += 1u) {
-                    colour += f[k + 1u] * (texels[k].rgb * tint * standard.base_color.rgb);
-                    normal += f[k + 1u] * layer_n[k];
+                    let fk = f[k + 1u];
+                    if fk > 0.0 {
+                        colour += fk * (texels[k].rgb * tint * standard.base_color.rgb);
+                        var layer_n = plain;
+                        @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
+                            layer_n = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                        }
+                        normal += fk * layer_n;
+                    }
                 }
                 pbr_input.material.base_color = vec4(colour, 1.0);
                 pbr_input.N = select(plain, normalize(normal), dot(normal, normal) > 1e-12);
@@ -1128,6 +1151,11 @@ fn fragment(
                     }
                 }
                 f = terrain_height_weights(w, height, anti_params.x);
+                @if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) if globals.weather_params.y > 0.0 {
+                    for (var j = 0u; j <= n; j += 1u) {
+                        weather_colour_depth -= f[j] * height[j];
+                    }
+                }
             }
             // #7343: parallax over the frozen taps. The march reads the plain taps with the
             // weights `f` (the drawn blend's); then every tap moves along its own turned frame,
@@ -1136,8 +1164,8 @@ fn fragment(
             // weights stay the plain place's, as on the plain path [design]. The footprint is
             // the drawn reads' own (log2 of coordinate units per pixel, the mip bias in it).
             // Under the plain march's own defs (VERTEX_UVS_A too, as the self-shadow's taps,
-            // weights and footprint are declared under it). The self-shadow is given the moved
-            // taps only where main's plain path gives it its own: under Physical lighting.
+            // weights and footprint are declared under it). Weather and self-shadow
+            // both use the moved taps when enabled.
             @if(TERRAIN_PARALLAX && VERTEX_UVS_A && VERTEX_TANGENTS) {
                 let anti_footprint = 0.5 * log2(max(max(dot(fp.dx, fp.dx), dot(fp.dy, fp.dy)), 1e-12));
                 let anti_shift = parallax_shift_taps(in.instance_index, taps, in.world_position, tbn, f, n, anti_footprint);
@@ -1154,7 +1182,7 @@ fn fragment(
                         }
                     }
                 }
-                @if(NVF_PHYSICAL_PBR) {
+                @if(NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) {
                     pom_shadow_taps = taps;
                     pom_shadow_w = f;
                     pom_shadow_footprint = anti_footprint;
@@ -1225,7 +1253,39 @@ fn fragment(
         pbr_input.directional_shadow_factor *= parallax_self_shadow(in.instance_index, pom_shadow_taps, in.world_position, calculate_tbn_mikktspace(in.world_normal, in.world_tangent), pom_shadow_w, min(counts.x, 6u), pom_shadow_footprint);
     }
     var out: FragmentOutput;
+    @if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) if globals.surface_weather != 0u {
+        var relief = vec2(0.0);
+        // [design] Reuse the final displaced taps, including anti-tiling rotations.
+        // Unit scales measure depth independently of the parallax distance slider.
+        @if(TERRAIN_PARALLAX && VERTEX_UVS_A && VERTEX_TANGENTS) if globals.weather_params.w > 0.0 && globals.weather_params.x > 0.0
+            && distance(view.world_position, pbr_input.world_position.xyz) < 1950.0
+            && all(abs((pbr_input.world_position.xz - globals.weather_grid.xy) * globals.weather_grid.z - 7.5) < vec2(7.5)) {
+            var mapped: array<f32, 7>;
+            var coverage = 0.0;
+            let layer_count = min(counts.x, 6u);
+            for (var i = 0u; i <= layer_count; i += 1u) {
+                let slot = (i + 6u) % 7u; // Base is slot 6, layers are slots 0..5.
+                if (counts.y & (1u << (8u + slot))) != 0u {
+                    mapped[slot] = 1.0;
+                    coverage += pom_shadow_w[i];
+                }
+            }
+            if coverage > 0.0 {
+                let depth = parallax_depth_at_taps(in.instance_index, pom_shadow_taps, vec2(0.0),
+                    pom_shadow_w, layer_count, mapped, pom_shadow_footprint);
+                relief = vec2(depth - 0.5 * coverage, coverage);
+            }
+        }
+        pbr_input = wet_ground(pbr_input, pbr_input.specular_occlusion, relief, weather_colour_depth);
+    }
     out.color = apply_pbr_lighting(pbr_input);
+    // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+    // surface_buffer.wesl): the normal and perceptual roughness the call above lit with (after the
+    // macro variation and the specular anti-aliasing), mark 0, W 0; solid.
+    @if(NVF_SURFACE_BUFFER) {
+        out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+        out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_SOLID);
+    }
     // Bevy's ambient specular out again in display-value mode, as in nif_material.wesl
     // (the game's ambient light is a flat colour; highlights come from lights).
     @if(!NVF_PHYSICAL_PBR) {

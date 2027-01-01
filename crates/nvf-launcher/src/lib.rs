@@ -2,8 +2,14 @@
 
 #[cfg(feature = "desktop")]
 mod app;
+#[cfg(feature = "desktop")]
+mod blend;
+#[cfg(feature = "desktop")]
+pub mod protocol;
 pub mod bench;
 pub mod catalog;
+#[cfg(feature = "desktop")]
+mod button_look;
 #[cfg(feature = "desktop")]
 mod channel;
 #[cfg(feature = "desktop")]
@@ -13,6 +19,8 @@ pub mod display;
 mod custom_theme;
 #[cfg(feature = "desktop")]
 mod dlss;
+#[cfg(feature = "desktop")]
+mod archive_tools;
 #[cfg(feature = "desktop")]
 mod fomod;
 #[cfg(feature = "desktop")]
@@ -32,6 +40,10 @@ mod mod_archive;
 mod mod_select;
 #[cfg(feature = "desktop")]
 mod modlist;
+#[cfg(all(test, feature = "desktop"))]
+mod mods_bench;
+#[cfg(feature = "desktop")]
+mod motion;
 #[cfg(any(feature = "mobile", test))]
 pub mod mobile;
 pub mod news;
@@ -43,6 +55,14 @@ mod readable;
 mod picture_loader;
 #[cfg(feature = "desktop")]
 mod reports;
+#[cfg(feature = "desktop")]
+mod skin;
+#[cfg(feature = "desktop")]
+mod skin_anim;
+#[cfg(feature = "desktop")]
+pub mod skin_geometry;
+#[cfg(feature = "desktop")]
+mod skin_paint;
 pub mod start;
 #[cfg(feature = "desktop")]
 mod system_dialog;
@@ -59,3 +79,5 @@ pub mod watch;
 pub use app::App;
 #[cfg(feature = "desktop")]
 pub use app::hand_over_to_wanted_channel;
+#[cfg(feature = "desktop")]
+pub use app::default_icon;

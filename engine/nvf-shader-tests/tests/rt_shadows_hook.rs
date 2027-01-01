@@ -7,7 +7,7 @@
 //! 0, bindings 59-61); without it, its composed items are those of a `pbr_functions` without the hook
 //! (the hook is made only in a run with the aid's hard arm; even then, without the def, nothing).
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";
@@ -70,6 +70,86 @@ fn the_nif_main_pass_with_the_def_reads_the_slots_visibility_and_distances() {
             assert!(fragment_reads(&compiled, (0, binding)), "{extra:?}: binding {binding}");
         }
         assert!(!compiled.wgsl.contains("ray_query"), "{extra:?}: the main pass traces nothing itself");
+    }
+}
+
+#[test]
+fn wet_ground_is_available_outside_faithful_bounce() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for shader in [NIF, "nvforever/terrain.wesl"] {
+        for (defs, wet) in [
+            (&[][..], false),
+            (&["NVF_SURFACE_WEATHER"][..], true),
+            (&["NVF_RTGI_VOLUME"][..], false),
+            (&["NVF_RTGI_VOLUME", "NVF_SURFACE_WEATHER"][..], true),
+        ] {
+            let compiled = compiler.compile(shader, defs);
+            assert_eq!(compiled.wgsl.contains("surface_weather"), wet, "{shader} {defs:?}");
+            for symbol in ["wet_ground", "weather_cell", "impulse_slope", "weather_impulses"] {
+                assert_eq!(compiled.wgsl.contains(symbol), wet, "{shader} {defs:?}: {symbol}");
+            }
+        }
+    }
+}
+
+#[test]
+fn weather_height_reads_survive_discard_and_bindless_specialization() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for uvs in [false, true] {
+        for bindless in [false, true] {
+            for discard in [false, true] {
+                let mut defs = vec!["NVF_SURFACE_WEATHER"];
+                if bindless {
+                    defs.push("BINDLESS");
+                }
+                if discard {
+                    defs.push("MAY_DISCARD");
+                }
+                let mesh = compiler.compile_with_uvs(NIF, &defs, uvs);
+                let height = mesh.module.functions.iter().find(|(_, f)| {
+                    f.name.as_deref().is_some_and(|name| name.contains("height_texel"))
+                });
+                assert_eq!(height.is_some(), uvs, "{defs:?}");
+                assert!(mesh.wgsl.contains("wet_ground"));
+                if let Some((_, function)) = height {
+                    assert!(function.expressions.iter().any(|(_, expression)| matches!(
+                        expression,
+                        naga::Expression::ImageSample { level: naga::SampleLevel::Gradient { .. }, .. }
+                    )), "{defs:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn weather_uses_existing_height_readers_and_separates_clothing() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    let mesh = compiler.compile(NIF, &["NVF_SURFACE_WEATHER"]);
+    assert!(mesh.wgsl.contains("height_texel"));
+    assert!(mesh.wgsl.contains("wet_clothing"));
+
+    let clothing = compiler.compile(NIF, &["NVF_SURFACE_WEATHER", "SKINNED"]);
+    assert!(clothing.wgsl.contains("wet_clothing"));
+    assert!(!clothing.wgsl.contains("wet_ground"));
+
+    let fallback = compiler.compile("nvforever/terrain.wesl", &["NVF_SURFACE_WEATHER", "TERRAIN_HEIGHT_BLEND"]);
+    assert!(fallback.wgsl.contains("weather_colour_depth"));
+    assert!(fallback.wgsl.contains("terrain_height"));
+    assert!(!fallback.wgsl.contains("parallax_depth_at_taps"));
+    let mut physical = Compiler::with_physical_pbr();
+    for extra in [
+        &[][..],
+        &["TERRAIN_ANTI_TILING", "TERRAIN_HEIGHT_BLEND"][..],
+        &["TERRAIN_ANTI_TILING", "NVF_PHYSICAL_PBR"][..],
+    ] {
+        let mut defs = vec!["NVF_SURFACE_WEATHER", "TERRAIN_PARALLAX"];
+        defs.extend_from_slice(extra);
+        let lighting = if extra.contains(&"NVF_PHYSICAL_PBR") { &mut physical } else { &mut compiler };
+        let terrain = lighting.compile("nvforever/terrain.wesl", &defs);
+        assert!(terrain.wgsl.contains("parallax_depth_at_taps"), "{defs:?}");
+        assert!(terrain.wgsl.contains("weather_cell"), "{defs:?}");
+        assert!(!terrain.wgsl.contains("wet_clothing"), "{defs:?}");
     }
 }
 
@@ -226,13 +306,32 @@ fn faithful_keeps_its_composed_text() {
     // `pbr_fragment.wesl` (`parallax_camera_relative_position`, the derivatives no longer taken of `in.world_position`),
     // and for #8340, whose finite upper bound on `face2` in `rtgi_volume.wesl` `nvf_rtgi_side` guards against overflowed derivative cross products,
     // and for #8437, where a shader with the ray-traced lighting compiled in (every set here has NVF_RTGI_VOLUME) no longer calls #8261's rebuild:
-    // its Jacobian takes the derivatives of `in.world_position` again), with the four sets of definitions
-    // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
+    // its Jacobian takes the derivatives of `in.world_position` again,
+    // and for #8385, whose `soft_fade` in `nif_material.wesl` takes the surface's `soft` vector and the instance: these sets have no
+    // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
+    // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
+    // constants (the soft-fade variant is compiled
+    // by `blended_discard.rs`),
+    // and for #8996, whose `DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT` in vendored `mesh_view_types.wesl` and last-cascade fade in `shadows.wesl` change the composed text,
+    // and for #9699, whose only change to the composed text is `nif_material.wesl`'s vertex colours: an additive shape's
+    // are made linear by the power 2.2 (`emissive_rule.z` 2),
+    // and for #10052, whose only change to the composed text is `nif_material.wesl`'s `stacked_blend`, a particle
+    // system's blended squares (`emissive_rule.z` below 0) kept from the single sheet's factor, and that factor in a view
+    // without the copy of the frame, and again for its second part: the squared alpha of a blended system that tests
+    // alpha (`emissive_rule.y` below 0)),
+    // and for #5883, whose first-person arms shade light adds the `NvfArmsShade` skip to
+    // `pbr_functions.wesl` and its flag (bit 7) to `mesh_view_types.wesl` and `light.rs`, with
+    // the four sets of definitions
+    // below,
+    // and for #10359, whose only change to the composed text is `nif_material.wesl`'s `glow_map_light`: a lit
+    // shape under an emittance source sums its glow map in display values (`emissive_rule.y` above 0),
+    // held to `GLOW_MAP_MAX` so that it stays under the light glow's bright pass.
+    // Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x58e7_bb07_04d8_92feu64), (true, false, 0x114c_4f14_e7e6_c6ea),
-        (false, true, 0xeeee_06e7_93bc_3748), (true, true, 0xce18_08d2_6be5_f5ac),
+        (false, false, 0xe16e_6763_e0a2_3db7u64), (true, false, 0x373b_5db2_d2b4_c381),
+        (false, true, 0x0c8a_fa4d_fc7f_8017), (true, true, 0x3e12_73f2_4210_f3e5),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }
@@ -244,6 +343,27 @@ fn faithful_keeps_its_composed_text() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Compose the first-person variants separately from the pinned world shader.
+#[test]
+fn rt_shadows_hook_first_person_display_variants() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for defs in [
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN"][..],
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN", "NVF_CLOAK_MENU", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "NVF_SURFACE_WEATHER", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "NIF_MAY_DISCARD", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN", "TRANSMITTING_DISPLAY", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "PREMULTIPLY_ALPHA", "BLEND_PREMULTIPLIED_ALPHA", "VIEW_TRANSMISSION_TEXTURE"],
+    ] {
+        let shader = compiler.compile(NIF, defs);
+        assert_eq!(shader.wgsl.contains(".cloak_lamp"), defs.contains(&"NVF_CLOAK_VECTOR"));
+        assert_eq!(shader.wgsl.contains("display_scene"), defs.contains(&"TRANSMITTING_DISPLAY"));
+        assert_eq!(shader.wgsl.contains("add_peak"), defs.contains(&"BLEND_PREMULTIPLIED_ALPHA"));
+    }
 }
 
 #[test]

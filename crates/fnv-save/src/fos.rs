@@ -115,6 +115,11 @@ impl<'a> Cur<'a> {
     fn new(b: &'a [u8], p: usize) -> Self {
         Cur { b, p }
     }
+    /// The bytes left to read: the most a count from the file may reserve room for, so a
+    /// damaged count returns an error at the next read instead of aborting on allocation.
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], FosError> {
         let end = self.p.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| FosError(format!("{n} bytes past the end at {}", self.p)))?;
         let s = &self.b[self.p..end];
@@ -3709,7 +3714,9 @@ impl Fos {
             let mut weapon_mods = 0u8;
             let mut hotkey = None;
             let mut ammo = None;
-            let mut entries = Vec::with_capacity(lists as usize);
+            // Each list takes at least two bytes (`vsval |`): reserve no more than the
+            // remaining bytes could hold, so a damaged count fails at the next read (#9282).
+            let mut entries = Vec::with_capacity((lists as usize).min(c.remaining() / 2));
             for _ in 0..lists {
                 let extras = c.vsval()?;
                 c.bar()?;
@@ -3929,7 +3936,7 @@ mod tests {
         let mut h = Build { b: Vec::new() };
         h.u32(0x30).bar();
         h.b.extend([0u8; 64]);
-        h.bar().u32(2).bar().u32(1).bar().u32(15).bar().s("Courier").bar().s("Drifter").bar().u32(3).bar().s("Goodsprings").bar().s("000.11.50");
+        h.bar().u32(2).bar().u32(1).bar().u32(15).bar().s("Courier").bar().s("Drifter").bar().u32(3).bar().s("Dustyhollow").bar().s("000.11.50");
         let mut b = MAGIC.to_vec();
         b.extend((h.b.len() as u32).to_le_bytes());
         b.extend(&h.b);
@@ -3993,7 +4000,7 @@ mod tests {
         let f = Fos::parse(&save()).unwrap();
         assert_eq!(f.header.player_name, "Courier");
         assert_eq!(f.header.level, 3);
-        assert_eq!(f.header.location, "Goodsprings");
+        assert_eq!(f.header.location, "Dustyhollow");
         assert_eq!(f.plugins, ["FalloutNV.esm"]);
         assert_eq!(f.worlds, [0xDA726]);
         assert_eq!(f.changed.len(), 4);
@@ -4351,6 +4358,18 @@ mod tests {
         assert_eq!(huge_m.play_seconds(), None);
         let huge_sum = FosHeader { play_time: format!("{}.00.1", u64::MAX / 3600), ..Default::default() };
         assert!(huge_sum.play_seconds().is_some());
+    }
+
+    #[test]
+    fn huge_item_list_count_is_an_error_not_an_abort() {
+        // #9282: one item (ref, count 1) whose list count is the largest a 4-byte vsval
+        // holds (0x3FFF_FFFF), with nothing after it. Reserving from that count would abort.
+        let mut f = Fos::parse(&save()).unwrap();
+        let data = vec![0x04, BAR, 0x00, 0x00, 0x01, BAR, 0x01, 0x00, 0x00, 0x00, BAR, 0xFE, 0xFF, 0xFF, 0xFF, BAR];
+        f.changed.push(ChangedForm { form: 0x0001_0001, flags: 1 << 5, kind: TYPE_REFR, data });
+        let conts = f.container_inventories();
+        assert_eq!(conts.len(), 1);
+        assert!(conts[0].is_err(), "{:?}", conts[0]);
     }
 
     #[test]

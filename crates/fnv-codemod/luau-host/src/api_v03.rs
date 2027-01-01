@@ -376,7 +376,7 @@ fn wrap_render_fx_handle(lua: &Lua, h: RenderFxOwnedHandle) -> Result<MultiValue
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
-fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
+pub(crate) fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
     match value {
         Value::UserData(ud) => ud
             .borrow::<RenderFxHandle>()
@@ -388,7 +388,7 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        Value::Integer(n) => i32::try_from(*n)
+        Value::Integer(n) => crate::lua_integer_to_i32(*n)
             .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
@@ -760,7 +760,7 @@ pub fn invoke_interop_call(
     let payload_str = lua.create_string(payload).map_err(|e| e.to_string())?;
     match func.call::<MultiValue>((caller_str, fn_str, payload_str)) {
         Ok(values) => {
-            let first = values.get(0).cloned().unwrap_or(Value::Nil);
+            let first = values.front().cloned().unwrap_or(Value::Nil);
             if matches!(first, Value::Nil) {
                 let err_msg = match values.get(1) {
                     Some(Value::String(s)) => s.to_string_lossy(),
@@ -1338,6 +1338,12 @@ pub fn install(lua: &Lua) -> Result<()> {
         lua.create_function(
             |lua, (cam_val, mesh_val, part_val): (Value, Value, Value)| {
                 let cam = extract_render_fx_handle(&cam_val)?;
+                if crate::is_v031_or_newer() && matches!(&mesh_val, Value::String(s) if s.as_bytes().as_ref() == b"pipboy-screen") {
+                    return match nvforever_codemod::v031::render_ext::bind_render_camera_to_pipboy(cam) {
+                        Ok(()) => multi_ok_unit(),
+                        Err(e) => multi_err(lua, e),
+                    };
+                }
                 let mesh = crate::api_v02::handle(&mesh_val)?;
                 let part_name = match part_val {
                     Value::Nil => None,
@@ -1660,6 +1666,22 @@ pub fn install(lua: &Lua) -> Result<()> {
             let h = extract_anim_ik_handle(&handle)?;
             match anim_ik::destroy_skinned_rig(h) {
                 Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "actor_bone",
+        lua.create_function(|lua, (actor, name): (Value, String)| {
+            match anim_ik::actor_bone(checked_u32(&actor, "actor")?, &name) {
+                Ok(Some(pose)) => {
+                    let out = lua.create_table()?;
+                    out.set("pos", vec3_table(lua, pose.pos)?)?;
+                    out.set("rot", quat_table(lua, pose.rot)?)?;
+                    Ok(MultiValue::from_iter([Value::Table(out)]))
+                }
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
                 Err(e) => multi_err(lua, e),
             }
         })?,
@@ -2275,6 +2297,17 @@ pub fn install(lua: &Lua) -> Result<()> {
             None => Ok(Value::Nil),
         })?,
     )?;
+
+    if crate::is_v04() {
+        use nvforever_codemod::v04::coop_players;
+        coop.set(
+            "friendly_fire",
+            lua.create_function(|lua, ()| match coop_players::friendly_fire_on() {
+                Ok(on) => Ok(MultiValue::from_iter([Value::Boolean(on)])),
+                Err(e) => multi_err(lua, e),
+            })?,
+        )?;
+    }
 
     let globals = lua.globals();
     globals.set("coop_net", coop)?;

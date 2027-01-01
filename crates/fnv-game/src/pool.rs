@@ -1,6 +1,6 @@
 //! Pool: the table, its physics, 8-ball's rules and the opponent's shots, as the Nexus mod
 //! "Pool Minigame" plays them (docs/spec-notes/pool.md). The mod's scripts need a script
-//! extender this engine does not run; nvf-play `pool.rs` plays it natively with these.
+//! extender this engine does not run; nvf-minigames `pool.rs` plays it natively with these.
 //!
 //! Everything is in the mod's 2D frame ("sim units", §3): the cloth is [`W`] by [`H`], x
 //! along the table. The physics steps at a fixed [`STEP`] and is plain `f32` arithmetic in a
@@ -287,7 +287,7 @@ impl Table {
         if !(14.0..=986.0).contains(&x) || !(14.0..=486.0).contains(&y) {
             return false;
         }
-        if (y < 38.0 || y > 462.0) && (x < 38.0 || x > 962.0 || (x - 504.0).abs() < 38.0) {
+        if !(38.0..=462.0).contains(&y) && (!(38.0..=962.0).contains(&x) || (x - 504.0).abs() < 38.0) {
             return false;
         }
         self.balls[1..].iter().all(|b| !b.on || (x - b.pos[0]).powi(2) + (y - b.pos[1]).powi(2) >= 625.0)
@@ -528,7 +528,7 @@ pub fn group_of(ball: usize) -> u8 {
 }
 
 /// Why the turn went as it did, for the line under the table (NVForever's own words in
-/// nvf-play; the mod's are not transcribed).
+/// nvf-minigames; the mod's are not transcribed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     Break,

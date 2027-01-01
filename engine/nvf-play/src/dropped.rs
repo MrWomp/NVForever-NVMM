@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// grid square containing its position in its cell's worldspace (the rule render
 /// streaming assigns persistent references by). `None` when its cell is unknown.
 pub fn render_cell(index: &WorldIndex, s: &RefState) -> Option<RenderCell> {
-    use fnv_codemod::phase3b::{CODEMOD_INTERIOR_CELL_FORM_BASE, CODEMOD_INTERIOR_CELL_FORM_END};
+    use crate::codemod_hooks::consts::{CODEMOD_INTERIOR_CELL_FORM_BASE, CODEMOD_INTERIOR_CELL_FORM_END};
 
     let id = s.cell?.0;
     let Some(c) = index.cells.get(&id) else {
@@ -191,10 +191,18 @@ pub fn model_path(d: &crate::PlayData, base: FormId, mods: u8) -> Option<String>
     b.world_model_path().filter(|m| !m.ends_with(".spt"))
 }
 
+/// The descriptor a created reference of `base` is drawn with: the reference's own, the
+/// model it was placed with (a placed clone's SetModelPath changes only later placements,
+/// #9132), else the alias's current one.
+fn scene_descriptor(world: &fnv_sim::World<'_>, base: FormId, reference: Option<FormId>) -> Option<fnv_sim::world::TemporarySceneBase> {
+    reference.and_then(|r| world.temporary_scene_placement(r)).or_else(|| world.temporary_scene_base(base).cloned())
+}
+
 /// The same resolved model for created drawing and collision. Session aliases keep
-/// their identity, with immutable metadata from their known authored original.
-pub fn created_model_path(d: &crate::PlayData, world: &fnv_sim::World<'_>, base: FormId, mods: u8) -> Option<String> {
-    match world.temporary_scene_base(base) {
+/// their identity, with immutable metadata from their known authored original; the
+/// model is the one `reference` (when given) was placed with.
+pub fn created_model_path(d: &crate::PlayData, world: &fnv_sim::World<'_>, base: FormId, reference: Option<FormId>, mods: u8) -> Option<String> {
+    match scene_descriptor(world, base, reference) {
         Some(descriptor) => {
             let path = match &descriptor.model_override {
                 Some(path) if path.trim().is_empty() => None,
@@ -209,14 +217,14 @@ pub fn created_model_path(d: &crate::PlayData, world: &fnv_sim::World<'_>, base:
     }
 }
 
-fn created_draws_model(d: &crate::PlayData, world: &fnv_sim::World<'_>, base: FormId, mods: u8) -> bool {
-    let Some(descriptor) = world.temporary_scene_base(base) else { return draws_model(d, base, mods) };
+fn created_draws_model(d: &crate::PlayData, world: &fnv_sim::World<'_>, base: FormId, reference: Option<FormId>, mods: u8) -> bool {
+    let Some(descriptor) = scene_descriptor(world, base, reference) else { return draws_model(d, base, mods) };
     // A selected replacement NIF may differ from an authored SpeedTree model.
     // Type comes from the original; drawable model kind comes from the same
     // selected path physics consumes, rather than the original's stale path.
     fnv_world::placed::base_object(d.lo, d.schema, descriptor.original.0)
         .is_some_and(|b| fnv_sim::world::TemporarySceneBase::supports_kind(b.sig))
-        && created_model_path(d, world, base, mods).is_some_and(|path| !crate::script_draw::is_marker(&path))
+        && created_model_path(d, world, base, reference, mods).is_some_and(|path| !crate::script_draw::is_marker(&path))
 }
 
 /// Whether a created reference draws the model [`model_path`] gives: the rule placed
@@ -274,6 +282,8 @@ pub struct DrawnRef {
     /// The cell entity it was spawned under.
     pub cell_entity: Entity,
     pub at: Placed,
+    /// The base form it was drawn as.
+    pub base: FormId,
 }
 
 /// Drawn created references by FormID.
@@ -345,6 +355,7 @@ fn sync_drawn(
     mut models: ModelCtx,
     mut not_drawn: Local<BTreeSet<(FormId, u8)>>,
     mut last_sync: Local<Option<DroppedSyncKey>>,
+    mut refresh: Option<ResMut<crate::script_draw::ModelRefresh>>,
     phys: Option<Res<crate::phys::PhysState>>,
 ) {
     let redraw_empty = phys.as_deref().is_none_or(|p| p.between.redraw.is_empty());
@@ -365,7 +376,8 @@ fn sync_drawn(
         cell_sig,
         drawn_len: drawn.0.len(),
     };
-    if *last_sync == Some(sync_key) {
+    let refreshing = refresh.as_ref().is_some_and(|b| b.ids().any(|id| drawn.0.contains_key(&id)));
+    if !refreshing && *last_sync == Some(sync_key) {
         if redraw_empty {
             return;
         }
@@ -390,6 +402,16 @@ fn sync_drawn(
         if !kept {
             commands.entity(r.root).try_despawn();
             info!("dropped reference 0x{id:08X} no longer drawn ({:?} was unloaded)", r.at.cell);
+        }
+        kept
+    });
+    // Another reference has the number now (a co-op host that loaded a save gives its
+    // numbers again): drawn anew, not moved.
+    drawn.0.retain(|id, r| {
+        let kept = sim.world.peek(FormId(*id)).is_none_or(|s| s.base == r.base);
+        if !kept {
+            commands.entity(r.root).try_despawn();
+            info!("dropped reference 0x{id:08X} no longer drawn (its number is another reference's)");
         }
         kept
     });
@@ -424,7 +446,12 @@ fn sync_drawn(
         *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-*origin) * at));
     }
     let mut pending_spawn = false;
-    for id in p.spawn {
+    // Only surviving roots need a forced spawn. A normal cell move already scheduled one.
+    let mut spawn = p.spawn;
+    if let Some(batch) = refresh.as_ref() {
+        spawn.extend(batch.ids().filter(|id| drawn.0.contains_key(id) && wanted.contains_key(id)));
+    }
+    for id in spawn {
         let w = wanted[&id];
         let (cell_e, origin) = loaded[&w.cell];
         let Some((base, mods)) = sim.world.peek(FormId(id)).map(|s| (s.base, s.extra.mods)) else { continue };
@@ -435,25 +462,35 @@ fn sync_drawn(
         }
         let mods = shown_mods;
         let light = is_light(&d, base);
-        let t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * w.affine()));
+        let old = drawn.0.get(&id).map(|r| r.root);
+        let t = old.and_then(|e| transforms.get(e).ok().copied())
+            .unwrap_or_else(|| Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * w.affine())));
+        let override_path = refresh.as_ref().and_then(|b| b.path(id)).map(str::to_owned);
         // A created light with no model (a script's `PlaceAtMe` of a LIGH): a root that
         // only holds its light ([`DroppedLight`]).
-        if light && created_model_path(&d, &sim.world, base, mods).is_none() {
+        if light && override_path.is_none() && created_model_path(&d, &sim.world, base, Some(FormId(id)), mods).is_none() {
+            if old.is_some() {
+                continue;
+            }
             let root = commands.spawn((Name::new(format!("Dropped {id:08X}")), DroppedRoot(id), DroppedLight { reference: id, base: base.0 }, t, Visibility::default(), ChildOf(cell_e))).id();
             info!("dropped reference 0x{id:08X} drawn: light {base}, no model, in {:?} at ({:.1}, {:.1}, {:.1})", w.cell, w.pos[0], w.pos[1], w.pos[2]);
-            drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w });
+            drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
             continue;
         }
         // Known from the records alone, so asked once: such a reference is in the plan every frame.
         if not_drawn.contains(&(base, mods)) {
             continue;
         }
-        if !created_draws_model(&d, &sim.world, base, mods) {
+        if !created_draws_model(&d, &sim.world, base, Some(FormId(id)), mods) {
             info!("dropped reference 0x{id:08X}: base {base} draws nothing (a marker, or a type with no model in the world)");
-            not_drawn.insert((base, mods));
+            // A temporary clone's model can change between its placements (#9132): not
+            // known from the records alone, so not remembered by base.
+            if sim.world.temporary_scene_base(base).is_none() {
+                not_drawn.insert((base, mods));
+            }
             continue;
         }
-        let Some(path) = created_model_path(&d, &sim.world, base, mods) else {
+        let Some(path) = override_path.or_else(|| created_model_path(&d, &sim.world, base, Some(FormId(id)), mods)) else {
             warn_once!("dropped reference 0x{id:08X}: base {base} has no model to draw");
             pending_spawn = true;
             continue;
@@ -481,6 +518,15 @@ fn sync_drawn(
             Some(rig) if rig.door.is_some() || rig.idle.as_ref().map_or(!rig.groups.is_empty(), |c| !c.only_free_motion()) => {
                 let (r, drawn_shapes, by_name) = rig.spawn_nodes(&mut commands, root, Transform::IDENTITY, &path, 0.0);
                 commands.entity(r).insert(RefVisual(id));
+                // Named sequences: the groups scripts ask for play on it as on a reference a
+                // script enabled (`crate::script_draw::ScriptDrawnRig`) [#8293: Mothership
+                // Zeta's abduction places `DLC05FXBeamMeUp` with PlaceAtMe and plays its
+                // `Forward` and `Backward`, which move its 78 rock shapes; the created
+                // reference was drawn but had no rig the groups play on, so they waited,
+                // "not drawn", and the rocks never rose].
+                if !rig.groups.is_empty() {
+                    commands.entity(r).insert(crate::script_draw::ScriptDrawnRig { reference: id, path: path.clone(), nodes: by_name.clone() });
+                }
                 for e in &drawn_shapes {
                     commands.entity(*e).insert(RefVisual(id));
                 }
@@ -495,7 +541,9 @@ fn sync_drawn(
                 drawn_shapes.len()
             }
             _ => {
-                for s in &model.shapes {
+                let mut shapes = 0;
+                for (_, s) in model.shapes_at_rest() {
+                    shapes += 1;
                     let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(s.transform)), RefVisual(id), ChildOf(root))).id();
                     if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
                         commands.entity(e).insert(l);
@@ -512,14 +560,21 @@ fn sync_drawn(
                     }
                     commands.spawn((Transform::from_matrix(Mat4::from(at)), Visibility::Inherited, AddonNode { reference: id, index }, ChildOf(root)));
                 }
-                model.shapes.len()
+                shapes
             }
         };
+        if let (Some(old), Some(batch)) = (old, refresh.as_deref_mut()) {
+            if shapes == 0 {
+                commands.entity(root).try_despawn();
+                continue;
+            }
+            batch.replace(&mut commands, id, old);
+        }
         info!(
             "dropped reference 0x{id:08X} drawn: {path}, {shapes} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
             w.cell, w.pos[0], w.pos[1], w.pos[2]
         );
-        drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w });
+        drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
     }
     *last_sync = next_sync_key(
         pending_spawn,

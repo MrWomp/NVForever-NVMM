@@ -207,8 +207,9 @@ pub fn scroll_bound(ui: &Ui) -> f64 {
 /// Write the scroll's value and poke `_SetInCode`, so the file places its marker by the
 /// value and not by a drag [documented: scrollbar_vert.xml's comment on `_SetInCode`].
 pub fn write_scroll(ui: &mut Ui, value: f64) {
-    set(ui, BAR, "_current_value", Value::Num(value));
-    set(ui, BAR, "_SetInCode", Value::Num(1.0));
+    if let Some(bar) = ui.find_tile(BAR) {
+        super::list::write_bar_value(ui, bar, value);
+    }
 }
 
 /// The scroll in the tree: after the tree is worked out, the value drawn.
@@ -325,8 +326,8 @@ pub fn marker_grab(ui: &Ui, pointer_y: f64) -> Option<Drag> {
 
 /// The scroll for the pointer at `pointer_y` with the marker held ([`marker_grab`]):
 /// the marker's place over the file's `_step_height`, whole values [documented:
-/// scrollbar_vert.xml's `_drag_value`; design: the marker's own drag traits are not built,
-/// as the wait menu's slider].
+/// scrollbar_vert.xml's `_drag_value`]. The tutorial keeps its own grab for the
+/// scroll command while the pointer supplies the marker's XML drag traits [design].
 pub fn scroll_under(ui: &Ui, Drag { top, grab, .. }: Drag, pointer_y: f64) -> Option<f64> {
     let step = ui.get_float(&format!("{MARKER}/_step_height")).filter(|s| *s > 0.0)?;
     // A hair over, so a marker held where it stands gives its own value back.

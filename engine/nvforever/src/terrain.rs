@@ -848,6 +848,9 @@ impl MaterialExtension for TerrainLayers {
         // The exterior window's bounce volume (rtgi_volume.rs, #3009 exterior S3), in a view that
         // has one: the ground beside a porch as the porch.
         nvf_assets::nif_material::rtgi_ground_opt_in(descriptor, key.mesh_key, key.bind_group_data.surface_bake);
+        if !key.bind_group_data.surface_bake {
+            nvf_assets::nif_material::surface_weather_opt_in(descriptor);
+        }
         Ok(())
     }
 }
@@ -4261,7 +4264,7 @@ mod tests {
             "                        taps.taps[j].uv += taps.taps[j].rotation * anti_shift;",
             "                        raw[0] = terrain_base_diffuse(in.instance_index, flags, taps, fp);",
             "                            raw[k + 1u] = layer_diffuse_antitiled(k, in.instance_index, taps, fp);",
-            "                @if(NVF_PHYSICAL_PBR) {\n                    pom_shadow_taps = taps;\n                    pom_shadow_w = f;\n                    pom_shadow_footprint = anti_footprint;\n                }\n",
+            "                @if(NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) {\n                    pom_shadow_taps = taps;\n                    pom_shadow_w = f;\n                    pom_shadow_footprint = anti_footprint;\n                }\n",
         ] {
             assert!(terrain.contains(line), "terrain.wesl: `{line}`");
         }
@@ -4271,13 +4274,10 @@ mod tests {
         assert!(weights < march && march < colour, "after the weights are final, before the colour and the normal maps are read");
         assert_eq!(terrain.matches("parallax_shift_taps(").count(), 2, "declared once, called once");
         assert!(terrain.contains("    @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && VERTEX_UVS_A && VERTEX_TANGENTS) {\n        let parallax_n = min(layer_counts(in.instance_index).x, 6u);"), "the plain march only off the anti-tiled path");
-        // The anti-tiled march under the plain march's defs, which the self-shadow's taps,
-        // weights and footprint are declared under (with NVF_PHYSICAL_PBR) and the self-shadow
-        // is called under: the march's block names them only inside its own
-        // @if(NVF_PHYSICAL_PBR), so no variant names an undeclared variable.
+        // The final tap state is shared by physical self-shadow and forward weather.
         assert!(terrain.contains("            @if(TERRAIN_PARALLAX && VERTEX_UVS_A && VERTEX_TANGENTS) {\n                let anti_footprint = "), "the anti-tiled march under the plain march's defs");
         for name in ["taps", "w", "footprint"] {
-            assert_eq!(terrain.matches(&format!("    @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_{name} = ")).count(), 1, "pom_shadow_{name}: declared once, under Physical lighting, as main has it");
+            assert_eq!(terrain.matches(&format!("    @if(TERRAIN_PARALLAX && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_{name} = ")).count(), 1, "pom_shadow_{name}: declared once for physical lighting or forward weather");
         }
         // What the call passes is set in three places, each name alike: its declaration (the
         // default single tap, the base's weight, footprint 0), the plain march's block and the
@@ -4702,6 +4702,22 @@ mod tests {
         ] {
             assert!(terrain.contains(line), "terrain.wesl: `{line}`");
         }
+    }
+
+    #[test]
+    fn height_blend_skips_zero_share_diffuse_and_normal_fetches() {
+        let terrain = include_str!("terrain.wesl").replace("\r\n", "\n");
+        let start = terrain.find("            @if(!TERRAIN_PARALLAX) {\n                let params = height_params").expect("height blend's plain path");
+        let end = start + terrain[start..].find("        @if(TERRAIN_ANTI_TILING) {").expect("anti-tiling block");
+        let block = &terrain[start..end];
+        let shares = block.find("                let w = terrain_ordered_shares(paint, n);").expect("ordered shares");
+        let grads = block.find("                let uv_dx = height_dx * bias_scale;").expect("scaled gradients");
+        let base = block.find("                if w[0] > 0.0 && (standard.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {\n                    let base_raw = base_diffuse(in.instance_index, uv, uv_dx, uv_dy)").expect("gated base diffuse");
+        let diffuse = block.find("                    if w[k + 1u] > 0.0 {\n                        let texel = layer_diffuse_grad(k, in.instance_index, uv, uv_dx, uv_dy)").expect("gated layer diffuse");
+        let weights = block.find("                let f = terrain_height_weights(w, height, params.x);").expect("height weights");
+        let normal = block.find("                    if fk > 0.0 {\n                        colour += fk * (texels[k].rgb * tint * standard.base_color.rgb);").expect("gated colour and normal");
+        let normal_read = block.find("layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy)").expect("normal fetch");
+        assert!(shares < grads && grads < base && base < diffuse && diffuse < weights && weights < normal && normal < normal_read);
     }
 
     /// CPU mirror of terrain.wesl's anti-tiled walk over the layers: the ordered shares

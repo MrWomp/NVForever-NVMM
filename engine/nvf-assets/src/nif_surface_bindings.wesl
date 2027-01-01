@@ -44,14 +44,15 @@ struct NifSurface {
     holes: vec4<f32>,
     // The edge band's colour (linear).
     holes_edge: vec4<f32>,
-    // Soft intersections: x the fade distance (game units), 0 for none.
+    // Soft intersections: x the fade distance (game units), 0 for none. w 1: an alpha-tested
+    // shape whose texture is black where it is clear (NifSurface::clear_black), 0 otherwise.
     soft: vec4<f32>,
     // PIPBOY_SCREEN (nif_material.rs NifSurface::pipboy_a): x the roll up (share of the
     // canvas's height), y the wash (gain 1 - y on display values), z display value added,
     // w the canvas's share of the texture's height.
     pipboy_a: vec4<f32>,
     // PIPBOY_SCREEN (NifSurface::pipboy_b): x the softening's reach (view pixels), y the
-    // noise's reach (display values), z the canvas's share of the texture's width; w unused.
+    // noise's reach (display values), z the canvas's share of the texture's width, w scene blur radius.
     pipboy_b: vec4<f32>,
     // Landscape anti-tiling (nif_material.rs NifSurface::terrain_repeat): x world units per
     // texture repeat of a landscape material, 0 on every other shape; y an authored set's
@@ -1083,13 +1084,12 @@ fn occlusion_texel(instance_index: u32, uv: vec2<f32>, bias: f32) -> f32 {
     @if(!BINDLESS) return textureSampleBias(pbr_bindings::occlusion_texture, pbr_bindings::occlusion_sampler, uv, bias).r;
 }
 
-// The depth map's red channel (the authored height map as stored: 1 high, 0 low, #2981)
-// sampled at `uv` with the view's mip bias `bias` (the authored materials' height view,
-// nif_material.wesl "NVF_PBR_VIEW"); the caller checks the material has one.
-fn height_texel(instance_index: u32, uv: vec2<f32>, bias: f32) -> f32 {
+// Authored height (1 high, 0 low). Gradients include mip bias and are
+// captured before dither/discard, outside material-dependent control flow.
+fn height_texel(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
     @if(BINDLESS) let i = material_indices[material_slot(instance_index)];
-    @if(BINDLESS) return textureSampleBias(bindless_textures_2d[i.depth_map_texture], bindless_samplers_filtering[i.depth_map_sampler], uv, bias).r;
-    @if(!BINDLESS) return textureSampleBias(pbr_bindings::depth_map_texture, pbr_bindings::depth_map_sampler, uv, bias).r;
+    @if(BINDLESS) return textureSampleGrad(bindless_textures_2d[i.depth_map_texture], bindless_samplers_filtering[i.depth_map_sampler], uv, dx, dy).r;
+    @if(!BINDLESS) return textureSampleGrad(pbr_bindings::depth_map_texture, pbr_bindings::depth_map_sampler, uv, dx, dy).r;
 }
 
 // The normal map sampled at `uv`.

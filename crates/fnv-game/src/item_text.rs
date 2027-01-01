@@ -22,6 +22,17 @@ pub fn avif_form(code: u16) -> Option<u32> {
     })
 }
 
+/// The code [`Game::aid_preview`] gives a Limb Condition effect (Doctor's Bag, Hydra),
+/// which restores every limb and names no actor value: not an actor value, so that the
+/// card does not write it as the first limb's ("Head +54", #9272).
+pub const ALL_LIMBS: u16 = u16::MAX;
+
+/// The card's name for [`ALL_LIMBS`]: our own words (LEGAL.md); a setting or shown text
+/// of the masters naming every limb would come first, none was looked for without the
+/// game data [hypothesis: what the original's card writes is not captured; observer check
+/// 9272-doctors-bag-effect-text].
+pub const ALL_LIMBS_LABEL: &str = "Limbs";
+
 /// A whole number as the page writes it.
 pub fn whole(v: f64) -> String {
     format!("{}", v.round() as i64)
@@ -56,6 +67,9 @@ impl Game<'_> {
     /// An actor value's short name (its AVIF's ANAM), else its name (FULL), else the
     /// rules' name for it.
     pub fn av_short_name(&self, code: u16) -> String {
+        if code == ALL_LIMBS {
+            return ALL_LIMBS_LABEL.to_string();
+        }
         let info = avif_form(code).and_then(|id| self.data.actor_value_infos.get(&FormId(id)));
         let pick = |t: &str| Some(t.to_string()).filter(|t| !t.trim().is_empty());
         info.and_then(|i| pick(&i.short_name).or_else(|| pick(&i.name)))
@@ -76,8 +90,8 @@ impl Game<'_> {
     pub fn effects_holding(&mut self, actor: FormId, item: FormId) -> Vec<bool> {
         let data = self.data;
         let base = self.unclone(item);
-        let Some(list) = data.effect_items.get(&base) else { return Vec::new() };
-        list.iter()
+        self.applied_effects(item)
+            .iter()
             .enumerate()
             .map(|(index, e)| e.conditions.is_empty() || self.conditions_pass(&e.conditions, Some(actor), Some(actor), &format!("{} effect {index} (card)", data.name(base))))
             .collect()
@@ -93,14 +107,25 @@ impl Game<'_> {
 
     /// The changes of the effects that hold (`holding[i]`; an effect past its end holds).
     fn changes_of(&self, item: FormId, holding: &[bool]) -> Vec<Change> {
-        let Some(list) = self.data.effect_items.get(&self.unclone(item)) else { return Vec::new() };
-        list.iter()
+        self.modifier_effects(item)
+            .into_iter()
+            .filter(|(i, ..)| holding.get(*i).copied().unwrap_or(true))
+            .map(|(_, code, amount, detrimental)| Change { value: self.av_short_name(code), amount, detrimental })
+            .collect()
+    }
+
+    /// The Value Modifier effects of a magic item as they are applied now, scripts' changes
+    /// included: each one's index in the item's list ([`Game::applied_effects`]), actor
+    /// value, magnitude and whether it is written with a minus.
+    pub fn modifier_effects(&self, item: FormId) -> Vec<(usize, u16, f64, bool)> {
+        self.applied_effects(item)
+            .iter()
             .enumerate()
-            .filter(|(i, _)| holding.get(*i).copied().unwrap_or(true))
-            .filter_map(|(_, e)| {
+            .filter(|(i, _)| !self.effect_removed(item, *i))
+            .filter_map(|(i, e)| {
                 let m = self.magic_effect_def(e.effect)?;
                 let code = (m.archetype == ARCHETYPE_VALUE_MODIFIER).then(|| e.actor_value.or(m.actor_value)).flatten()?;
-                Some(Change { value: self.av_short_name(code), amount: f64::from(e.magnitude), detrimental: crate::aid::written_minus(code, m.has(MagicEffectDef::DETRIMENTAL)) })
+                Some((i, code, f64::from(e.magnitude), crate::aid::written_minus(code, m.has(MagicEffectDef::DETRIMENTAL))))
             })
             .collect()
     }
@@ -120,7 +145,7 @@ impl Game<'_> {
         let ench = (self.data.sig(self.unclone(item)) == Some(*b"ARMO"))
             .then(|| self.object_effect(item))
             .flatten()
-            .filter(|e| self.data.enchantment_types.get(e) == Some(&crate::abilities::ENCHANTMENT_APPAREL));
+            .filter(|e| self.enchants(*e, crate::abilities::ENCHANTMENT_APPAREL));
         ench.map(|e| changes_text(&self.magic_changes_for(actor, e))).unwrap_or_default()
     }
 }

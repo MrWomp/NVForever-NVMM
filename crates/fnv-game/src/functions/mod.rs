@@ -15,27 +15,28 @@
 //! our wording of the GECK wiki) unless tagged otherwise. docs/spec-notes/scripts.md §7
 //! lists every function with its evidence.
 
-pub(crate) mod actor;
+pub mod actor;
 mod ai_state;
 pub mod camera;
 pub mod console;
 pub mod codemod;
 mod fighting;
-pub(crate) mod fo3;
+pub mod fo3;
 pub mod toggles;
 pub(crate) mod furniture;
-pub(crate) mod items;
+pub mod items;
 mod magic;
 pub mod misc;
 pub mod navigation;
-pub(crate) mod objects;
+pub mod objects;
 pub use objects::{critical_stage_culls, CRITICAL_DISINTEGRATE_END, CRITICAL_GOO_END};
 pub(crate) mod player;
 pub(crate) mod player_source;
 mod quest;
-pub(crate) mod refs;
+pub mod refs;
 pub use refs::FADE_OUT_HOLD;
-mod reputation;
+pub(crate) use fighting::fire_waiting;
+pub(crate) mod reputation;
 pub mod senses;
 pub mod stubs;
 pub mod ui;
@@ -43,7 +44,6 @@ pub mod ui;
 pub use reputation::{change as reputation_change, crime_infamy, hide as reputation_hide, real as reputation_real, reputations_of, store as reputation_store, tiers as reputation_tiers};
 pub use actor::{actor_value, actor_value_capped, actor_value_parts, temporary as actor_value_temporary, add_damage as add_actor_value_damage, restore as restore_actor_value_damage, av_by_name, av_code, set_current as set_actor_value_current, weapon_anim_code, AV_NAMES};
 pub use actor::{essential, inspect_actor_value, inspect_actor_value_base, faction_rank, faction_relation, factions_of, factions_relation, mine_spares, sets_off_mine};
-pub use misc::clock_now;
 pub use objects::scale_of;
 pub use player::refuse_power_armor;
 pub use refs::{list_members, repair_list};
@@ -396,6 +396,8 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1087, "SameSexAsPC", Impl(actor::same_sex_as_pc)),
             (0x102A, "SameFaction", Impl(actor::same_faction)),
             (0x1085, "SameFactionAsPC", Impl(actor::same_faction_as_pc)),
+            (0x102B, "SameRace", Impl(actor::same_race)),
+            (0x1086, "SameRaceAsPC", Impl(actor::same_race_as_pc)),
             (0x1193, "HasFriendDisposition", Impl(actor::has_friend_disposition)),
             (0x1080, "GetFatiguePercentage", Impl(actor::get_fatigue_percentage)),
             (0x1169, "GetTimeDead", Impl(actor::get_time_dead)),
@@ -407,6 +409,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x11E7, "SexChange", Impl(actor::sex_change)),
             (0x1045, "GetIsRace", Impl(actor::get_is_race)),
             (0x1044, "GetIsClass", Impl(actor::get_is_class)),
+            (0x1081, "GetPCIsClass", Impl(actor::get_pc_is_class)),
             (0x10EC, "SetGhost", Impl(actor::set_ghost)),
             (0x10F3, "SetRestrained", Impl(actor::set_restrained)),
             (0x10F4, "GetRestrained", Impl(actor::get_restrained)),
@@ -469,6 +472,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x123B, "AddReputationExact", Impl(reputation::add_reputation_exact)),
             (0x123E, "GetReputationPct", Impl(reputation::get_reputation_pct)),
             // Objects in the world (objects.rs).
+            (0x11BD, "PlaceAtMeHealthPercent", Impl(objects::place_at_me_health_percent)),
             (0x1025, "PlaceAtMe", Impl(objects::place_at_me)),
             (0x11D1, "PlaceLeveledActorAtMe", Impl(objects::place_leveled_actor_at_me)),
             (0x10A6, "DropMe", Impl(objects::drop_me)),
@@ -580,6 +584,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1184, "SetDisposition", Impl(actor::set_disposition)),
             (0x115C, "SendTrespassAlarm", Impl(crate::crime::send_trespass_alarm)),
             (0x1013, "PlayGroup", Impl(crate::anims::play_group)),
+            (0x1014, "LoopGroup", Impl(crate::anims::loop_group)),
             (0x1190, "PlayIdle", Impl(crate::idles::play_idle)),
             (0x105C, "Look", Impl(ai_state::look)),
             (0x105D, "StopLook", Impl(ai_state::stop_look)),
@@ -722,6 +727,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x111F, "IsRunning", Impl(senses::is_running)),
             (0x10B9, "IsSwimming", Impl(senses::is_swimming)),
             (0x114C, "IsInDangerousWater", Impl(senses::is_in_dangerous_water)),
+            (0x10D1, "SetForceRun", Impl(senses::set_force_run)),
             (0x10D3, "SetForceSneak", Impl(senses::set_force_sneak)),
             (0x1166, "IsPlayerMovingIntoNewSpace", Impl(senses::is_player_moving_into_new_space)),
             (0x1170, "IsPlayerActionActive", Impl(crate::anim_state::is_player_action_active)),
@@ -765,8 +771,9 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1224, "PipBoyRadioOff", Impl(crate::radio::pipboy_radio_off)),
             (0x11A7, "PipBoyRadio", Impl(crate::radio::pipboy_radio)),
             (0x11C4, "SetNPCRadio", Impl(crate::radio::set_npc_radio)),
+            (0x1134, "ResetFallDamageTimer", NoOp("fall timer unchanged in 1.4.0.525 [observed: vanilla-placement-and-movement.md]")),
             (0x11FB, "SetRumble", NoOp("controller rumble: no controller rumble on the PC version")),
-            (0x1189, "PurgeCellBuffers", NoOp("memory: the original's cell buffers; cells here load and unload by distance")),
+            (0x1189, "PurgeCellBuffers", Impl(fo3::purge_cell_buffers)),
             (0x1163, "PreloadMagicEffect", NoOp("loading: effect particles load when drawn")),
             (0x1223, "ForceTerminalBack", Impl(ui::force_terminal_back)),
             // The console's camera (camera.rs; opcodes of our own, fnv_script::table::CONSOLE_OPCODE_BASE).
@@ -809,6 +816,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             // Called only by Fallout 3's scripts (Tale of Two Wastelands; fo3.rs).
             (0x1053, "ModDisposition", Impl(fo3::mod_disposition)),
             (0x1082, "GetPCIsRace", Impl(fo3::get_pc_is_race)),
+            (0x10D0, "GetForceRun", Impl(fo3::get_force_run)),
             (0x10D2, "GetForceSneak", Impl(fo3::get_force_sneak)),
             (0x11B7, "SetMerchantContainer", Impl(fo3::set_merchant_container)),
             (0x11E5, "MatchRace", Impl(fo3::match_race)),
@@ -980,11 +988,26 @@ pub fn actor_health(g: &mut Game, actor: FormId) -> Result<f64, String> {
     actor::actor_value(g, actor, crate::combat::HEALTH)
 }
 
+/// An actor's Health as its bars show it: the value now and its whole, base + permanent
+/// modifiers + temporary modifiers, the most healing can give back (aid-items.md §3:
+/// restoration stops at the permanent value). The whole is not
+/// [`Game::max_health`]'s formula alone: a SetActorValue on Health puts its own base in
+/// the formula's place, and an ability's modifier (Life Giver's) raises it (#9002).
+pub fn health_and_whole(g: &mut Game, actor: FormId) -> Result<(f64, f64), String> {
+    let health = actor_health(g, actor)?;
+    let [base, modifier, _] = actor::actor_value_parts(g, actor, crate::combat::HEALTH)?;
+    Ok((health, base + modifier + actor::temporary(g, actor, crate::combat::HEALTH)))
+}
+
 /// The base form of a reference (moved or created ones included; the player's base for
 /// the player). A weapon's base form is its own base: a perk entry's Weapon tab runs its
 /// conditions (IsWeaponSkillType, IsInList) on the weapon itself, not on a reference
 /// (docs/spec-notes/perk-entry-points.md §3) [hypothesis].
 pub fn base_of(g: &Game, r: FormId) -> Option<FormId> {
+    // A reference Say has speak as another actor, while its line is chosen (#10224).
+    if let Some((_, base)) = g.speaking_as.filter(|(who, _)| *who == r) {
+        return Some(base);
+    }
     if let Some((_, item)) = g.temp_item(r) {
         return Some(item);
     }

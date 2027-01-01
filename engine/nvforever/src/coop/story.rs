@@ -33,17 +33,40 @@ use nvf_play::script_events::{Objective, QuestNotice};
 /// The host makes its story's entries again this often (seconds).
 const SEND_EVERY: f32 = 0.2;
 
+/// Checking every open quest's target conditions can take a host frame over budget.
+/// Keep the full list in each story snapshot so the pager can still retry lost
+/// markers and clears. Conditions and moving targets can change without a stage change.
+#[derive(Default)]
+struct TargetCache {
+    checked_at: Option<f32>,
+    entries: Vec<StoryEntry>,
+}
+
+impl TargetCache {
+    fn snapshot(&mut self, now: f32, check: impl FnOnce() -> Vec<StoryEntry>) -> &[StoryEntry] {
+        const CHECK_EVERY: f32 = 1.0;
+        if self.checked_at.is_none_or(|t| now - t >= CHECK_EVERY) {
+            self.entries = check();
+            self.checked_at = Some(now);
+        }
+        &self.entries
+    }
+}
+
 /// The story's state on this side.
 #[derive(Default)]
 pub(super) struct Shared {
     /// A guest's: pages heard, not yet in its game.
-    pub(super) heard: Vec<StoryEntry>,
+    pub(super) heard: Vec<Vec<StoryEntry>>,
     /// The host's: when its story last went to the link.
     sent_at: Option<f32>,
     /// A guest's: entries kept when the last log line was written.
     logged: usize,
     /// The host's: every quest its story has sent ([`keep_stopped`]).
     sent_quests: std::collections::BTreeSet<FormId>,
+    targets: TargetCache,
+    /// The most slots published per quest, for repeated clears.
+    target_slots: std::collections::BTreeMap<FormId, u32>,
     /// A guest's: the story's first quest entry heard (and the first entry of any kind, for a
     /// host with no quest), kept at its latest value, and how often a page has brought it back
     /// unchanged: the host's pages go round its whole story, and from its first return to its
@@ -51,7 +74,7 @@ pub(super) struct Shared {
     /// news ([`Shared::hear`]).
     quest_anchor: Option<Anchor>,
     any_anchor: Option<Anchor>,
-    settled: bool,
+    pub(super) settled: bool,
     /// A guest's: the quest lines shown for the host's quests ([`Told`]), so the story's and
     /// the active quest's lines never say the same twice.
     pub(super) told: std::collections::BTreeSet<Told>,
@@ -156,6 +179,17 @@ pub(super) fn take(story: &mut HostStory, swaps: &mut fnv_game::functions::misc:
                 let state = HostQuestState { stage: stage.into(), running, ended, done: done.into_iter().map(i32::from).collect(), failed, objectives, seen: seen.into() };
                 if story.quests.get(&FormId(quest)) != Some(&state) {
                     changed.push((FormId(quest), story.quests.insert(FormId(quest), state)));
+                }
+            }
+            StoryEntry::Target { quest, slot, objective, target, ignores_locks, at } => {
+                let quest = FormId(quest);
+                let key = (quest, slot);
+                if let Some((cell, pos)) = at {
+                    story.targets.insert(key, fnv_game::quest_targets::TargetCheck {
+                        quest, objective, index: slot as usize, target: FormId(target), ignores_locks, shown: true, at: Some((FormId(cell), pos)),
+                    });
+                } else {
+                    story.targets.remove(&key);
                 }
             }
             StoryEntry::Var { quest, index, value } => {
@@ -276,15 +310,66 @@ fn hear_page_into<'a>(
     (swapped, lines)
 }
 
+/// Evaluate open targets in the host's live world.
+fn target_entries(
+    game: &mut fnv_game::Game,
+    tracked: &mut std::collections::BTreeMap<FormId, u32>,
+    phys: Option<&nvf_play::phys::PhysState>,
+) -> Vec<StoryEntry> {
+    let quests: Vec<_> = game.quests.iter().filter(|(q, s)| {
+        !s.completed && !s.failed && s.objectives.values().any(|o| o.displayed && !o.completed)
+            && game.data.quests.get(*q).and_then(|d| d.name.as_deref()).is_some_and(|n| !n.trim().is_empty())
+    }).map(|(&q, _)| q).collect();
+    let mut all = Vec::new();
+    let mut live = std::collections::BTreeMap::new();
+    for quest in quests {
+        let targets = game.check_quest_targets(quest).into_iter().filter(|c| c.shown).filter_map(|c| {
+            let (cell, pos) = match game.world.peek(c.target) {
+                Some(s) => (s.cell?, s.pos),
+                None => {
+                    let p = game.world.placed.get(c.target)?;
+                    (p.cell?, p.pos)
+                }
+            };
+            let pos = phys.and_then(|p| p.npc_drawn_feet(c.target.0)).unwrap_or(pos);
+            pos.iter().all(|v| v.is_finite()).then_some((c, (cell.0, pos)))
+        });
+        for (slot, (c, at)) in targets.take(nvf_coop::story::TARGET_SLOTS as usize).enumerate() {
+            let slot = slot as u32;
+            live.insert(quest, slot + 1);
+            all.push(StoryEntry::Target { quest: quest.0, slot, objective: c.objective, target: c.target.0, ignores_locks: c.ignores_locks, at: Some(at) });
+        }
+    }
+    clear_target_slots(tracked, &live, &mut all);
+    all
+}
+
+fn clear_target_slots(
+    tracked: &mut std::collections::BTreeMap<FormId, u32>,
+    live: &std::collections::BTreeMap<FormId, u32>,
+    all: &mut Vec<StoryEntry>,
+) {
+    for (&q, &count) in live {
+        let sent = tracked.entry(q).or_default();
+        *sent = (*sent).max(count);
+    }
+    for (&q, &count) in tracked.iter() {
+        for slot in live.get(&q).copied().unwrap_or(0)..count {
+            all.push(StoryEntry::Target { quest: q.0, slot, objective: 0, target: 0, ignores_locks: false, at: None });
+        }
+    }
+}
+
 /// Each frame: the host sends its story, a guest keeps what came (module notes).
-pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf_play::script::ScriptState>>, data: Option<Res<nvf_play::pipboy::data::DataState>>, mut quest_lines: Option<ResMut<nvf_play::quest_messages::QuestMessages>>) {
+pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf_play::script::ScriptState>>, data: Option<Res<nvf_play::pipboy::data::DataState>>, mut quest_lines: Option<ResMut<nvf_play::quest_messages::QuestMessages>>, mut sim: Option<ResMut<nvf_play::sim::SimState>>, phys: Option<Res<nvf_play::phys::PhysState>>) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref() else {
         coop.story = Shared::default();
         return;
     };
-    let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) else { return };
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let g = &mut rt.game;
     if link.is_host() {
         if coop.story.sent_at.is_none_or(|t| now - t >= SEND_EVERY) {
             coop.story.sent_at = Some(now);
@@ -298,6 +383,14 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
             }
             let mut all = entries(&view);
             all.extend(swap_entries(&g.texture_swaps));
+            if let Some(sim) = sim.as_deref_mut() {
+                let story = &mut coop.story;
+                all.extend_from_slice(story.targets.snapshot(now, || {
+                    nvf_play::script::with_world(rt, sim, |rt| {
+                        target_entries(&mut rt.game, &mut story.target_slots, phys.as_deref())
+                    })
+                }));
+            }
             coop.progress.views.set_story(all);
         }
         return;
@@ -309,17 +402,18 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
         coop.story.heard.clear();
         return;
     }
-    let heard = std::mem::take(&mut coop.story.heard);
-    let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), heard, |q| g.data.quests.get(&q));
-    for (on, texture) in swapped {
-        info!("co-op: the host's texture swap: {texture} on {on:#010X}");
-    }
-    for n in lines {
-        info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
-        if let Some(l) = quest_lines.as_deref_mut() {
-            l.push(n);
+    g.coop_apply_story_pages(std::mem::take(&mut coop.story.heard), |g, page| {
+        let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), page, |q| g.data.quests.get(&q));
+        for (on, texture) in swapped {
+            info!("co-op: the host's texture swap: {texture} on {on:#010X}");
         }
-    }
+        for n in lines {
+            info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
+            if let Some(l) = quest_lines.as_deref_mut() {
+                l.push(n);
+            }
+        }
+    });
     let n = g.coop_host_story.quests.len() + g.coop_host_story.vars.len() + g.coop_host_story.dead.len();
     if coop.story.logged == 0 || n > coop.story.logged + coop.story.logged / 10 {
         let shown = g.coop_host_story.quests.values().filter(|q| !q.objectives.is_empty()).count();
@@ -337,6 +431,40 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn target_snapshot_reuses_entries_until_the_next_check() {
+        let mut cache = TargetCache::default();
+        let clear = StoryEntry::Target { quest: 1, slot: 0, objective: 0, target: 0, ignores_locks: false, at: None };
+        assert_eq!(cache.snapshot(2.0, || vec![clear.clone()]), std::slice::from_ref(&clear));
+        for now in [2.2, 2.4, 2.6, 2.8] {
+            assert_eq!(cache.snapshot(now, || panic!("early check")), std::slice::from_ref(&clear));
+        }
+        assert!(cache.snapshot(3.0, Vec::new).is_empty());
+        assert!(cache.snapshot(3.2, || panic!("empty snapshot checked again")).is_empty());
+    }
+
+    #[test]
+    fn removed_target_slots_keep_clearing_on_later_pages() {
+        let (q, mut guest) = (FormId(1), HostStory::default());
+        let at = (4, [1.0, 2.0, 3.0]);
+        let marker = StoryEntry::Target { quest: q.0, slot: 0, objective: 10, target: 3, ignores_locks: true, at: Some(at) };
+        let mut swaps = Default::default();
+        let mut changed = Vec::new();
+        take(&mut guest, &mut swaps, [marker], &mut changed);
+        assert_eq!(guest.targets[&(q, 0)].at, Some((FormId(at.0), at.1)));
+        assert!(changed.is_empty());
+
+        let mut slots = BTreeMap::new();
+        clear_target_slots(&mut slots, &[(q, 1)].into(), &mut Vec::new());
+        for _ in 0..2 {
+            let mut page = Vec::new();
+            clear_target_slots(&mut slots, &BTreeMap::new(), &mut page);
+            assert!(matches!(&page[..], [StoryEntry::Target { slot: 0, at: None, .. }]));
+            take(&mut guest, &mut swaps, page, &mut changed);
+            assert!(guest.targets.is_empty());
+        }
+    }
 
     #[test]
     fn the_hosts_story_comes_through_as_it_went() {
@@ -470,6 +598,31 @@ mod tests {
 
     fn entry(quest: u32, stage: i16, ended: bool, objectives: &[(i16, bool)]) -> StoryEntry {
         StoryEntry::Quest { quest, stage, running: !ended, ended, done: vec![], failed: false, objectives: objectives.to_vec(), seen: 1 }
+    }
+
+    #[test]
+    fn two_pages_in_one_frame_keep_both_switch_changes_and_tell_a_quest_once() {
+        let mut coop = Coop::new(String::new());
+        coop.story.settled = true;
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_guest = true;
+        let switch = FormId(7);
+        g.coop_host_story.vars.insert((switch, 1), Value::Num(0.0));
+        for n in [1.0, 0.0] {
+            let var = StoryEntry::Var { quest: switch.0, index: 1, value: StoryValue::Num(n) };
+            let page = nvf_coop::progress::encode_story(&[var, entry(9, 10, false, &[(10, false)])]);
+            coop.progress.heard.push((0, page));
+        }
+        super::super::progress::take_heard(&mut coop, &mut Default::default(), std::time::Instant::now());
+        let def = def();
+        let (mut values, mut lines) = (Vec::new(), Vec::new());
+        g.coop_apply_story_pages(std::mem::take(&mut coop.story.heard), |g, page| {
+            lines.extend(hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), page, |_| Some(&def)).1);
+            values.push(g.coop_host_story.vars[&(switch, 1)]);
+        });
+        assert_eq!(values, [Value::Num(1.0), Value::Num(0.0)]);
+        assert!(matches!(&lines[..], [QuestNotice::Added(_), QuestNotice::Objectives(o)] if o.len() == 1));
     }
 
     #[test]

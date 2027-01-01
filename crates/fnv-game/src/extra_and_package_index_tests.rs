@@ -187,8 +187,46 @@ fn followers_and_teammates_from_the_index_match_the_full_walk() {
     assert_eq!(teammates_both_ways(&mut g), vec![FormId(0x9100)]);
 }
 
+/// The destroyed references from the index match the walk of every `RefExtra`: with a write
+/// the index has not taken yet, after it has, and with the index down.
 #[test]
-fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
+fn destroyed_refs_from_the_index_match_the_full_walk() {
+    use std::collections::HashSet;
+
+    fn both_ways(g: &mut Game, want: &[FormId]) {
+        let want: HashSet<FormId> = want.iter().copied().collect();
+        assert_eq!(g.destroyed_refs(), want, "a pending write");
+        g.extra.refresh_index();
+        assert!(g.extra.index.initialized);
+        assert_eq!(g.destroyed_refs(), want, "the refreshed index");
+        g.extra.values_mut().for_each(|_| {});
+        assert!(!g.extra.index.initialized);
+        assert_eq!(g.destroyed_refs(), want, "the full walk");
+        g.extra.refresh_index();
+    }
+
+    let (data, forms, refs) = empty_game();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let [a, b, c] = [0x6001, 0x6002, 0x6003].map(FormId);
+    both_ways(&mut g, &[]);
+    g.extra.entry(a).or_default().destroyed = true;
+    g.extra.entry(b).or_default().teammate = true;
+    both_ways(&mut g, &[a]);
+    g.extra.entry(c).or_default().destroyed = true;
+    both_ways(&mut g, &[a, c]);
+    g.extra.get_mut(&a).unwrap().destroyed = false;
+    both_ways(&mut g, &[c]);
+    g.extra.remove(&c);
+    both_ways(&mut g, &[]);
+    g.extra.values_mut().for_each(|e| e.destroyed = true);
+    both_ways(&mut g, &[a, b]);
+}
+
+/// Actors new to the periodic choice (created, enabled, resurrected, their AI back on) get
+/// their first package within a second, not at the turn the others wait for together
+/// (#10481).
+#[test]
+fn newly_eligible_actors_choose_within_a_second_in_form_id_order() {
     use crate::{data::ActorDef, package::PackageDef, trace::EventKind};
 
     let (mut data, mut forms, refs) = empty_game();
@@ -204,7 +242,7 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     g.loaded_cells.insert(cell);
     g.time = 1.0;
     g.tick_packages();
-    assert_eq!(g.package_scan_due, 11.0);
+    assert_eq!(g.package_scan_due, 2.0);
 
     let actors = std::array::from_fn::<_, 4, _>(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap());
     let [_, enabled, resurrected, unpaused] = actors;
@@ -212,7 +250,7 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     g.extra.entry(resurrected).or_default().dead = true;
     g.extra.entry(unpaused).or_default().ai_off = true;
 
-    g.time = 5.0;
+    g.time = 1.5;
     crate::functions::refs::enable_ref(&mut g, enabled, false).unwrap();
     g.resurrect(resurrected, false);
     g.extra.entry(unpaused).or_default().ai_off = false;
@@ -227,9 +265,9 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     };
     g.tick_packages();
     assert!(chosen(&g).is_empty());
-    assert_eq!(g.package_scan_due, 11.0);
+    assert_eq!(g.package_scan_due, 2.0);
 
-    g.time = 11.0;
+    g.time = 2.0;
     g.tick_packages();
     assert_eq!(chosen(&g), actors);
 }
@@ -261,4 +299,47 @@ fn unloaded_created_actors_running_a_package_stay_in_the_periodic_choice() {
 
     g.world.set_deleted(running, true).unwrap();
     assert!(!g.package_actors().contains(&running), "a deleted created actor");
+}
+
+/// The turns of a crowd come within a second of each other, but each in its own tick: no
+/// frame has more than a few choices, even when all are due at once, and none is left out
+/// (#10481).
+#[test]
+fn a_crowds_package_turns_are_spread_over_the_ticks() {
+    use crate::{ai::PACKAGE_INTERVAL, data::ActorDef, package::PackageDef};
+
+    const CROWD: usize = 200;
+    let (mut data, mut forms, refs) = empty_game();
+    let (cell, package, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8003));
+    data.package_defs.insert(package, PackageDef::default());
+    data.actors.insert(base, ActorDef { packages: vec![package], ..Default::default() });
+    data.sigs.insert(base, *b"NPC_");
+    forms.sigs.insert(base, *b"NPC_");
+    let cfg = GameConfig { package_interval: Some(PACKAGE_INTERVAL), ..Default::default() };
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    g.loaded_cells.insert(cell);
+    let actors: Vec<FormId> = (0..CROWD).map(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap()).collect();
+    let run = |g: &mut Game, until: f64| {
+        while g.time < until {
+            g.time += 1.0 / 60.0;
+            g.tick_packages();
+        }
+    };
+    run(&mut g, 19.0);
+    assert_eq!((g.package_stats.most_first, g.package_stats.turns), (CROWD, 0), "each chose when first seen");
+
+    run(&mut g, 21.2);
+    assert_eq!(g.package_stats.turns, CROWD as u64, "everybody once");
+    let most = g.package_stats.most_turns;
+    assert!((1..=8).contains(&most), "{most} in one tick");
+
+    // All at the same moment: carried over from tick to tick.
+    for a in &actors {
+        g.extra.entry(*a).or_default().package_due = Some(30.0);
+    }
+    run(&mut g, 29.9);
+    assert_eq!(g.package_stats.turns, CROWD as u64);
+    run(&mut g, 31.0);
+    assert_eq!(g.package_stats.turns, 2 * CROWD as u64, "nobody is left out");
+    assert_eq!(g.package_stats.most_turns, 8);
 }

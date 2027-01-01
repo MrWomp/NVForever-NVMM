@@ -68,8 +68,8 @@ macro_rules! finale {
 }
 
 /// The lines (design §2). Editor IDs and names [observed: the masters' QUST records,
-/// `fnvtool esm inventory`]; which quest is whose [hypothesis: from the Fallout Wiki's
-/// quest pages, to check with `fnvtool coop questlines`]. At most 64 rows ([`Mask`]).
+/// `fnvtool esm inventory`]; which quest is whose [hypothesis: to check with
+/// `fnvtool coop questlines`]. At most 64 rows ([`Mask`]).
 pub const LINES: &[LineDef] = &[
     // The trunk every branch shares: Goodsprings to Benny and the Platinum Chip.
     LineDef { key: "main", name: "Main story: to Benny and the Platinum Chip", kind: Kind::Main, roots: &["VCG02", "VCG03", "VMQ01", "VMQTops"], plugin: None },
@@ -369,6 +369,18 @@ impl crate::game::Game<'_> {
         sync.takes(lines)
     }
 
+    /// Whether this character takes the host's quest completion reward (XP, caps, and the
+    /// "Quest completed" line) for `q` (`None`: loose script XP that names no quest) by its
+    /// [`QuestSync`] (design §3). Sync off still takes every quest's reward and loose script
+    /// XP; otherwise this matches [`Self::coop_takes_quest`] (a sat-out line with sync on
+    /// gets none).
+    pub fn coop_takes_quest_reward(&self, q: Option<FormId>) -> bool {
+        if self.player.quest_sync.on == Some(false) {
+            return true;
+        }
+        self.coop_takes_quest(q)
+    }
+
     /// The shown names of this character's shared quests part way through, in its lines
     /// `within` (0: every quest) (design §4). `own` is its own game's quests (at join).
     pub fn coop_sync_in_progress(&self, own: &BTreeMap<FormId, QuestState>, within: Mask) -> Vec<String> {
@@ -517,11 +529,11 @@ mod tests {
 
     #[test]
     fn the_warning_names_the_quests_and_what_happens() {
-        let w = warning(&["Heartache by the Number".into(), "Ring-a-Ding-Ding!".into()], None);
-        assert!(w.contains("Heartache by the Number, Ring-a-Ding-Ding!"));
+        let w = warning(&["A Made-Up Errand".into(), "Second Errand!".into()], None);
+        assert!(w.contains("A Made-Up Errand, Second Errand!"));
         assert!(w.contains("stay at their current stage"));
         assert!(w.contains("stop following the host"));
-        let w = warning(&["The House Always Wins, I".into()], Some("Mr. House"));
+        let w = warning(&["Third Errand, I".into()], Some("Mr. House"));
         assert!(w.contains("If you sit out Mr. House now"));
         assert!(w.contains("stays at its current stage"));
     }

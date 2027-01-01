@@ -125,7 +125,7 @@ const SUB_BUTTONS: [&str; 6] = ["stats_CND_button", "stats_RAD_button", "stats_E
 const HINT_BUTTONS: [&str; 4] = ["stats_stimpak_button", "stats_drbag_button", "stats_radaway_button", "stats_radx_button"];
 /// The settings of their keys' words, as Take All's.
 const HINT_SETTINGS: [&str; 4] = ["sPCMenuHintS", "sPCMenuHintE", "sPCMenuHintA", "sPCMenuHintX"];
-const HINT_KEY_LABEL: &str = "PCShortcutLabel";
+const HINT_KEY_LABEL: &str = super::key_hints::LABEL;
 /// The limbs, as `model::LIMB_NAMES`: `stats_player_<this>`, and each one's picture.
 const LIMB_TILES: [&str; 6] = ["head", "torso", "leftarm", "rightarm", "leftleg", "rightleg"];
 const LIMB_PICTURES: [&str; 6] = ["head", "torso", "left_arm", "right_arm", "left_leg", "right_leg"];
@@ -646,6 +646,8 @@ pub struct At {
     pub device: bool,
     /// The limb hovered or chosen on Status > CND (`StatsView::aimed`).
     pub aimed: Option<usize>,
+    /// A controller is choosing among them ([`StatsView::choosing_limb`]).
+    pub choosing: bool,
 }
 
 /// What General shows beside its list, as written last. No word here comes from the hand-built
@@ -677,7 +679,7 @@ impl GeneralShown {
             rep_title: standing.map_or(String::new(), |s| s.title.to_string()),
             rep_name: standing.map_or(String::new(), |s| s.name.clone()),
             hint: words.switch_hint.clone(),
-            switch_word: if at.reputation { words.switch_general.clone() } else { SWITCH_REPUTATION.to_string() },
+            switch_word: if at.reputation { words.switch_general.clone() } else { fnv_util::words::tr(SWITCH_REPUTATION).to_string() },
         }
     }
 }
@@ -706,7 +708,11 @@ pub struct StatusShown {
     pub needs: [String; 3],
     pub hardcore: bool,
     pub no_effects: bool,
+    /// The limb hint is there: on CND with a controller (#11160).
+    pub limb_hint: bool,
+    /// The limb hint's words and key; no key: the file's own stays.
     pub switch_limbs: String,
+    pub limb_key: String,
 }
 
 /// A hint's line.
@@ -718,16 +724,6 @@ pub struct StatusHint {
     /// observed: run07b, how: `target`, the file's alpha following it].
     pub lit: bool,
     pub shown: bool,
-}
-
-/// The figure beside a meter: none below half a unit [design], as the original's rads read empty
-/// at 0 [observed: run07].
-fn meter_figure(v: f64) -> String {
-    if v >= 0.5 {
-        crate::pipboy::stats::model::whole(v)
-    } else {
-        String::new()
-    }
 }
 
 impl StatusShown {
@@ -751,11 +747,13 @@ impl StatusShown {
             resist: snap.rad_resist.map_or("--".to_string(), |r| format!("{}%", whole(r))),
             meter: snap.rads,
             need_meters: snap.needs,
-            rads: meter_figure(snap.rads),
-            needs: snap.needs.map(meter_figure),
+            rads: stats::model::meter_figure(snap.rads),
+            needs: snap.needs.map(stats::model::meter_figure),
             hardcore: snap.hardcore,
             no_effects: at.status == 2 && snap.effects.is_empty(),
-            switch_limbs: snap.switch_limbs.clone(),
+            limb_hint: at.status == 0 && words.controller,
+            switch_limbs: stats::limb_word(&snap.switch_limbs, at.choosing, words.controller),
+            limb_key: words.limb_keys[usize::from(at.choosing)].clone(),
         }
     }
 }
@@ -904,11 +902,67 @@ pub fn write_model(ui: &mut Ui, p: &Paths, rows: &[MadeRow], s: &Shown) {
         }
     }
     ui.write_changed(p.desc, "string", Value::Str(selected.map(|r| r.description.clone()).unwrap_or_default()));
-    // Only a name the reader left unresolved: a replacement's or a script's words stand.
-    if ui.tile(p.title).get("string").is_some_and(|v| v.text().trim_start().starts_with('&')) {
-        ui.set_trait(p.title, "string", Value::Str(Page::Stats.title().to_string()));
+}
+
+/// The page's title, whose name the file writes without its `;`, so the reader leaves it as it
+/// is [observed: `stats_menu.xml`, `&-sStats`]. Only that name, or what was written here before
+/// it in another language: a replacement's or a script's words stand. `true` when it changed.
+fn write_title(ui: &mut Ui, title: TileId, written: &mut Option<&'static str>) -> bool {
+    let Some(now) = ui.tile(title).get("string").map(Value::text) else { return false };
+    let ours = now.trim_start().starts_with('&') || *written == Some(now.as_str());
+    let word = Page::Stats.title();
+    if !ours {
+        *written = None;
+    }
+    if !ours || now == word {
+        return false;
+    }
+    ui.set_trait(title, "string", Value::Str(word.to_string()));
+    *written = Some(word);
+    true
+}
+
+/// The least a title or a side tab is drawn at to fit its place [design].
+const LEAST_FIT: f64 = 0.45;
+
+/// Draw a one-line text smaller where it is wider than `room`, and at its size where it is not
+/// [design: `frame::heading_title`'s rule].
+fn fit_line(ui: &mut Ui, fonts: &mut dyn PageFonts, text: TileId, room: f64) {
+    let string = ui.tile(text).get("string").map(Value::text).unwrap_or_default();
+    let Some((width, _)) = fonts.text_size(num(ui, text, "font"), &string, None) else { return };
+    let fit = if width > room { (room / width).max(LEAST_FIT) } else { 1.0 };
+    let marked = ui.tile(text).get(layout::ZOOM_SCALE_TEXT).is_some();
+    if fit < 1.0 && !marked {
+        ui.set_trait(text, layout::ZOOM_SCALE_TEXT, Value::Num(1.0));
+    }
+    if (fit < 1.0 || marked) && num(ui, text, "zoom") != 100.0 * fit {
+        ui.set_trait(text, "zoom", Value::Num(100.0 * fit));
     }
 }
+
+/// Status' side buttons on one line each. Their file wraps the words at the box's width less
+/// its margins [observed: `text_box.xml`], a syllable's width, which Latin words of one piece
+/// run past and Korean and Chinese words break at.
+fn fit_side_buttons(ui: &mut Ui, fonts: &mut dyn PageFonts, subs: &[TileId]) {
+    for &button in subs {
+        let Some(text) = find_named(ui, button, "button_text") else { continue };
+        let fixed = num(ui, button, "_fixedwidth");
+        if fixed <= 0.0 {
+            continue;
+        }
+        let cjk = ui.tile(text).get("string").is_some_and(|v| v.text().chars().any(fnv_font::is_cjk));
+        if cjk && num(ui, text, "wrapwidth") != 0.0 {
+            ui.set_trait(text, "wrapwidth", Value::Num(0.0));
+        }
+        let room = if cjk { fixed - num(ui, text, "x") - SIDE_BUTTON_EDGE } else { f64::INFINITY };
+        fit_line(ui, fonts, text, room);
+    }
+}
+
+/// The room kept between the title and the line after it [design].
+const TITLE_EDGE: f64 = 6.0;
+/// The room kept between a side button's word and its box's right edge [design].
+const SIDE_BUTTON_EDGE: f64 = 8.0;
 
 /// General's side and switch. The mode's trait is the list's parent's `user0`, 1 the reputations
 /// [observed: run07]: the file shows each list and side from it. Each picture and word is shown
@@ -925,6 +979,7 @@ fn write_general(ui: &mut Ui, g: &GeneralPaths, s: &GeneralShown, reputation: bo
         ui.write_changed(tile, "filename", Value::Str(file.clone()));
         ui.write_changed(tile, "visible", flag(!file.is_empty()));
     }
+    super::key_hints::show_key(ui, g.button);
     ui.write_changed(g.button, "_PCButtonText", Value::Str(s.hint.clone()));
     if let Some(words) = g.button_text {
         ui.write_changed(words, "string", Value::Str(s.switch_word.clone()));
@@ -958,16 +1013,17 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     for (h, line) in st.hints.iter().zip(&s.hints) {
         ui.write_changed(h.button, "visible", flag(line.shown));
         ui.write_changed(h.words, "string", Value::Str(line.words.clone()));
+        super::key_hints::show_key(ui, h.button);
         ui.write_changed(h.button, "_PCButtonText", Value::Str(line.key.clone()));
         // The file's alpha follows it; a dim hint lets the pointer through [observed: run07b].
         ui.write_changed(h.button, "target", flag(line.lit));
     }
     ui.write_changed(st.resist, "string", Value::Str(s.resist.clone()));
-    ui.write_changed(st.rads, "string", Value::Str(s.rads.clone()));
+    write_figure(ui, st.rads, &s.rads);
     ui.write_changed(st.rads_mid, "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
     ui.write_changed(st.rads_max, "string", Value::Str(whole(stats::RAD_MAX)));
     for (tiles, figure) in st.needs.iter().zip(&s.needs) {
-        ui.write_changed(tiles[0], "string", Value::Str(figure.clone()));
+        write_figure(ui, tiles[0], figure);
         ui.write_changed(tiles[1], "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
         ui.write_changed(tiles[2], "string", Value::Str(whole(stats::RAD_MAX)));
     }
@@ -976,6 +1032,15 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     // [observed: run07, the bag's y 114, two boxes of 52 down]: with no words it would measure
     // nothing, and the bag would stand under the wrong point. When `sSwitchLimbs` is present,
     // writing it also gives the controller-visible tile its label (#3431).
+    // Whether it shows is written here: the file asks its console flag, which is off on a PC
+    // whatever the device [observed: the file's traits; #10068 for the original with a controller].
+    if let Some(button) = st.healing {
+        ui.write_changed(button, "visible", flag(s.limb_hint));
+    }
+    if let Some(button) = st.healing.filter(|_| !s.limb_key.is_empty()) {
+        super::key_hints::show_key(ui, button);
+        ui.write_changed(button, "_PCButtonText", Value::Str(s.limb_key.clone()));
+    }
     if let Some(words) = st.healing_text {
         if !s.switch_limbs.is_empty() {
             ui.write_changed(words, "string", Value::Str(s.switch_limbs.clone()));
@@ -983,6 +1048,22 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
             ui.write_changed(words, "string", Value::Str(" ".to_string()));
         }
     }
+}
+
+/// A meter's figure, the code's own words. The file binds each figure's `string` to the root's
+/// trait its arrow reads (`stats_player_rads` to `StatsMenu/user1`, `stats_player_h20`,
+/// `_hunger` and `_sleep` to `user11`..`user13`) [observed: `stats_menu.xml`, #9273], and those
+/// hold the live fraction for the arrow's place, so the copy printed it with its decimals on every
+/// tick. The binding is taken off the first time and the figure written in its place: the arrows
+/// keep the fraction, the figure is the whole number ([`stats::model::meter_figure`]). Taken off
+/// before the first write, so that the code's last word and the trait never part.
+fn write_figure(ui: &mut Ui, tile: TileId, figure: &str) {
+    let t = ui.tile(tile);
+    if t.trait_index("string").is_some_and(|k| t.traits[k].expr.is_some()) {
+        ui.remove_trait(tile, "string");
+        ui.set_trait(tile, "string", Value::Str(figure.to_string()));
+    }
+    ui.write_changed(tile, "string", Value::Str(figure.to_string()));
 }
 
 /// What the screen menu changed of the file, to give back on the device.
@@ -1047,14 +1128,21 @@ fn write_tabs(ui: &mut Ui, p: &Paths, marked: &mut bool) {
 
 /// The marks of [`write_tabs`] on buttons and their inner rects. The status page's six are the
 /// same prefab [documented: the file's tree]: unmarked they stand twice as far down, over each other.
+/// A tile that has its mark is not written again, so a pass over marked tiles changes nothing
+/// [design: the status page's are gone over again when the tree's shape changes].
 fn mark_inner_rects(ui: &mut Ui, buttons: impl IntoIterator<Item = (TileId, Option<TileId>)>) {
+    let marked = |ui: &Ui, t: TileId, mark: &str| ui.tile(t).get(mark).is_some_and(Value::truthy);
     for (tab, inner) in buttons {
         let Some(inner) = inner else { continue };
-        ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        if !marked(ui, tab, fnv_ui::input::NO_ORIGIN) {
+            ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        }
         let mut stack = ui.tile(inner).children.clone();
         while let Some(t) = stack.pop() {
             stack.extend(ui.tile(t).children.iter().copied());
-            ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            if !marked(ui, t, layout::OWN_ALPHA) {
+                ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            }
         }
     }
 }
@@ -1147,7 +1235,8 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
         }
         _ => list_window(ui, list, base_row),
     };
-    let scrolls = (heights.len() > visible || y > height + 0.5) && !matches!(p.tab, TabPaths::Status(_));
+    let status = matches!(p.tab, TabPaths::Status(_));
+    let scrolls = (heights.len() > visible || y > height + 0.5) && !status;
     let counts = scrolls
         .then(|| list::counts(heights, height))
         .filter(|c| c.delta.is_some());
@@ -1155,8 +1244,12 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
     let most = counts.map_or(0, |c| c.most().round() as usize);
     let top = if counts.is_some() { top.min(most) } else { top.min(heights.len().saturating_sub(visible)) };
     let delta = counts.and_then(|c| c.delta).unwrap_or(0.0);
-    let scroll_px = top as f64 * delta;
-    let shown = if counts.is_none() {
+    let scroll_px = if status { places.get(top).map_or(0.0, |r| r.1) } else { top as f64 * delta };
+    // The EFF list has no scroll bar of its own; the model's first line (`top[0]`, the wheel and
+    // the right stick, #9475) moves its rows up by whole rows, the rest cut as below it.
+    let shown = if status {
+        top..(top + visible).min(heights.len())
+    } else if counts.is_none() {
         0..heights.len().min(visible)
     } else if uniform {
         top..(top + visible).min(heights.len())
@@ -1183,14 +1276,17 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
         .get(selected)
         .filter(|&&(h, ry)| {
             highlight
-                && if counts.is_none() || uniform {
+                && if status {
+                    shown.contains(&selected)
+                } else if counts.is_none() || uniform {
                     (top..top + visible).contains(&selected)
                 } else {
                     ry + h > scroll_px + 0.5 && ry < scroll_px + height - 0.5
                 }
         })
         .map_or((-1.0, 0.0), |&(h, ry)| (ry - scroll_px, h));
-    Ok(Geometry { rows: places, list: height, highlight: box_at, desc_bound, visible, top, shown, counts })
+    let rows = if status { places.iter().map(|&(h, y)| (h, y - scroll_px)).collect() } else { places };
+    Ok(Geometry { rows, list: height, highlight: box_at, desc_bound, visible, top, shown, counts })
 }
 
 /// How far below the EFF list's top the file places its first row: that row's `y` past the `_y`
@@ -1209,6 +1305,10 @@ fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Ge
             ui.write_changed(row.tile, "height", Value::Num(h));
         }
         ui.write_changed(row.tile, "_y", Value::Num(y));
+        // An EFF line scrolled out of the window, above or below, is not drawn (#9475).
+        if matches!(p.tab, TabPaths::Status(_)) {
+            ui.write_changed(row.tile, "visible", flag(g.shown.contains(&row.index)));
+        }
     }
     // A height the file gives stands.
     if num(ui, list, "height") != g.list {
@@ -1241,8 +1341,7 @@ fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Ge
 /// The model's scroll over the file's own count of the clicks, as the prefab asks of code that
 /// sets the value [observed: pipboy.md §5.1.1; design: as `super::tutorial_menu::write_scroll`].
 pub fn write_scroll(ui: &mut Ui, bar: TileId, steps: usize) {
-    ui.set_trait(bar, "_current_value", Value::Num(steps as f64));
-    ui.set_trait(bar, "_SetInCode", Value::Num(1.0));
+    list::write_bar_value(ui, bar, steps as f64);
 }
 
 /// Whether a rectangle has a size and lies wholly on the canvas.
@@ -1404,8 +1503,9 @@ pub(crate) struct Written {
     file_sizes: HashMap<TileId, (String, f64)>,
     /// Each file's own size in texels, zoom left out, as found ([`write_file_sizes`]).
     file_texels: HashMap<String, Option<(f64, f64)>>,
-    /// What is under the status page's buttons' inner rects is marked ([`write_tabs`]).
-    subs_marked: bool,
+    /// The tree's shape when what is under the status page's buttons' inner rects was last
+    /// marked ([`mark_inner_rects`]); none before the first time.
+    subs_marked: Option<u64>,
     /// Each list code has counted for its scroll bar, and the `_scroll_delta` the file gave it.
     counted: Vec<(TileId, f64)>,
     shown: Option<Shown>,
@@ -1414,6 +1514,8 @@ pub(crate) struct Written {
     flat: Option<FlatChanges>,
     /// What is under the tabs' inner rects is marked ([`write_tabs`]).
     tabs_marked: bool,
+    /// The title as [`write_title`] wrote it.
+    title: Option<&'static str>,
     /// What is shown changed since the log last said so.
     tell: bool,
     /// The description's scroll, the text's place and the bound last logged.
@@ -1490,6 +1592,10 @@ pub struct PageWords {
     pub switch_general: String,
     /// The hints' keys ([`HINT_SETTINGS`]).
     pub hint_keys: [String; 4],
+    /// The limb hint's key, and its key in the controller's limb mode ([`stats::limb_key`]).
+    pub limb_keys: [String; 2],
+    /// The hints name a controller's buttons.
+    pub controller: bool,
     /// The word before the level under the Vault Boy ([`LEVEL_WORD`]).
     pub level_word: String,
 }
@@ -1678,7 +1784,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         view.set_status_pages(if snap.hardcore { SUB_BUTTONS.len() } else { 3 });
     }
     let aimed = (tab == STATUS_TAB && view.status == 0).then(|| view.aimed()).flatten();
-    let at = At { tab, reputation: view.reputation, status: view.status, highlight: view.highlight, selected: view.selected[tab], device, aimed };
+    let at = At { tab, reputation: view.reputation, status: view.status, highlight: view.highlight, selected: view.selected[tab], device, aimed, choosing: tab == STATUS_TAB && view.choosing_limb() };
     let rows = rows_of(snap, tab, at.reputation, at.status);
     let wanted: Vec<(usize, RowKey, &str)> = rows.iter().enumerate().map(|(i, r)| (i, r.key, r.name.as_str())).collect();
     let row_parts = p.row_parts();
@@ -1769,7 +1875,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
             changed = true;
         }
     }
-    let changed = changed || !w.shown.as_ref().is_some_and(|s| s.same(snap, at, &words));
+    let changed = write_title(ui, p.title, &mut w.title) || changed || !w.shown.as_ref().is_some_and(|s| s.same(snap, at, &words));
     if changed {
         let shown = Shown::of(snap, at, &words);
         write_model(ui, &p, &w.rows, &shown);
@@ -1781,6 +1887,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         ui.update();
         if w.layout_revision == Some(LayoutRevision::read(ui, view, tab, fonts)) {
             tiles.pieces.clone_from(&w.layout_pieces);
+            show_limb_mode(ui, &p, view, &mut tiles.pieces);
             tiles.desc_area = w.layout_desc_area;
             return Ok(p.menu);
         }
@@ -1788,6 +1895,16 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
     if changed || late {
         write_file_sizes(ui, p.menu, &mut w.file_sizes, &mut w.file_texels, fonts);
         ui.update();
+        if let TabPaths::Status(st) = &p.tab {
+            fit_side_buttons(ui, fonts, &st.subs);
+        }
+        // Up to the line, where the file gives it a place of its own.
+        let line = w.flat.as_ref().map_or_else(|| Some(num(ui, p.line, "x")), |f| f.line.map(|(x, _)| x));
+        let placed = ui.tile(p.line).trait_index("x").is_some_and(|k| ui.tile(p.line).traits[k].expr.is_none());
+        if let Some(x) = line.filter(|_| placed && w.title.is_some()) {
+            let room = x - num(ui, p.title, "x") - TITLE_EDGE;
+            fit_line(ui, fonts, p.title, room);
+        }
         let texts = menus::texts(ui, p.menu);
         // Three rounds: a size leads to a place and a place to a wrap width [design: as
         // `super::tutorial_menu::settle`].
@@ -1799,9 +1916,13 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
         write_tabs(ui, &p, &mut w.tabs_marked);
         if let TabPaths::Status(st) = &p.tab {
-            if !std::mem::replace(&mut w.subs_marked, true) {
+            // Again whenever the tree's shape changed: a mod's script adds words under an inner
+            // rect after the first pass, and unmarked they take the rect's `alpha`, 0 (#10004).
+            // While the shape stands this is one comparison; a walk writes only the new tiles.
+            if w.subs_marked != Some(ui.shape()) {
                 let subs: Vec<(TileId, Option<TileId>)> = st.subs.iter().map(|&b| (b, find_named(ui, b, TAB_INNER))).collect();
                 mark_inner_rects(ui, subs);
+                w.subs_marked = Some(ui.shape());
             }
         }
         write_frame(ui, &p, device, &mut w.flat);
@@ -1886,7 +2007,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         let mut pieces = fonts.set_out(ui, p.menu);
         let in_sight = w.geometry.as_ref().map_or(0..w.rows.len(), |g| g.shown.clone());
         tiles.desc_area = usable(ui, &p, &w.rows, in_sight, &pieces)?;
-        if let (TabPaths::Status(st), Some(limb)) = (&p.tab, aimed) {
+        if let (TabPaths::Status(st), Some(limb), false) = (&p.tab, aimed, at.choosing) {
             append_limb_box(ui, &mut pieces, st.limbs[limb]);
         }
         tiles.pieces = pieces;
@@ -1896,6 +2017,8 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
             w.layout_pieces.clone_from(&tiles.pieces);
             w.layout_desc_area = tiles.desc_area;
         }
+        show_limb_mode(ui, &p, view, &mut tiles.pieces);
+        let w = &mut tiles.written;
         if std::mem::take(&mut w.tell) {
             info!("{}", describe(ui, &p, w));
         }
@@ -1922,6 +2045,41 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
     }
     Ok(p.menu)
+}
+
+/// The body part a tile draws: the nearest of its tiles up from it (a part may hang from another),
+/// the face the head's.
+fn limb_of(ui: &Ui, st: &StatusPaths, tile: TileId) -> Option<usize> {
+    let mut at = Some(tile);
+    while let Some(t) = at {
+        if t == st.face {
+            return Some(0);
+        }
+        if let Some(i) = st.limbs.iter().position(|l| [l.picture, l.pct, l.crippled].contains(&t)) {
+            return Some(i);
+        }
+        at = ui.tile(t).parent;
+    }
+    None
+}
+
+/// The controller's limb mode on the page's pieces (#10068): the chosen part, with its bar or word
+/// (and the face on the head), as far faded as the model says, and the tabs and CND, RAD and EFF
+/// dim [observed: the reporter's video of the original]. Put on the painted pieces alone, after the
+/// layout kept for the next frames, so a fade works no size or place out again.
+fn show_limb_mode(ui: &Ui, p: &Paths, view: &StatsView, pieces: &mut [Piece]) {
+    let (TabPaths::Status(st), Some(limb), Some(ink)) = (&p.tab, view.limb, view.limb_ink()) else { return };
+    let dim = crate::pipboy::frame::DIMMED / 255.0;
+    for piece in pieces {
+        let within = |tiles: &[TileId]| tiles.iter().any(|&t| inside(ui, piece.tile, t));
+        if limb_of(ui, st, piece.tile) == Some(limb) {
+            piece.colour[3] *= ink;
+        } else if within(&p.tabs) || within(&st.subs) {
+            for c in &mut piece.colour[..3] {
+                *c *= dim;
+            }
+        }
+    }
 }
 
 /// Frame the aimed limb's condition bar (or its "Crippled" word at 0) on tile-drawn
@@ -1973,7 +2131,7 @@ fn describe(ui: &Ui, p: &Paths, w: &Written) -> String {
         (1, _) => "page".to_string(),
         (GENERAL_TAB, true) => "General (Reputation)".to_string(),
         (GENERAL_TAB, false) => "General (General)".to_string(),
-        (tab, _) => Page::Stats.tabs()[tab].to_string(),
+        (tab, _) => Page::Stats.log_tab(tab).to_string(),
     };
     let status = s.status.as_ref().map_or(String::new(), |st| {
         let bars: Vec<String> = st.limbs.iter().map(|c| n(*c)).collect();
@@ -2043,6 +2201,8 @@ fn pass(p: &mut StatsPage<'_>, late: bool) -> Option<Result<TileId, String>> {
         let rad = p.view.as_deref().is_some_and(|v| v.status == 1);
         let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: if rad { crate::pad::STATS_RAD } else { 0 } };
         words.hint_keys = std::array::from_fn(|i| crate::pad::game_hint(&setting(HINT_SETTINGS[i]), &[stats::HINT_KEY_CODES[i]], at));
+        words.limb_keys = [false, true].map(stats::limb_key);
+        words.controller = crate::pad::labels() != crate::pad::Labels::Keys;
         words.level_word = setting(LEVEL_WORD);
     }
     if p.tiles.words != words {
@@ -2102,7 +2262,7 @@ pub(crate) fn settle(mut p: StatsPage) {
 /// for its pages' keys (`crate::pad::menu_buttons`). R, E and X and the controller's A, Y and X
 /// too, for General's switch and Status's hints: the file's root binds these keys to those buttons
 /// [documented: its `_PCButton_*`], which would act twice.
-pub const HAND_BUILT_KEYS: [&str; 16] = ["W", "S", "A", "D", "R", "E", "X", "xup", "xdown", "xleft", "xright", "xbuttonlt", "xbuttonrt", "xbuttona", "xbuttony", "xbuttonx"];
+pub const HAND_BUILT_KEYS: [&str; 17] = ["W", "S", "A", "D", "R", "E", "X", "xup", "xdown", "xleft", "xright", "xbuttonlt", "xbuttonrt", "xbuttona", "xbuttony", "xbuttonx", "xbuttonb"];
 
 /// Whether the open menu is one over the Pip-Boy's pages and not one of them.
 pub fn modal_over(open: Option<u16>) -> bool {
@@ -2395,6 +2555,7 @@ pub(crate) fn feed(
     let at = pointer.map(|p| (f64::from(p.x), f64::from(p.y)));
     let mut input = fnv_ui::input::Input {
         at,
+        held,
         press: mobile.press() || aid_press || devices.mouse.just_pressed(MouseButton::Left),
         shift: devices.keys.pressed(KeyCode::ShiftLeft) || devices.keys.pressed(KeyCode::ShiftRight),
         ..Default::default()
@@ -2403,8 +2564,9 @@ pub(crate) fn feed(
     let pad_menu = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: pad_tab };
     let physical = frame_keys(&mut input, &devices, game, pad_menu);
     let hardcore = game.hardcore();
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     // What is under the pointer itself, whatever a key moved the highlight to; looked for again
     // only when the pointer moved or the step's own look changed something.
     let pointer_moved = at != state.last_at;
@@ -2424,7 +2586,7 @@ pub(crate) fn feed(
     // What is under the pointer of what the hand-built page calls so (`Spot`): the limb a
     // Stimpak (or in Hardcore, a Doctor's Bag) goes on while there (`StatsView::aimed`); the
     // file's own `mouseover` boxes draw the buttons' look. An unmoved pointer on a limb does
-    // not reclaim a limb chosen by keyboard or controller (`cycle_limb` / `choose_limb`, #1898).
+    // not reclaim a limb chosen by keyboard or controller (`choose_limb`, #1898).
     let spot = under.and_then(what).and_then(|w| match w {
         StatsTile::Switch => Some(stats::Spot::Switch),
         StatsTile::Sub(i) => Some(stats::Spot::Sub(i)),
@@ -2441,7 +2603,7 @@ pub(crate) fn feed(
     let in_sight = tiles.written.geometry.as_ref().map_or(0..usize::MAX, |g| g.top..g.top + g.visible);
     let under_row = row_to_hover(under_row, &in_sight);
     // Only a real change touches the view, which the page's other readers watch.
-    match if mobile.control { None } else { follow_hover(&mut state.acted, under_row, settled) } {
+    match if mobile.control || state.drag.is_some() { None } else { follow_hover(&mut state.acted, under_row, settled) } {
         Some(HoverAct::Select(i)) => {
             view.select(tab, i);
             view.highlight = true;
@@ -2487,7 +2649,7 @@ pub(crate) fn feed(
                     asks.write(ask);
                 }
             }
-            StatsTile::SwitchLimbs => view.cycle_limb(),
+            StatsTile::SwitchLimbs => view.click_limbs(),
             StatsTile::Limb(i) => {
                 asks.write(stats::UseHint { hint: stats::limb_click_hint(hardcore), limb: Some(i) });
             }
@@ -2548,6 +2710,59 @@ mod tests {
     use fnv_ui::input::{no_measure, By, Input, Pointer};
     use fnv_ui::MemSource;
 
+    #[test]
+    fn the_controllers_limb_mode_fades_the_part_and_dims_the_buttons_and_tabs() {
+        let (mut ui, mut t) = (tree(), status_tiles());
+        t.words.controller = true;
+        t.words.limb_keys = ["<X>".into(), "<B>".into()];
+        let s = status_snap();
+        let st = status_paths(&ui);
+        for limb in st.limbs {
+            ui.set_trait(limb.pct, "filename", Value::Str("pics\\a.dds".into()));
+        }
+        ui.set_trait(st.subs[1], "filename", Value::Str("pics\\b.dds".into()));
+        let healing = st.healing.unwrap();
+        let colour = |t: &StatsTiles, tile: TileId| t.pieces.iter().find(|p| p.tile == tile).map(|p| p.colour).unwrap();
+        run_tab(&mut ui, &s, &mut StatsView::default(), STATUS_TAB, &mut t).unwrap();
+        let before = t.pieces.clone();
+        let was = colour(&t, st.limbs[1].pct);
+        assert_eq!(text(&ui, healing, "_PCButtonText"), "<X>");
+        // Half faded, and again from the layout kept: no fade upon a fade.
+        for share in [0.5, 0.5, 1.0, 0.0] {
+            run_tab(&mut ui, &s, &mut StatsView::choosing(1, share), STATUS_TAB, &mut t).unwrap();
+            assert_eq!(colour(&t, st.limbs[1].pct)[3], was[3] * (1.0 - share), "{share}");
+            assert_eq!(colour(&t, st.limbs[0].pct), was, "the other parts stand");
+            assert!(!t.pieces.iter().any(|p| p.look == Look::Box && inside(&ui, p.tile, st.limbs[1].pct)), "no box");
+        }
+        assert_eq!((text(&ui, st.healing_text.unwrap(), "string"), text(&ui, healing, "_PCButtonText")), (stats::limb_word("", true, true), "<B>".to_string()));
+        let p = t.written.paths.unwrap();
+        let mut dimmed = 0;
+        for (now, old) in t.pieces.iter().zip(&before) {
+            let waits = p.tabs.iter().chain(&st.subs).any(|&w| inside(&ui, now.tile, w));
+            let f = if waits { crate::pipboy::frame::DIMMED / 255.0 } else { 1.0 };
+            dimmed += usize::from(waits);
+            assert_eq!(now.colour[0], old.colour[0] * f, "{}", ui.tile(now.tile).name);
+        }
+        assert!(dimmed > 0, "the fixture draws a tab or a button");
+        run_tab(&mut ui, &s, &mut StatsView::default(), STATUS_TAB, &mut t).unwrap();
+        assert_eq!(t.pieces.len(), before.len());
+        assert_eq!(colour(&t, st.limbs[1].pct), was, "all as before after B");
+    }
+
+    /// #11160: the limb hint is a controller's, and only CND's; a change of device shows at once.
+    #[test]
+    fn the_limb_hint_shows_on_cnd_with_a_controller_only() {
+        let (mut ui, mut t) = (tree(), status_tiles());
+        let healing = status_paths(&ui).healing.unwrap();
+        for (controller, status, shows) in [(false, 0, 0.0), (true, 0, 1.0), (true, 1, 0.0), (true, 0, 1.0), (false, 0, 0.0)] {
+            t.words.controller = controller;
+            let mut v = StatsView::default();
+            v.status = status;
+            run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+            assert_eq!(num(&ui, healing, "visible"), shows, "controller {controller}, sub-page {status}");
+        }
+    }
+
     /// The tab the first slice drew, which most of these tests are on.
     const PAGE: usize = 1;
 
@@ -2576,9 +2791,11 @@ mod tests {
         for (i, name) in LIMB_TILES.iter().enumerate() {
             x += &format!(r#"<image name="stats_player_{name}"><x>{}</x><y>130</y><image name="stats_player_{name}_pct"><width>18</width><height>18</height><rect name="stats_player_{name}_pct_meter"/></image><text name="stats_player_{name}_crippled"><y>20</y><string>W</string></text></image>"#, i * 20);
         }
-        x += r#"<hotrect name="stats_healing_mode"><visible>0</visible><text name="button_text"/></hotrect><image name="stats_player_face"/><text name="stats_player_name"/><text name="stats_rad_resist_level"/><text name="stats_player_rads"/><text name="stats_rads_mid"/><text name="stats_rads_max"/>"#;
-        for names in NEEDS {
-            for name in names {
+        x += r#"<hotrect name="stats_healing_mode"><visible>0</visible><text name="button_text"/></hotrect><image name="stats_player_face"/><text name="stats_player_name"/><text name="stats_rad_resist_level"/><text name="stats_player_rads"><string><copy src="StatsMenu" trait="user1"/></string></text><text name="stats_rads_mid"/><text name="stats_rads_max"/>"#;
+        // Each figure copies its arrow's root trait, as the file does (#9273).
+        for (need, names) in NEEDS.iter().enumerate() {
+            x += &format!(r#"<text name="{}"><string><copy src="StatsMenu" trait="user1{}"/></string></text>"#, names[0], need + 1);
+            for name in &names[1..] {
                 x += &format!(r#"<text name="{name}"/>"#);
             }
         }
@@ -3128,6 +3345,35 @@ mod tests {
         }
     }
 
+    /// #9475: the EFF list scrolls by the model's first line (the wheel's and the right stick's,
+    /// `StatsView::scroll_effects`): the lines from it are placed from the list's top and those
+    /// out of the window are not drawn.
+    #[test]
+    fn the_eff_list_scrolls_by_whole_lines() {
+        let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
+        let mut s = status_snap();
+        s.effects = (0..4).map(|i| crate::pipboy::stats::model::EffectLine { name: format!("Effect {i}"), text: "+1 LCK".into() }).collect();
+        v.status = 2;
+        v.set_effects(4);
+        let names = |t: &StatsTiles| -> Vec<String> {
+            let mut v: Vec<String> = t.pieces.iter().filter_map(|p| match &p.look { Look::Text { string, .. } if string.starts_with("Effect ") => Some(string.clone()), _ => None }).collect();
+            v.sort();
+            v
+        };
+        run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("EFF on tiles");
+        let g = t.written.geometry.clone().unwrap();
+        assert_eq!((g.top, g.shown.clone()), (0, 0..g.visible), "from the top first");
+        assert!(g.visible < 4, "the fixture's area holds fewer than four lines: {}", g.visible);
+        assert_eq!(names(&t), (0..g.visible).map(|i| format!("Effect {i}")).collect::<Vec<_>>());
+        v.scroll_effects(10);
+        assert_eq!(v.top[0], 4 - g.visible, "held at the last line");
+        run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("EFF scrolled on tiles");
+        let g = t.written.geometry.clone().unwrap();
+        assert_eq!(g.shown, 4 - g.visible..4);
+        assert_eq!(g.rows[4 - g.visible].1, 0.0, "the first line shown stands at the list's top");
+        assert_eq!(names(&t), (4 - g.visible..4).map(|i| format!("Effect {i}")).collect::<Vec<_>>());
+    }
+
     /// Modded 13-row Skills list (e.g. Vanilla UI Plus) sized to fit all 13 rows (`13 * row_h`)
     /// with a vertical font-centering offset (`_VUI+FontY_2`) stays on tiles instead of failing
     /// on row 12's bottom leading margin, while a genuinely clipped or off-canvas row still fails.
@@ -3439,6 +3685,33 @@ mod tests {
         }
     }
 
+    /// #11231: the letters beside the aid items, the limb switch and General's switch.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let keys = |x: &str| {
+            let x = super::super::key_hints::with_keys(x)
+                .replace(r#"<hotrect name="stats_healing_mode"><visible>0</visible>"#, &format!(r#"<hotrect name="stats_healing_mode"><visible>0</visible>{}"#, super::super::key_hints::FIXTURE));
+            x.replace(r#"<width>60</width><height>30</height><text name="button_text"><string>&-sLeftOpen"#, &format!(r#"<width>60</width><height>30</height>{}<text name="button_text"><string>&-sLeftOpen"#, super::super::key_hints::FIXTURE))
+        };
+        let (mut ui, mut v, mut t) = (tree_changed(keys), view(), status_tiles());
+        let names = [["S)", "A)"], ["E)", "Cross)"], ["A)", "Y)"], ["X)", "B)"]];
+        for i in [0, 1] {
+            super::super::key_hints::assert_follows(&mut ui, |ui| status_paths(ui).hints[i].button, names[i], |ui, device| {
+                t.words.hint_keys = std::array::from_fn(|k| names[k][device].to_string());
+                run_tab(ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+            });
+        }
+        super::super::key_hints::assert_follows(&mut ui, |ui| status_paths(ui).healing.unwrap(), ["Q)", "X)"], |ui, device| {
+            t.words.controller = true;
+            t.words.limb_keys = [["Q)", "X)"][device].into(), "B)".into()];
+            run_tab(ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        });
+        super::super::key_hints::assert_follows(&mut ui, |ui| list_named(ui, "stats_genrep_button"), ["R)", "Y)"], |ui, device| {
+            t.words.switch_hint = ["R)", "Y)"][device].into();
+            run_tab(ui, &status_snap(), &mut v, 4, &mut t).unwrap();
+        });
+    }
+
     #[test]
     fn cnd_writes_the_limbs_and_the_hints() {
         let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
@@ -3548,6 +3821,32 @@ mod tests {
         assert_eq!(num(&ui, st.subs[3], "visible"), 0.0);
     }
 
+    /// The figures read whole numbers while the arrows' traits hold the live fraction, the file's
+    /// `<copy>` of those traits notwithstanding, and stay whole on a tick that leaves the whole
+    /// number as it was (#9273).
+    #[test]
+    fn meter_figures_stay_whole_while_the_values_tick() {
+        let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
+        let mut s = status_snap();
+        s.hardcore = true;
+        let figures = |ui: &Ui, st: &StatusPaths| [st.rads, st.needs[0][0], st.needs[1][0], st.needs[2][0]].map(|f| text(ui, f, "string"));
+        for (rads, needs, want) in [
+            (12.34, [99.5, 0.49, 250.6], ["12", "100", "", "251"]),
+            (12.41, [99.61, 0.2, 250.71], ["12", "100", "", "251"]),
+            (12.5, [100.4, 0.5, 251.49], ["13", "100", "1", "251"]),
+            (0.3, [1.49, 999.99, 0.0], ["", "1", "1000", ""]),
+        ] {
+            s.rads = rads;
+            s.needs = needs;
+            let menu = run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).unwrap();
+            ui.update();
+            let st = status_paths(&ui);
+            assert_eq!(figures(&ui, &st), want.map(str::to_string), "at {rads} and {needs:?}");
+            // The arrows keep the fraction.
+            assert_eq!([num(&ui, menu, "user1"), num(&ui, menu, "user11"), num(&ui, menu, "user12"), num(&ui, menu, "user13")], [rads, needs[0], needs[1], needs[2]]);
+        }
+    }
+
     #[test]
     fn status_tiles_take_the_pointer() {
         let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
@@ -3586,6 +3885,47 @@ mod tests {
         let tile_at = |x: f64, y: f64| fnv_ui::input::hit(&ui, &[menu], (x, y), &no_measure).and_then(|h| stats_tile(&ui, &p, &[], h.tile));
         assert_eq!(tile_at(725.0, 185.0), Some(StatsTile::Sub(1)));
         assert_eq!(tile_at(745.0, 145.0), None, "not where the two places added would be");
+    }
+
+    /// [design] Words a mod's script puts under a sub-page button's inner rect after the page was
+    /// first written (#10004), in names and numbers of this test's own: they keep their own alpha
+    /// as the file's words do, a pass with nothing new changes neither the shape nor a value, and
+    /// going over marked tiles writes no trait.
+    #[test]
+    fn words_added_later_under_a_sub_buttons_inner_rect_keep_their_own_alpha() {
+        let plain = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height></hotrect>"#;
+        let nested = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height>
+          <rect name="stb_text_box"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height><alpha>0</alpha><text name="InnerWords"><alpha>200</alpha><string>S</string></text></rect></hotrect>"#;
+        let (mut ui, mut v, mut t) = (tree_changed(|x| x.replace(plain, nested)), view(), status_tiles());
+        let menu = run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        let alpha_of = |ui: &Ui, name: &str| layout::layout(ui, menu, &|_, _, _| (0.0, 0.0), true).iter().find(|i| ui.tile(i.tile).name == name).map(|i| i.alpha);
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        let inner = find_named(&ui, status_paths(&ui).subs[1], TAB_INNER).unwrap();
+        let inner_path = ui.path_of(inner);
+        // After the first pass, as the script does: a text, and a rect holding another.
+        let added = r#"<text name="LateWords"><alpha>180</alpha><string>T</string></text>
+          <rect name="LateBox"><image name="LatePicture"><alpha>90</alpha><width>4</width><height>4</height></image></rect>"#;
+        assert!(ui.inject_text(&MemSource::default(), &inner_path, added));
+        ui.update();
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!((alpha_of(&ui, "LateWords"), alpha_of(&ui, "LatePicture")), (Some(180.0), Some(90.0)), "their own, not the rect's 0");
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        // Nothing new: the pass leaves the tree's shape and its values as they are.
+        let stands = |ui: &Ui| (ui.shape(), ui.value_gen());
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // A change of shape elsewhere goes over the buttons again, and that changes nothing.
+        ui.set_trait(menu, "_elsewhere", Value::Num(1.0));
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // Going over marked tiles writes no trait at all, not even the same value again.
+        let subs: Vec<(TileId, Option<TileId>)> = status_paths(&ui).subs.iter().map(|&b| (b, find_named(&ui, b, TAB_INNER))).collect();
+        assert!(subs.iter().any(|(_, inner)| inner.is_some_and(|i| !ui.tile(i).children.is_empty())), "there are tiles to go over");
+        let before = (stands(&ui), ui.trait_write_counts());
+        mark_inner_rects(&mut ui, subs);
+        assert_eq!((stands(&ui), ui.trait_write_counts()), before);
     }
 
     /// The file works from a picture's size: written for the file it shows, its zoom in, again
@@ -4000,6 +4340,49 @@ mod tests {
         ui.set_trait(title, "string", Value::Str("&sSomeName".into()));
         run(&mut ui, &snap(), &mut v, true, &mut t).unwrap();
         assert_eq!(text(&ui, title, "string"), Page::Stats.title());
+        // Another language's word, written before, is ours to replace; a script's is not.
+        for (now, written, changes) in [("STATUS", Some("STATUS"), true), ("Mod", Some("STATUS"), false)] {
+            ui.set_trait(title, "string", Value::Str(now.into()));
+            let mut last = written;
+            assert_eq!(write_title(&mut ui, title, &mut last), changes);
+            assert_eq!(text(&ui, title, "string"), if changes { Page::Stats.title() } else { now });
+        }
+    }
+
+    /// Side buttons and the title at 20 a letter, as the file wraps them (`text_box.xml`'s rule).
+    #[test]
+    fn a_korean_side_button_stays_on_one_line_and_fits() {
+        struct Wide;
+        impl PageFonts for Wide {
+            fn write_sizes(&mut self, _: &mut Ui, _: &[TileId], _: &mut SizesWritten) -> usize {
+                0
+            }
+            fn set_out(&mut self, _: &Ui, _: TileId) -> Vec<Piece> {
+                Vec::new()
+            }
+            fn text_size(&mut self, _: f64, text: &str, _: Option<f64>) -> Option<(f64, f64)> {
+                Some((20.0 * text.chars().count() as f64, 26.0))
+            }
+        }
+        let xml = r#"<menu name="M"><rect name="B"><_fixedwidth>84</_fixedwidth><string>CND</string><text name="button_text"><string><copy src="parent()" trait="string"/></string><x>20</x><wrapwidth><copy src="parent()" trait="_fixedwidth"/><sub>40</sub></wrapwidth></text></rect></menu>"#;
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        let (button, words) = (ui.find_tile("M/B").unwrap(), ui.find_tile("M/B/button_text").unwrap());
+        let mut shown = |word: &str| {
+            ui.set_trait(button, "string", Value::Str(word.into()));
+            ui.update();
+            fit_side_buttons(&mut ui, &mut Wide, &[button]);
+            ui.update();
+            let scale = layout::text_scale(&ui, words, &|_, t, _| (20.0 * t.chars().count() as f64, 26.0));
+            (num(&ui, words, "wrapwidth"), 20.0 * word.chars().count() as f64 * scale)
+        };
+        assert_eq!(shown("CND"), (44.0, 60.0), "a Latin word as the file has it");
+        assert_eq!(shown("상태"), (0.0, 40.0));
+        assert_eq!(shown("耐久"), (0.0, 40.0));
+        let (wrap, width) = shown("방사능");
+        assert!(wrap == 0.0 && (width - 56.0).abs() < 1e-6, "one line, inside its box: {width}");
+        assert_eq!(shown("CND").1, 60.0, "its own size again");
     }
 
     /// One step of the pointer on the canvas.
@@ -4195,7 +4578,7 @@ mod tests {
     #[test]
     fn what_is_shown_is_compared_without_a_copy_of_the_rows() {
         let s = snap();
-        let at = At { tab: PAGE, reputation: false, status: 0, highlight: false, selected: 1, device: true, aimed: None };
+        let at = At { tab: PAGE, reputation: false, status: 0, highlight: false, selected: 1, device: true, aimed: None, choosing: false };
         let none = PageWords::default();
         let shown = Shown::of(&s, at, &none);
         assert!(shown.same(&s, at, &none));
@@ -4209,7 +4592,7 @@ mod tests {
         other.special[6].name = "Other".into();
         assert!(!shown.same(&other, at, &none));
         // General's side and its key are what it shows too.
-        let at = At { tab: GENERAL_TAB, reputation: false, status: 0, highlight: false, selected: 0, device: true, aimed: None };
+        let at = At { tab: GENERAL_TAB, reputation: false, status: 0, highlight: false, selected: 0, device: true, aimed: None, choosing: false };
         let s = general_snap();
         let key = PageWords { switch_hint: "<key>".into(), ..PageWords::default() };
         let shown = Shown::of(&s, at, &key);
@@ -4409,8 +4792,8 @@ mod tests {
         // Frame 1: pointer moves onto limb 2 -> hover = Limb(2).
         app.update();
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(2));
-        // Player cycles limb with X (advances to 3 and clears hover).
-        app.world_mut().resource_mut::<StatsView>().cycle_limb();
+        // The player chooses limb 3 by its key, which clears the hover.
+        app.world_mut().resource_mut::<StatsView>().choose_limb(3);
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(3));
         // Frame 2: pointer has not moved -> feed must NOT reclaim hover back to limb 2.
         app.update();

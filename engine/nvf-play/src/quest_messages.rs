@@ -16,6 +16,7 @@
 //!   [observed: docs/spec-notes/quest-messages.md §4] and advance on `Time<Real>`
 //!   [design: docs/spec-notes/hud.md §10].
 
+use fnv_extender::traits::*;
 use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::{Objective, QuestNotice};
@@ -155,9 +156,16 @@ pub(crate) fn objective_text(o: &Objective) -> String {
 /// A line for the log. Each objective is followed by its quest's FormID and its index
 /// ("[quest 0010A214, objective 3]"), so a check can name the objective without its text.
 pub fn describe(n: &QuestNotice) -> String {
+    describe_from(n, &None)
+}
+
+fn describe_from(n: &QuestNotice, source: &Source) -> String {
     match n {
         QuestNotice::Added(name) | QuestNotice::Completed(name) | QuestNotice::Failed(name) | QuestNotice::Discovered(name) => format!("{}: {}", label(n).unwrap_or_default(), name.to_uppercase()),
-        QuestNotice::Objectives(list) => list.iter().map(|o| format!("{} [quest {:08X}, objective {}]", objective_text(o), o.quest, o.index)).collect::<Vec<_>>().join(" | "),
+        QuestNotice::Objectives(list) => list.iter().map(|o| {
+            let index = if source.is_some() { i64::from(o.index.cast_unsigned()) } else { i64::from(o.index) };
+            format!("{} [quest {:08X}, objective {}]", objective_text(o), o.quest, index)
+        }).collect::<Vec<_>>().join(" | "),
     }
 }
 
@@ -169,10 +177,22 @@ fn seconds(n: &QuestNotice) -> f32 {
     }
 }
 
+type Source = Option<std::sync::Weak<(String, String)>>;
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        _ => false,
+    }
+}
+
 /// The lines waiting and the one on screen.
 #[derive(Resource, Default)]
 pub struct QuestMessages {
-    waiting: VecDeque<QuestNotice>,
+    waiting: VecDeque<(QuestNotice, Source)>,
+    showing_source: Source,
+    mod_waiting: bool,
     /// The line on screen and the seconds it has been there.
     showing: Option<(QuestNotice, f32)>,
     /// AutoDisplayObjectives is on (`fnv_game::game::PlayerState::auto_objectives`): a
@@ -207,58 +227,114 @@ impl Hidden {
 }
 
 impl QuestMessages {
-    /// Whether this line waits or is on screen now.
+    /// Whether a native line already waits or is on screen. A mod with the
+    /// same title can disappear before the host's quest result is shown.
     pub fn holds(&self, n: &QuestNotice) -> bool {
-        self.showing.as_ref().is_some_and(|(s, _)| s == n) || self.waiting.contains(n)
+        (self.showing_source.is_none() && self.showing() == Some(n))
+            || self.waiting.iter().any(|(line, source)| source.is_none() && line == n)
     }
 
-    /// Add a line behind those waiting. Objectives join a list of their own quest's that
-    /// waits last; a line
-    /// that says what the last one says is left out, and so is any when too many wait.
+    /// Add a native line behind those waiting. Objectives join the last list for the
+    /// same quest. At capacity a new line can displace a waiting mod notice.
     pub fn push(&mut self, n: QuestNotice) {
+        self.push_from(n, None);
+    }
+
+    fn discard_retired(&mut self) {
+        if self.mod_waiting {
+            self.mod_waiting = false;
+            self.waiting.retain(|(_, source)| {
+                let Some(source) = source else {
+                    return true;
+                };
+                let live = source.strong_count() != 0;
+                self.mod_waiting |= live;
+                live
+            });
+        }
+    }
+
+    pub fn push_from(&mut self, n: QuestNotice, source: Source) {
         if self.hidden.hides(&n) {
             return;
         }
         let quest = |l: &[Objective]| l.first().map(|o| o.quest);
-        if let (QuestNotice::Objectives(more), Some(QuestNotice::Objectives(list))) = (&n, self.waiting.back_mut()) {
-            if quest(more) != quest(list) {
-                return self.queue(n);
+        self.discard_retired();
+        if let (QuestNotice::Objectives(more), Some((QuestNotice::Objectives(list), prior))) =
+            (&n, self.waiting.back_mut())
+        {
+            if !same_source(&source, prior) || quest(more) != quest(list) {
+                return self.queue(n, source);
             }
             // One completed before its list was on screen is shown completed, once.
             for o in more {
-                match list.iter_mut().find(|e| e.text == o.text) {
+                match list.iter_mut().find(|e| {
+                    if source.is_some() { e.index == o.index } else { e.text == o.text }
+                }) {
+                    Some(e) if source.is_some() => e.clone_from(o),
                     Some(e) => e.completed = o.completed,
                     None => list.push(o.clone()),
                 }
             }
             return;
         }
-        self.queue(n);
+        self.queue(n, source);
     }
 
-    fn queue(&mut self, n: QuestNotice) {
-        let last = self.waiting.back().or(self.showing.as_ref().map(|s| &s.0));
-        if last != Some(&n) && self.waiting.len() < MAX_WAITING {
-            self.waiting.push_back(n);
+    fn queue(&mut self, n: QuestNotice, source: Source) {
+        let repeats = |last: &QuestNotice, prior: &Source| {
+            if !same_source(prior, &source) || last != &n {
+                return false;
+            }
+            // Native equality ignores indices. Two mod steps can share a label.
+            match (last, &n) {
+                (QuestNotice::Objectives(a), QuestNotice::Objectives(b)) if source.is_some() => {
+                    a.iter().zip(b).all(|(x, y)| x.index == y.index)
+                }
+                _ => true,
+            }
+        };
+        let duplicate = match self.waiting.back() {
+            Some((last, prior)) => repeats(last, prior),
+            None => self.showing().is_some_and(|last| repeats(last, &self.showing_source)),
+        };
+        if duplicate {
+            return;
         }
+        if self.waiting.len() == MAX_WAITING {
+            if source.is_some() || !self.mod_waiting {
+                return;
+            }
+            // Keep the oldest lines and make room for a native or host result.
+            let Some(index) = self.waiting.iter().rposition(|(_, src)| src.is_some()) else {
+                return;
+            };
+            self.waiting.remove(index);
+        }
+        self.mod_waiting |= source.is_some();
+        self.waiting.push_back((n, source));
     }
 
     /// Let `dt` seconds pass; `true` when another line (or none) is now on screen.
     pub fn step(&mut self, dt: f32) -> bool {
         let mut changed = false;
+        self.discard_retired();
         let hold = self.hold_objectives && self.waiting.is_empty();
         if let Some((n, age)) = &mut self.showing {
             *age += dt;
             if hold && matches!(n, QuestNotice::Objectives(_)) {
                 *age = age.min(seconds(n));
             }
-            if *age >= seconds(n) + FADE {
+            let retired = self.showing_source.as_ref().is_some_and(|s| s.strong_count() == 0);
+            if retired || *age >= seconds(n) + FADE {
                 self.showing = None;
+                self.showing_source = None;
                 changed = true;
             }
         }
         if self.showing.is_none() {
-            if let Some(next) = self.waiting.pop_front() {
+            if let Some((next, source)) = self.waiting.pop_front() {
+                self.showing_source = source;
                 self.showing = Some((next, 0.0));
                 changed = true;
             }
@@ -417,17 +493,22 @@ pub fn over_menus(on: bool, state: Option<crate::PlayState>, pipboy_up: bool, te
     on && state == Some(crate::PlayState::Menu) && (pipboy_up || terminal_open)
 }
 
-fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) {
+fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, overlay: bool) {
+    let fallback_halo = !overlay && !matches!(n, QuestNotice::Discovered(_));
     let clear = amber(255.0).with_alpha(0.0);
     // The game's font: upstream's places; the sharp letters start where "HP" does.
     let pieces = if kit.label.vector.is_some() { sharp_layout(n, &kit.label.font, &kit.title.font) } else { layout(n, &kit.label.font, &kit.title.font) };
     let root = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), ..default() };
-    commands.spawn((AreaRoot, root, GlobalZIndex(AREA_Z))).with_children(|a| {
+    commands.spawn((AreaRoot, root, GlobalZIndex(if overlay { OVER_MENUS_Z } else { AREA_Z }))).with_children(|a| {
         for piece in &pieces {
             match piece {
                 Piece::Text { set, title, from } => {
                     let face = if *title { &kit.title } else { &kit.label };
-                    set_text(a, face, set, Vec2::ZERO, clear, Part(*from));
+                    if fallback_halo {
+                        crate::interface::set_marked_with_fallback_halo(a, face, &set.line, set.x, set.base, clear, Part(*from));
+                    } else {
+                        set_text(a, face, set, Vec2::ZERO, clear, Part(*from));
+                    }
                 }
                 Piece::Box { completed, rect: [x, y, w, h] } => {
                     let file = if *completed { DONE_BOX_FILE } else { OPEN_BOX_FILE };
@@ -470,7 +551,7 @@ fn draw(
         Option<Res<State<crate::PlayState>>>,
         Option<Res<crate::script::ScriptState>>,
         Option<Res<crate::player::ViewDriven>>,
-        Option<Res<crate::kill_cam::KillCam>>,
+        Option<Res<crate::camera_hooks::KillCamState>>,
         Option<Res<crate::vats_mode::VatsMode>>,
         Res<Time<Real>>,
         Option<Res<crate::tweaks::TweakSettings>>,
@@ -478,7 +559,7 @@ fn draw(
         Option<Res<crate::terminal::TerminalScreen>>,
         crate::interface::HudRebuild,
     ),
-    mut sound_forms: Local<HashMap<&'static str, Option<FormId>>>,
+    (mut sound_forms, mut was_over): (Local<HashMap<&'static str, Option<FormId>>>, Local<bool>),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -535,7 +616,9 @@ fn draw(
     // a line shown before the switch stayed in the old letters].
     let relettered = kit.get().is_some() && kit.stale();
     let stepped = quests.bypass_change_detection().step(dt);
-    if stepped || rebuilt || relettered {
+    let moved = *was_over != over;
+    *was_over = over;
+    if stepped || rebuilt || relettered || moved {
         for (e, _, _) in &roots {
             commands.entity(e).try_despawn();
         }
@@ -543,11 +626,11 @@ fn draw(
             let bc = bc_supported(formats.as_deref());
             let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
             if !stepped {
-                spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc);
+                spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc, over);
                 return;
             }
-            info!("quest message on screen: {} ({} waiting)", describe(n), quests.waiting());
-            spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc);
+            info!("quest message on screen: {} ({} waiting)", describe_from(n, &quests.showing_source), quests.waiting());
+            spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc, over);
             // Script override (`SetUIUpdateSound`), else the player's tweak for a discovered
             // place [design: docs/design/tweaks.md], else the default sound EDID.
             let script_sound = update_sound_kind(n).and_then(|k| script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.ui_update_sound(k)));
@@ -599,6 +682,87 @@ mod tests {
 
     fn objectives(list: &[(&str, bool)]) -> QuestNotice {
         QuestNotice::Objectives(list.iter().enumerate().map(|(i, (t, c))| Objective { quest: 1, index: i as i32, text: t.to_string(), completed: *c }).collect())
+    }
+
+    #[test]
+    fn native_indices_stay_signed_and_do_not_split_identical_lines_in_slot_fe() {
+        let line = |index| QuestNotice::Objectives(vec![Objective {
+            quest: crate::codemod_hooks::consts::CODEMOD_QUEST_FORM_BASE,
+            index,
+            text: "Find parts".into(),
+            completed: false,
+        }]);
+        let mut hud = QuestMessages::default();
+        hud.push(line(-1));
+        hud.push(line(1));
+        hud.step(0.0);
+        assert_eq!(describe(hud.showing().unwrap()), "Find parts [quest FE7F0000, objective -1]");
+        hud.push(line(2));
+        assert_eq!(hud.waiting(), 0);
+
+        let owner = std::sync::Arc::new(("salvage".to_string(), "repair".to_string()));
+        let source = Some(std::sync::Arc::downgrade(&owner));
+        hud.push_from(line(-1), source);
+        assert!(hud.step(10.0));
+        assert_eq!(describe_from(hud.showing().unwrap(), &hud.showing_source), "Find parts [quest FE7F0000, objective 4294967295]");
+    }
+
+    #[test]
+    fn a_mod_cannot_suppress_a_host_quest_with_the_same_title() {
+        use std::sync::Arc;
+        let owner = Arc::new(("salvage".to_string(), "repair".to_string()));
+        let mut hud = QuestMessages::default();
+        let end = QuestNotice::Completed("Scrap Run".into());
+        hud.push_from(end.clone(), Some(Arc::downgrade(&owner)));
+        assert!(!hud.holds(&end));
+        hud.step(0.0);
+        assert!(!hud.holds(&end));
+        hud.push(end.clone());
+        assert!(hud.holds(&end));
+        drop(owner);
+        assert!(hud.step(0.0));
+        assert!(hud.holds(&end));
+        assert_eq!(hud.waiting(), 0);
+    }
+
+    #[test]
+    fn a_native_result_survives_a_full_mixed_queue_and_mod_retirement() {
+        use std::sync::Arc;
+        let owner = Arc::new(("salvage".to_string(), "repair".to_string()));
+        let mut hud = QuestMessages::default();
+        let first = QuestNotice::Added("First".into());
+        let last = QuestNotice::Added("Last".into());
+        let result = QuestNotice::Completed("Scrap Run".into());
+        hud.push(first.clone());
+        for i in 0..MAX_WAITING - 2 {
+            hud.push_from(QuestNotice::Added(format!("Mod {i}")), Some(Arc::downgrade(&owner)));
+        }
+        hud.push(last.clone());
+        hud.push(last.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(!hud.holds(&result));
+        hud.push(result.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(hud.holds(&result));
+
+        drop(owner);
+        for expected in [first, last, result] {
+            assert!(hud.step(10.0));
+            assert_eq!(hud.showing(), Some(&expected));
+        }
+        assert_eq!(hud.waiting(), 0);
+    }
+
+    #[test]
+    fn a_full_native_queue_keeps_its_original_lines() {
+        let mut hud = QuestMessages::default();
+        for i in 0..MAX_WAITING {
+            hud.push(QuestNotice::Added(i.to_string()));
+        }
+        let overflow = QuestNotice::Failed("Overflow".into());
+        hud.push(overflow.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(!hud.holds(&overflow));
     }
 
     /// Letters 14 wide and lines of 36, about font 7; capitals 22 wide, about font 8.
@@ -679,7 +843,7 @@ mod tests {
     fn the_sharp_lines_start_where_hp_does() {
         let (l, t) = fonts();
         assert_eq!(LINE_X, 63.0);
-        for n in [QuestNotice::Added("Come Fly With Me".into()), objectives(&[("Meet Sunny.", false)])] {
+        for n in [QuestNotice::Added("Five Paper Kites".into()), objectives(&[("Meet Penny.", false)])] {
             let moved: Vec<Piece> = layout(&n, &l, &t)
                 .into_iter()
                 .map(|p| match p {

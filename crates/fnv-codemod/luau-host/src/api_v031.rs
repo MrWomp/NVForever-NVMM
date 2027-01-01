@@ -18,8 +18,9 @@ use mlua::{
 use nvforever_codemod::v02::{audio_3d, SoundSource};
 use nvforever_codemod::v03::{world_sim, ReverbZoneShape, ReverbZoneSpec};
 use nvforever_codemod::v031::{
-    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext,
-    spatial_query_ext, world_builder_ext, world_sim_ext, Arrival, AssetBudgetSnapshot, AssetKind,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, game_controls, input_camera_ext,
+    player_melee, spatial_query_ext, viewmodel, world_builder_ext, world_sim_ext, ai_pursuit,
+    player_barrier, player_weapons, Arrival, AssetBudgetSnapshot, AssetKind,
     AssetRequest, AssetState, AssetTicket, AudioDecision, BodyVisibility, CategoryAudioRule,
     CustomReverbZoneSpec, EnvironmentKind, EnvironmentSpec, ExtensionEvent, ExtensionEventKind,
     FailureReason, InitialAudioDecision, ListenerInfo, PlaySoundOptions, Ray, RayFilter,
@@ -294,7 +295,226 @@ pub fn install(lua: &Lua) -> Result<()> {
     clear_ticket_caches(Some(lua));
     let globals = lua.globals();
 
+    use nvforever_codemod::v031::render_ext;
+    use nvforever_codemod::v031::actor_query;
+    use crate::api_v02::{parse_transform, parse_hud_icon_spec, opt_rgba, opt_i32, req_f32};
+    use crate::api_v03::extract_render_fx_handle;
+    let actors: Table = globals.get("actors")?;
+    actors.set("get_position", lua.create_function(|lua, actor: u32| {
+        match actor_query::get_position(actor) {
+            Ok(p) => Ok(MultiValue::from_vec(vec![Value::Table(vec3_table(lua, p)?)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    actors.set("get_heading", lua.create_function(|lua, actor: u32| {
+        match actor_query::get_heading(actor) {
+            Ok(h) => Ok(MultiValue::from_vec(vec![Value::Number(h.into())])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    actors.set("get_equipped_weapon", lua.create_function(|lua, actor: u32| {
+        match actor_query::get_equipped_weapon(actor) {
+            Ok(w) => Ok(MultiValue::from_vec(vec![w.map_or(Value::Nil, |id| Value::Number(id.into()))])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    let input: Table = globals.get("input")?;
+    input.set("set_input_consumed", lua.create_function(|lua, (name, value): (String, Value)| {
+        let Value::Boolean(consumed) = value else { return Err(Error::runtime("expected boolean")) };
+        match render_ext::set_input_consumed(&name, consumed) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    let anim: Table = globals.get("anim")?;
+    anim.set("attach_prop_to_bone", lua.create_function(|lua, (r, bone, asset, tf, first): (u32, String, String, Table, Option<bool>)| {
+        match render_ext::attach_prop_to_bone(r, &bone, &asset, parse_transform(&tf)?, first.unwrap_or(false)) {
+            Ok(h) => wrap_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    let hud: Table = globals.get("hud_overlay")?;
+    hud.set("set_vanilla_hud_hidden", lua.create_function(|lua, (name, value): (String, Value)| {
+        use render_ext::HudElement as H;
+        let element = match name.as_str() {
+            "crosshair" => H::Crosshair, "compass" => H::Compass, "hp" => H::Hp,
+            "ap" => H::Ap, "ammo" => H::Ammo, "sneak" => H::Sneak,
+            _ => return Err(Error::runtime("unknown HUD element")),
+        };
+        let Value::Boolean(hidden) = value else { return Err(Error::runtime("expected boolean")) };
+        match render_ext::set_vanilla_hud_hidden(element, hidden) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    hud.set("draw_image", lua.create_function(|lua, t: Table| {
+        match render_ext::draw_image(&parse_hud_icon_spec(&t)?) {
+            Ok(h) => wrap_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    fn stroke(t: &Table) -> Result<render_ext::Stroke> {
+        Ok(render_ext::Stroke {
+            x: req_f32(t, "x")?, y: req_f32(t, "y")?,
+            width: opt_checked_f32(t, "width")?.unwrap_or(2.0),
+            color: opt_rgba(t, "color")?.ok_or_else(|| Error::runtime("color required"))?,
+            z_order: opt_i32(t, "z_order")?.unwrap_or(0),
+            ttl_secs: opt_checked_f32(t, "ttl_secs")?,
+        })
+    }
+    hud.set("draw_line", lua.create_function(|lua, t: Table| {
+        match render_ext::draw_line(stroke(&t)?, req_f32(&t, "x2")?, req_f32(&t, "y2")?) {
+            Ok(h) => wrap_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    hud.set("draw_circle", lua.create_function(|lua, t: Table| {
+        match render_ext::draw_circle(stroke(&t)?, req_f32(&t, "radius")?) {
+            Ok(h) => wrap_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    input.set("set_bind_consumed", input.get::<mlua::Function>("set_input_consumed")?)?;
+    globals.set("animations", anim)?;
+    let pipboy = lua.create_table()?;
+    pipboy.set("capture_input", lua.create_function(|lua, value: Value| {
+        let Value::Boolean(captured) = value else { return Err(Error::runtime("expected boolean")) };
+        match render_ext::capture_pipboy_input(captured) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    globals.set("pipboy", pipboy)?;
+    let spatial: Table = globals.get("spatial")?;
+    spatial.set("aim_target", lua.create_function(|lua, ()| {
+        match render_ext::player_view() {
+            Ok(Some(v)) if v.crosshair_ref.is_some() => {
+                let t = lua.create_table()?;
+                t.set("crosshair_ref", v.crosshair_ref)?;
+                t.set("crosshair_dist", v.crosshair_dist)?;
+                if let Some(p) = v.crosshair_point { t.set("crosshair_point", vec3_table(lua, p)?)?; }
+                Ok(MultiValue::from_vec(vec![Value::Table(t)]))
+            }
+            Ok(_) => Ok(MultiValue::from_vec(vec![Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    let fx: Table = globals.get("render_fx")?;
+    fx.set("set_camera_post_shader", lua.create_function(|lua, (cam, shader): (Value, Value)| {
+        match render_ext::set_camera_post_shader(extract_render_fx_handle(&cam)?, extract_render_fx_handle(&shader)?) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    fx.set("bind_render_camera_to_pipboy", lua.create_function(|lua, camera: Value| {
+        let camera = crate::api_v03::extract_render_fx_handle(&camera)?;
+        match render_ext::bind_render_camera_to_pipboy(camera) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        }
+    })?)?;
+    fx.set("unbind_pipboy_camera", lua.create_function(|lua, ()| {
+        match render_ext::unbind_pipboy_camera() {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        }
+    })?)?;
+    fx.set("set_suppress_vanilla_scope", lua.create_function(|lua, value: Value| {
+        let Value::Boolean(suppress) = value else {
+            return Err(Error::runtime("suppress must be a boolean"));
+        };
+        match render_ext::set_suppress_vanilla_scope(suppress) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        }
+    })?)?;
+    let vfx: Table = globals.get("vfx")?;
+    vfx.set("update_dynamic_light", vfx.get::<mlua::Function>("update_light")?)?;
+    vfx.set("update_decal", lua.create_function(|lua, (h, t): (Value, Table)| {
+        let patch = render_ext::DecalPatch {
+            alpha: opt_checked_f32(&t, "alpha")?,
+            scale: opt_checked_f32(&t, "scale")?,
+            position: t.get::<Option<Value>>("position")?.map(|p| parse_vec3(&p, "position")).transpose()?,
+            rotation: opt_checked_f32(&t, "rotation")?,
+        };
+        match render_ext::update_decal(handle(&h)?, patch) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        }
+    })?)?;
+
     let cam: Table = globals.get("camera")?;
+    cam.set(
+        "set_viewmodel_offset_layer",
+        lua.create_function(|lua, (key, t): (String, Table)| {
+            let spec = render_ext::ViewmodelOffset {
+                offset: parse_vec3(&t.get::<Value>("offset")?, "offset")?,
+                rotation_deg: t.get::<Option<Value>>("rotation_deg")?
+                    .map(|v| parse_vec3(&v, "rotation_deg")).transpose()?,
+                blend: opt_checked_f32(&t, "blend")?,
+            };
+            match render_ext::set_viewmodel_offset_layer(&key, spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    cam.set(
+        "clear_viewmodel_offset_layer",
+        lua.create_function(|lua, key: String| {
+            match render_ext::clear_viewmodel_offset_layer(&key) {
+                Ok(removed) => Ok(MultiValue::from_vec(vec![Value::Boolean(removed)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    cam.set("add_camera_trauma", lua.create_function(|lua, (intensity, duration): (f32, f32)| {
+        match render_ext::add_camera_trauma(intensity, duration) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    cam.set("set_time_scale_layer", lua.create_function(|lua, (key, scale, blend): (String, f32, f32)| {
+        match render_ext::set_time_scale_layer(&key, scale, blend) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    globals.set("input_camera", cam.clone())?;
+    cam.set("player_view", lua.create_function(|lua, ()| {
+        let v = match render_ext::player_view() {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(MultiValue::from_vec(vec![Value::Nil])),
+            Err(error) => return multi_err(lua, error),
+        };
+        let t = lua.create_table()?;
+        t.set("eye", vec3_table(lua, v.eye)?)?;
+        t.set("forward", vec3_table(lua, v.forward)?)?;
+        t.set("right", vec3_table(lua, v.right)?)?;
+        t.set("up", vec3_table(lua, v.up)?)?;
+        t.set("fov_deg", v.fov_deg)?;
+        t.set("is_aiming", v.is_aiming)?;
+        t.set("aim_blend", v.aim_blend)?;
+        t.set("weapon_drawn", v.weapon_drawn)?;
+        t.set("weapon_form", v.weapon_form)?;
+        t.set("weapon_editor_id", v.weapon_editor_id)?;
+        t.set("crosshair_ref", v.crosshair_ref)?;
+        t.set("crosshair_dist", v.crosshair_dist)?;
+        if let Some(point) = v.crosshair_point {
+            t.set("crosshair_point", vec3_table(lua, point)?)?;
+        }
+        t.set("has_scope", v.has_scope)?;
+        t.set("scope_fov_deg", v.scope_fov_deg)?;
+        if let Some(n) = v.sighting_node {
+            let pose = lua.create_table()?;
+            pose.set("pos", vec3_table(lua, n.pos)?)?;
+            pose.set("forward", vec3_table(lua, n.forward)?)?;
+            pose.set("right", vec3_table(lua, n.right)?)?;
+            pose.set("up", vec3_table(lua, n.up)?)?;
+            t.set("sighting_node", pose)?;
+        }
+        Ok(MultiValue::from_vec(vec![Value::Table(t)]))
+    })?)?;
     cam.set(
         "set_layer_with_body",
         lua.create_function(
@@ -588,6 +808,7 @@ pub fn install(lua: &Lua) -> Result<()> {
 
     install_audio_v031(lua, &globals)?;
     install_spatial_v031(lua, &globals)?;
+    install_controls_and_melee_v031(lua, &globals)?;
     install_world_sim_v031(lua, &globals)?;
     install_audio_live_v031(lua, &globals)?;
 
@@ -1019,6 +1240,142 @@ fn install_audio_v031(lua: &Lua, globals: &Table) -> Result<()> {
             }
         })?,
     )?;
+    Ok(())
+}
+
+pub fn install_spatial_v04(lua: &Lua) -> Result<()> {
+    let lib: Table = lua.globals().get("spatial")?;
+    lib.set(
+        "water_height",
+        lua.create_function(|lua, pos: Value| {
+            match nvforever_codemod::v04::water::surface_at(parse_vec3_value(&pos, "pos")?) {
+                Ok(height) => Ok(MultiValue::from_iter([
+                    height.map_or(Value::Nil, |h| Value::Number(h.into()))
+                ])),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )
+}
+
+/// `input.control_state(name)` (`game-controls.state`, #8650) and
+/// `combat.melee_strike{damage, reach?}` (`player-melee.strike`, #8651).
+fn install_controls_and_melee_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let input: Table = globals.get("input")?;
+    input.set(
+        "control_state",
+        lua.create_function(|lua, name: String| match game_controls::state(&name) {
+            Ok(st) => {
+                let out = lua.create_table()?;
+                out.set("pressed", st.pressed)?;
+                out.set("just_pressed", st.just_pressed)?;
+                out.set("just_released", st.just_released)?;
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    let combat: Table = globals.get("combat")?;
+    combat.set(
+        "melee_strike",
+        lua.create_function(|lua, t: Table| {
+            let damage = checked_f32(&t.get::<Value>("damage")?, "damage")?;
+            let reach = match t.get::<Value>("reach")? {
+                Value::Nil => None,
+                v => Some(checked_f32(&v, "reach")?),
+            };
+            let delay = match t.get::<Value>("delay")? {
+                Value::Nil => None,
+                v => Some(checked_f32(&v, "delay")?),
+            };
+            match player_melee::strike(player_melee::MeleeStrike { damage, reach, delay }) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    // `viewmodel.play_motion{keys = {{time, offset, turn}, ...}, settle}` and
+    // `viewmodel.stop_motions()` (#8654).
+    let vm = lua.create_table()?;
+    vm.set(
+        "play_motion",
+        lua.create_function(|lua, t: Table| {
+            let mut keys = Vec::new();
+            for item in t.get::<Table>("keys")?.sequence_values::<Table>() {
+                let k = item?;
+                keys.push(viewmodel::MotionKey {
+                    time: checked_f32(&k.get::<Value>("time")?, "time")?,
+                    offset: parse_vec3_value(&k.get::<Value>("offset")?, "offset")?,
+                    turn: parse_vec3_value(&k.get::<Value>("turn")?, "turn")?,
+                });
+            }
+            let settle = match t.get::<Value>("settle")? {
+                Value::Nil => 0.0,
+                v => checked_f32(&v, "settle")?,
+            };
+            match viewmodel::play_motion(&viewmodel::MotionSpec { keys, settle }) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    vm.set(
+        "stop_motions",
+        lua.create_function(|lua, ()| match viewmodel::stop_motions() {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("viewmodel", vm)?;
+    // `input.set_control_blocked(name, blocked)` (#8669).
+    input.set(
+        "set_control_blocked",
+        lua.create_function(|lua, (name, blocked): (String, bool)| match game_controls::set_blocked(&name, blocked) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    // `ai.set_approach(actor, ring)` (#8668), beside the 0.2 orders.
+    let set_approach = lua.create_function(|lua, (actor, ring): (u32, f32)| match ai_pursuit::set_approach(actor, ring) {
+        Ok(()) => multi_ok_unit(),
+        Err(error) => multi_err(lua, error),
+    })?;
+    for name in ["ai", "ai_patrols"] {
+        if let Some(t) = globals.get::<Option<Table>>(name)? {
+            t.set("set_approach", set_approach.clone())?;
+        }
+    }
+    // `player_barrier.set_wall(key, a, b, bottom, top)` / `remove_wall(key)` (#8670).
+    let barrier = lua.create_table()?;
+    barrier.set(
+        "set_wall",
+        lua.create_function(|lua, (key, a, b, bottom, top): (String, Value, Value, f32, f32)| {
+            let a = parse_vec3_value(&a, "a")?;
+            let b = parse_vec3_value(&b, "b")?;
+            match player_barrier::set_wall(&key, a, b, bottom, top) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    barrier.set(
+        "remove_wall",
+        lua.create_function(|lua, key: String| match player_barrier::remove_wall(&key) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("player_barrier", barrier)?;
+    // `player_weapons.swap_to(item)` (#8671).
+    let weapons = lua.create_table()?;
+    weapons.set(
+        "swap_to",
+        lua.create_function(|lua, item: u32| match player_weapons::swap_to(item) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("player_weapons", weapons)?;
     Ok(())
 }
 

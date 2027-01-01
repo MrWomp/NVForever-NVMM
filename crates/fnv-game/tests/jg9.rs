@@ -4,10 +4,11 @@
 
 mod common;
 
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig, RunCtx};
-use fnv_game::nvse_jg9::{data_path, HolotapeRequest, MarkerValues, HOLOTAPE_STOP, PATH_SOUND_BASE};
+use fnv_extender::nvse_jg9::{data_path, HolotapeRequest, MarkerValues, HOLOTAPE_STOP, PATH_SOUND_BASE};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -56,7 +57,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -105,14 +106,32 @@ fn sounds_from_files_and_holotapes() {
     assert_eq!(st.fades_in[0].1, 2.5);
     let asked: Vec<FormId> = g.sound_requests.iter().map(|r| r.sound).collect();
     assert_eq!(asked, vec![FormId(PATH_SOUND_BASE); 2]);
+    let playing = r#"IsSoundPlayingFromPath "Data\Sound\fx\test.wav""#;
+    let on_player = r#"IsSoundPlayingFromPath "Data\Sound\fx\test.wav" Player"#;
+    assert_eq!(n(&mut g, playing), 0.0);
+    g.frame += 2;
+    assert_eq!(n(&mut g, playing), 0.0, "still pending");
+    g.gaps.sounds.heard(g.sound_requests[0].id, Some(1.0));
+    assert_eq!(n(&mut g, r#"IsSoundPlayingFromPath "DATA\Sound\fx\TEST.wav""#), 1.0);
+    assert_eq!(n(&mut g, on_player), 0.0);
+    g.gaps.sounds.tick(1.0, g.frame);
+    assert_eq!(n(&mut g, playing), 0.0, "expired");
     // Looping, or at a reference, is a sound of its own.
     assert_eq!(n(&mut g, r#"PlaySoundFromPath "Data\Sound\fx\test.wav" 0 0 0 1"#), 1.0);
     assert_eq!(n(&mut g, r#"player.PlaySound3DFromPath "Data\Sound\fx\test.wav""#), 1.0);
+    g.gaps.sounds.heard(g.sound_requests[3].id, Some(2.0));
+    g.frame += 2;
+    assert_eq!(n(&mut g, playing), 1.0);
+    assert_eq!(n(&mut g, on_player), 1.0);
+    assert_eq!(n(&mut g, r#"IsSoundPlayingFromPath "Data\Sound\fx\missing.wav""#), 0.0);
     assert_eq!(g.other.jg9.path_sounds.len(), 3);
     assert!(g.other.jg9.path_sounds[1].looping);
     assert_eq!(g.other.jg9.path_sounds[2].at, Some(FormId::PLAYER_REF));
     // The stops: those of the file, with the fade; StopSoundFile those of PlaySoundFile.
     assert_eq!(n(&mut g, r#"StopSoundFromPath "Data\Sound\fx\test.wav" 1.5"#), 0.0, "0 though it stops them, as the original");
+    g.frame += 1;
+    assert_eq!(n(&mut g, playing), 0.0);
+    assert_eq!(n(&mut g, on_player), 0.0);
     assert_eq!(g.other.jg9.fades_out.len(), 3);
     assert!(g.other.jg9.fades_out.iter().all(|f| f.1 == 1.5));
     assert_eq!(n(&mut g, r#"PlaySoundFile "Data\Sound\fx\test.wav" 0 1"#), 1.0);
@@ -179,6 +198,15 @@ fn markers_moves_and_told_values() {
     assert_eq!(n(&mut g, "AudioMarkerGetCurrent"), f64::from(FormId::PLAYER_REF.0));
     assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 0"), 1500.0);
     assert!((n(&mut g, "player.AMKGetProp 2") - 0.67).abs() < 1e-6);
+    // Property 3 reads 1.0 on a marker [observed: w6d3p2_38, w6d10_34: oob=1.0]; property 4
+    // reads 0 [hypothesis], and so does property 3 on a reference that is no marker
+    // [observed: w6d10_34: non=2:0.0].
+    assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 3"), 1.0);
+    assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 4"), 0.0);
+    g.other.jg9.markers.remove(&marker);
+    assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 3"), 0.0, "not a marker");
+    assert_eq!(n(&mut g, "player.AudioMarkerGetProperty 0"), 0.0, "not a marker");
+    g.other.jg9.markers.insert(marker, MarkerValues { controller: Some(FormId(ALOC)), radius: 1500.0, layer2: 0.33, layer3: 0.67 });
     // AudioMarkerSetProperty (probed on prop 0 and OOB 3; props 1/2 [hypothesis]) and
     // AudioMarkerSetController return 0 on success while applying the edit [observed: w6d3p2_38].
     assert_eq!(n(&mut g, "player.AudioMarkerSetProperty 0 900"), 0.0);

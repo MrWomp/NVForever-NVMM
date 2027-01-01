@@ -82,10 +82,12 @@ open `CampfireRecipes`. The original has no way to light a campfire, and
   VAL cards, written as the Pip-Boy's ITEMS page writes effects]: an aid item's own
   effects, or an apparel's or a weapon's enchantment's ("HP +40, RAD -10").
 - **Several at once** (2026-10-19) [documented: `menus\quantity_menu.xml`, the prompt the
-  other menus use; hypothesis: the recipe menu asks it]: when the player has the
-  ingredients (and the skill) for more than one making, Accept opens "How many?" from 1
-  to the most the scarcest ingredient allows; Left/Right, the wheel, the prompt's arrows
-  or a press on its meter set the amount, Enter or A makes that many (each output's
+  other menus use; observed: #10070, the recipe menu asks it]: when the player has the
+  ingredients (and the skill) for a making, Accept opens "How many?", from 1 to the most
+  the scarcest ingredient allows. It opens at the most [observed: #10070, the reporter's
+  play of the original on a PC with a controller]. Left/Right, the wheel, the prompt's
+  arrows or a press on its meter set the amount, Page Up/Down and a controller's triggers
+  and bumpers jump it as in the other menus' box (barter-menu.md §7), Enter or A makes that many (each output's
   "added" line gives the total; Items Crafted counts each making), E or Esc goes back to
   the list.
 
@@ -109,6 +111,9 @@ filter, what Accept makes, the prompt and every sound. The tiles ask through
 click takes the hand-built button's path. Physical keys stay the model's; a script's MenuTapKey
 still follows the file's `_PCButton_A` and `_PCButton_X`. The wheel moves the selection, as in
 the hand-built menu. The pointer selects only after moving and does not scroll the list.
+The hand-built list's scroll bar takes the mouse (`crafting::scroll_bar`) [design, #10129]: the
+arrows step a row, the track pages, the marker is held by the bar's whole width and drags the
+list; the choice stays.
 
 **The rows**. Each recipe is a row of `RM_list_template` in `RM_Items_InventoryList`, kept by
 its form. `ListItemText` holds the hand-built label, `RM_list_template_ItemValue` is empty, the
@@ -127,7 +132,7 @@ marker hidden. A click on another row selects it, a click on the selected row ac
 | the card's `_Value` | WG, VAL, effects | the output's record; the Pip-Boy's effects text |
 | the buttons' `_PCButtonText` | the key hint | `sPCMenuHintA`, `sPCMenuHintX` through `pad::game_hint` |
 
-The titles "Crafted At", "Skill Needed", "Ingredients", Accept's and Exit's words are the file's
+The titles "Made at ...", "Skill Requirement", "Ingredients", Accept's and Exit's words are the file's
 settings (`fnv_ui::strings`, or the load order's) and are never written. The hand-built "No
 recipes" has no tile: an empty list is empty.
 

@@ -195,12 +195,12 @@ pub fn build(ui: &mut Ui) {
 /// NVForever's own word): the load order's setting when it defines one, else ours in the
 /// language shown, as `crate::ui_loading::load` does it (#5956) [design].
 pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
-    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
+    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, `ReticleCenter`, `Messages`
     // when omitted from `hud_main_menu.xml`, so startup scripts
     // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
     // write find and override them cleanly [design].
     if let Some(root) = ui.find_tile("HUDMainMenu") {
-        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+        for name in ["Info", "InfoWrap", "ReticleCenter", "Messages"] {
             if let Some(tile) = ui.find_child_path(root, name) {
                 ui.seed_code_trait(tile, "x", Value::Num(0.0));
                 ui.seed_code_trait(tile, "y", Value::Num(0.0));
@@ -287,6 +287,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // The settings a localized install's language plugin defines for these words
     // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
     // hypothesis: which setting is which word, by their names, as the menu file names none].
+    // The words themselves, the dashes and "VAL" and "WG", which no such setting is known
+    // for, are the original's [observed: its HUD's texts read in the running game,
+    // docs/spec-notes/hud.md §14.2, 2026-10-29].
     for (path, setting, text) in [
         ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
@@ -383,7 +386,15 @@ pub(super) fn write_under(ui: &mut Ui, root: TileId, shown: Shown, texts: &Texts
     if let Some(tile) = find_under(ui, root, "ReticleCenter/reticle_center") {
         // Keep user0/user1 as the template's strings: their numeric reads are 0
         // [observed: hud.md §14.4]. Select the loaded alternate [design].
-        num(ui, tile, "systemcolor", if input.aim_hostile && !shown.aiming { 2.0 } else { 1.0 });
+        // Red over a hostile and over something another owns, the same two targets the
+        // hand-built crosshair reddens for (`reticle::draw`, `foe || target.crime`)
+        // [documented: GECK wiki IsCrimeOrEnemy, "the red color of the crosshair";
+        // reticle.md §6; #9093]. The `!aiming` guard is this path's own and older than
+        // #9093: the tile `ReticleCenter` is hidden while aiming (`visible` 0 in
+        // `ui_hud::write`), so the trait is only tidied there, where the hand-built rule
+        // has no guard because its crosshair returns early instead.
+        let red = input.aim_hostile || texts.target_crime;
+        num(ui, tile, "systemcolor", if red && !shown.aiming { 2.0 } else { 1.0 });
         let picture = ui.tile(tile).get(if shown.info && !input.aim_hostile { "user1" } else { "user0" }).cloned();
         if let Some(picture) = picture {
             ui.set_trait(tile, "filename", picture);
@@ -512,6 +523,9 @@ fn limb_word(crippled: usize) -> (f64, f64) {
 
 fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
     let Some(hc) = ui.find_child_path(root, "HardcoreMode") else { return };
+    // [observed: menu_text_probe.py, menu-xml.md "Text and zoom"] With UIO, where a text's
+    // zoom counts, the words have none and keep their size.
+    let zoom = if ui.uio.installed { -1.0 } else { 75.0 };
     // [observed: private job hud_hardcore2 hc0-hc11] Fixed places in every mode.
     for (i, (name, x)) in [("Dehydration", 0.0), ("Hunger", 55.0), ("Sleep", 109.0), ("Rads", 162.0), ("LMBs", 218.0)].into_iter().enumerate() {
         let Some(tile) = ui.find_child_path(hc, name) else { continue };
@@ -532,7 +546,7 @@ fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
         };
         num(ui, tile, "x", x);
         num(ui, tile, "y", 0.0);
-        num(ui, tile, "zoom", 75.0);
+        num(ui, tile, "zoom", zoom);
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", alpha);
         num(ui, tile, "systemcolor", colour);
@@ -587,6 +601,34 @@ fn write_animations(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
             num(ui, tile, "systemcolor", if broken { 2.0 } else { 1.0 });
             ui.set_trait_str(tile, "filename", if broken { tex_broken } else { tex });
         }
+    }
+}
+
+/// The picture of a map marker the player has been to: the filled triangle [observed: the
+/// owner's screenshots, hud.md §11; its name in `interfaceshared.tai`]. The template's own
+/// picture is the hollow one [documented: `menus/prefabs/hudtemplates.xml`,
+/// `template_compass_icon_marker`].
+const FOUND_PICTURE: &str = "Interface\\HUD\\glow_hud_compass_landmark_discovered.dds";
+/// The template's picture of a slot that shows [`FOUND_PICTURE`] now, for when the slot's
+/// next mark is a place not found yet [design].
+const PLACE_PICTURE: &str = "_NVFHudPlacePicture";
+
+/// Give map marker slot `tile` the filled picture while its mark is a `found` place, and
+/// its template's (a HUD mod's too) otherwise (#9765).
+fn write_marker_picture(ui: &mut Ui, tile: TileId, found: bool) {
+    let now = ui.tile(tile).get("filename").map(|v| v.text().to_string()).unwrap_or_default();
+    match (found, now == FOUND_PICTURE) {
+        (true, false) => {
+            ui.set_trait_str(tile, PLACE_PICTURE, &now);
+            ui.set_trait_str(tile, "filename", FOUND_PICTURE);
+        }
+        (false, true) => {
+            let place = ui.tile(tile).get(PLACE_PICTURE).map(|v| v.text().to_string());
+            if let Some(place) = place {
+                ui.set_trait_str(tile, "filename", &place);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -651,6 +693,9 @@ fn write_marks(ui: &mut Ui, root: TileId, marks: &[CompassMark]) {
             if matches!(mark.kind, MarkKind::Actor | MarkKind::Hostile) {
                 // [observed: private jobs hud_enemy2 g0-g2, hud_enemy3 h1]
                 num(ui, tile, "systemcolor", if mark.kind == MarkKind::Hostile { 2.0 } else { 1.0 });
+            }
+            if matches!(mark.kind, MarkKind::Place | MarkKind::Found) {
+                write_marker_picture(ui, tile, mark.kind == MarkKind::Found);
             }
             num(ui, tile, "_Heading", mark.heading);
             num(ui, tile, "x", mark.heading);

@@ -83,6 +83,19 @@ pub fn hint_text(name: &str, count: i32) -> String {
 
 pub use fnv_game::item_text::{avif_form, changes_text, whole, Change};
 
+/// The figure beside a Status meter (RAD, and H2O, FOD and SLP in Hardcore), on the tile page
+/// and the hand-built one alike: the value as a whole number, half away from zero ([`whole`];
+/// [hypothesis: how the original rounds it is not captured, observer check
+/// 9273-meter-figure-rounding]), and none below half a unit [design], as the original's rads read
+/// empty at 0 [observed: run07].
+pub fn meter_figure(v: f64) -> String {
+    if v >= 0.5 {
+        whole(v)
+    } else {
+        String::new()
+    }
+}
+
 // The karma's alignment, the titles and their columns live with the rules
 // (`fnv_game::karma_titles`), which GetPlayerKarmaTitle reads too.
 pub use fnv_game::karma_titles::{karma_alignment, karma_column, karma_title, karma_title_setting, karma_title_with_ttw, TtwKarmaTitles};
@@ -279,6 +292,15 @@ mod tests {
         assert_eq!(avif_form(77), None);
     }
 
+    /// A meter's figure is the whole number, half away from zero, and none below half a unit
+    /// (#9273).
+    #[test]
+    fn meter_figures_are_whole() {
+        for (v, want) in [(0.0, ""), (0.49, ""), (0.5, "1"), (1.49, "1"), (12.34, "12"), (12.5, "13"), (99.99, "100"), (250.6, "251"), (1000.0, "1000")] {
+            assert_eq!(meter_figure(v), want, "{v}");
+        }
+    }
+
     #[test]
     fn levels_need_more_experience_each_time() {
         assert_eq!(xp_for_level(2.0, 200.0, 150.0), 200.0);
@@ -302,7 +324,7 @@ mod tests {
         assert_eq!(modified_mark(34.0, 32.0), Some("(+)"));
         assert_eq!(modified_mark(30.0, 32.0), Some("(-)"));
         assert_eq!(modified_mark(32.2, 32.0), None);
-        assert_eq!(hint_text("Stimpak", 9), "(9) Stimpak");
+        assert_eq!(hint_text("Stimlet", 9), "(9) Stimlet");
     }
 
     #[test]
@@ -330,7 +352,7 @@ mod tests {
         assert_eq!(refusal(DOCTORS_BAG, Some(2), 1, (100.0, 100.0), &arm, true), None);
         assert_eq!(refusal(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true).as_deref(), Some("the right arm is not hurt"));
         assert_eq!(refusal_with(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true, true), None);
-        assert_eq!(hint_text("RadAway", 0), "RadAway");
+        assert_eq!(hint_text("Raygone", 0), "Raygone");
     }
 
     #[test]
@@ -358,8 +380,8 @@ mod tests {
         assert_eq!(karma_title_setting(1, "Neutral", padded).as_deref(), Some("From the plugin"));
         assert_eq!(karma_title(1, "Neutral", padded), "From the plugin");
         assert_eq!(reputation_title(0, 0), "Neutral");
-        assert_eq!(reputation_title(3, 0), "Celebrated");
-        assert_eq!(reputation_title(1, 1), "Uncertain");
+        assert_eq!(reputation_title(3, 0), "Idolized");
+        assert_eq!(reputation_title(1, 1), "Mixed");
     }
 
     #[test]

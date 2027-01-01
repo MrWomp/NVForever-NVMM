@@ -69,8 +69,8 @@ pub enum ExtCmd {
         detail: bool,
     },
     /// Static call coverage over the game's compiled units (fnv.ext.connections/1).
-    /// Does not run scripts or placeholder probes. Named calls remain unchecked; a
-    /// registered handler does not prove its effect or native/mod compatibility.
+    /// Does not run scripts or placeholder probes. Named calls are checked against the
+    /// extender, game and console registries; a registered handler does not prove its effect or native/mod compatibility.
     Connections {
         #[command(flatten)]
         lo: LoadOrderArgs,
@@ -194,6 +194,21 @@ pub enum ExtCmd {
         #[arg(long)]
         udf: bool,
     },
+    /// Line up each unit's compiled bytes with its source: the decoder's reading of the
+    /// script extender's byte forms against NVForever's compile of the same source
+    /// (docs/spec-notes/ext-bytecode.md). Reads the plugins only. Counts by default;
+    /// `--detail` adds each unit's key, reasons and first difference (which can quote a
+    /// mod's strings: keep that output private).
+    Lineup {
+        #[command(flatten)]
+        lo: LoadOrderArgs,
+        #[arg(long)]
+        schema: PathBuf,
+        #[arg(long)]
+        functions: Option<PathBuf>,
+        #[arg(long)]
+        detail: bool,
+    },
     /// Write the compiled script units that have no source text (route 1 input) to a
     /// directory: each unit's bytes as `<n>.scda`, and `units.json` with its plugin, owner,
     /// header, variables, references and whether its bytes call extender opcodes. Keep the
@@ -255,7 +270,7 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             let data = fnv_game::GameData::build(&order, &schema, table, &fjson, &refs);
             let report = fnv_game::connections::check(&data, &only).map_err(anyhow::Error::msg)?;
             Ok(json!({"schema": "fnv.ext.connections/1", "plugins": report, "executed": false,
-                "scope": "Compiled calls and static registrations only. Unchecked means no verdict; registration is not effect/native/mod acceptance."}))
+                "scope": "Compiled calls and static registrations only; calls by name are checked against the same registries. Registration is not effect/native/mod acceptance."}))
         }
         ExtCmd::ModLog { log, previous, detail, summary } => {
             let read = |p: &Path| -> anyhow::Result<crate::mod_log_digest::Digest> {
@@ -345,7 +360,7 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
                 _ => 0,
             });
             let reader: fnv_game::mod_files::Reader = std::sync::Arc::new(move |p: &str| v2.as_ref().as_ref().and_then(|v| v.read(p)).and_then(Result::ok));
-            fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: vec![lo.data_dir.clone()], config, write: None, lookup: Some(lookup), reader: Some(reader), archives, list: None });
+            fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: vec![lo.data_dir.clone()], config, write: None, legacy: None, lookup: Some(lookup), reader: Some(reader), archives, list: None });
             // The menus' tile tree, as the engine loads it at its start, so the UI
             // functions read the HUD's traits (ui_loading::load).
             if let Ok(v) = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved().unwrap_or_default()) {
@@ -397,6 +412,16 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             }
             Ok(doc)
         }
+        ExtCmd::Lineup { lo, schema, functions, detail } => {
+            let fp = functions.unwrap_or_else(|| schema.join("..").join("script").join("functions.json"));
+            let table = FunctionTable::load(&fp).with_context(|| fp.display().to_string())?;
+            let plugins = open_load_order(&lo)?;
+            let order = LoadOrder::new(&plugins)?;
+            let schema = Schema::load_dir(&schema)?;
+            let (units, _) = read_load_order(&order, &schema);
+            let rows = fnv_game::source_compile::lineup(&order, &schema, &table, &units);
+            Ok(lineup_report(&rows, detail))
+        }
         ExtCmd::Units { lo, schema, functions, dump, plugin, all } => {
             let fp = functions.unwrap_or_else(|| schema.join("..").join("script").join("functions.json"));
             let table = FunctionTable::load(&fp).with_context(|| fp.display().to_string())?;
@@ -407,6 +432,69 @@ pub fn run(cmd: ExtCmd) -> anyhow::Result<Value> {
             dump_units(&units, &table, plugin.as_deref(), all, &dump)
         }
     }
+}
+
+/// `ext lineup`'s document: totals, per plugin, the differences by kind, the unread
+/// pieces by reason (an unrecorded operator byte by its value), and with `detail` a row
+/// per unit that is not a clean match.
+pub(crate) fn lineup_report(rows: &[fnv_game::source_compile::LineUp], detail: bool) -> Value {
+    let mut per: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
+    let mut diffs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bytes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut units = Vec::new();
+    let (mut matched, mut differ, mut unread, mut no_compile) = (0, 0, 0, 0);
+    for r in rows {
+        let slot = per.entry(r.plugin.as_str()).or_default();
+        let clean = r.unread == 0 && r.diff.is_none() && r.source_error.is_none();
+        if r.source_error.is_some() {
+            no_compile += 1;
+            slot[3] += 1;
+        } else if r.diff.is_some() {
+            differ += 1;
+            slot[1] += 1;
+        } else if r.unread == 0 {
+            matched += 1;
+            slot[0] += 1;
+        }
+        if r.unread > 0 {
+            unread += 1;
+            slot[2] += 1;
+        }
+        if let Some(d) = &r.diff {
+            *diffs.entry(d.kind()).or_default() += 1;
+        }
+        for why in &r.reasons {
+            match fnv_script::lineup::unread_byte(why) {
+                Some(b) => *bytes.entry(format!("0x{b:02X}")).or_default() += 1,
+                None => {
+                    // The reason without its position and bytes, to group by.
+                    let class = why.split(" at byte").next().unwrap_or(why);
+                    let class: String = class.chars().filter(|c| !c.is_ascii_digit()).collect();
+                    *reasons.entry(class).or_default() += 1;
+                }
+            }
+        }
+        if detail && !clean {
+            units.push(json!({
+                "unit": r.key, "nvse": r.nvse, "unread": r.unread, "reasons": r.reasons,
+                "source_error": r.source_error,
+                "diff": r.diff.as_ref().map(|d| json!({"path": d.path, "bytes": d.bytes, "source": d.source})),
+            }));
+        }
+    }
+    let mut doc = json!({
+        "format": "fnv.ext.lineup/1",
+        "summary": {"units": rows.len(), "matched": matched, "differ": differ, "with_unread_pieces": unread, "source_does_not_compile": no_compile},
+        "per_plugin": per.iter().map(|(p, n)| json!({"plugin": p, "matched": n[0], "differ": n[1], "unread": n[2], "source_does_not_compile": n[3]})).collect::<Vec<_>>(),
+        "differences_by_kind": diffs,
+        "unread_operator_bytes": bytes,
+        "unread_reasons": reasons,
+    });
+    if detail {
+        doc["units"] = json!(units);
+    }
+    doc
 }
 
 /// `ext report`'s document from what the game's source compile made of each unit. Error
@@ -498,7 +586,7 @@ fn dump_units(units: &[ScriptUnit], table: &FunctionTable, plugin: Option<&str>,
 /// one frame, as nvf_capture runs one step per game loop (xnvse-capture.md §4); first a
 /// move to `start_cell` when given.
 pub(crate) fn query_input(job: &Value, start_cell: Option<&str>) -> anyhow::Result<(String, Value)> {
-    let (set, steps) = fnv_game::ext_probes::query_steps(job).map_err(anyhow::Error::msg)?;
+    let (set, steps) = fnv_extender::ext_probes::query_steps(job).map_err(anyhow::Error::msg)?;
     let mut actions = Vec::new();
     if let Some(cell) = start_cell {
         actions.push(json!({"op": "go_to_cell", "cell": cell}));
@@ -520,7 +608,7 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
     if !no_data_files {
         roots.push(lo.data_dir.clone());
     }
-    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: roots, config: None, write: None, lookup: None, reader: Some(reader), archives: Vec::new(), list: None });
+    fnv_game::mod_files::set_roots(fnv_game::mod_files::Roots { hosted_from: None, read: roots, config: None, write: None, legacy: None, lookup: None, reader: Some(reader), archives: Vec::new(), list: None });
     let ftext = std::fs::read_to_string(&fp).with_context(|| fp.display().to_string())?;
     let fjson: Value = serde_json::from_str(&ftext).with_context(|| fp.display().to_string())?;
     let table = FunctionTable::load(&fp).with_context(|| fp.display().to_string())?;
@@ -531,7 +619,7 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
     let refs = fnv_sim::RefTable::build(&order, &schema);
     let data = fnv_game::GameData::build(&order, &schema, table, &fjson, &refs);
     let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
-    let mut g = fnv_game::game::Game::new(&data, world, fnv_game::game::GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, world, fnv_game::game::GameConfig::default());
     let rows = |runs: Vec<SrRun>| -> Vec<Value> {
         runs.into_iter()
             .map(|r| match r.result {
@@ -574,9 +662,9 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
 
 /// fnv.ext.probes/1 from a run's query observations, as jip_probes.py's collector writes
 /// it from the game's capture: numbers as `%.6g`, errors listed apart
-/// (`fnv_game::ext_probes`, shared with the engine's query job).
+/// (`fnv_extender::ext_probes`, shared with the engine's query job).
 pub(crate) fn queries_doc(set: &str, trace: &Value) -> Value {
-    fnv_game::ext_probes::probes_doc(set, trace["observations"].as_array().into_iter().flatten(), "fnvtool ext queries")
+    fnv_extender::ext_probes::probes_doc(set, trace["observations"].as_array().into_iter().flatten(), "fnvtool ext queries")
 }
 
 /// Extender function names and aliases (lower case) → (catalogue name, origin). A word that
@@ -1130,7 +1218,7 @@ End
         let schema = Schema::load_dir(root().join("schemas/fnv")).unwrap();
         let table = FunctionTable::load(&fp).unwrap();
         let fjson: Value = serde_json::from_str(&std::fs::read_to_string(&fp).unwrap()).unwrap();
-        let source = "scn OwnedConnections\nstring_var ownedSourceSelection\nBegin GameMode\nif 0\nNvfDiagnosticOwnedMissing\nSv_Length \"owned\"\nendif\nEnd\n";
+        let source = "scn OwnedConnections\nstring_var ownedSourceSelection\nBegin GameMode\nif 0\nNvfDiagnosticOwnedMissing\nSv_Length \"owned\"\nDisableAllActors\nActorHasEffect\nendif\nEnd\n";
         let header = record(b"TES4", 1, 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]);
         let bytes = [header, group(*b"SCPT", &script(0x800, &[0x1D, 0, 0, 0], &[], Some(source)))].concat();
         let plugins = vec![Plugin::parse(&bytes, "OwnedDiagnostic.esm".into()).unwrap()];
@@ -1149,7 +1237,10 @@ End
         assert_eq!(absent.status, fnv_game::connections::Status::Unknown);
         assert_eq!((absent.units, absent.calls), (1, 1));
         let named = functions.iter().find(|f| f.name.eq_ignore_ascii_case("Sv_Length")).unwrap();
-        assert_eq!(named.status, fnv_game::connections::Status::Unchecked);
+        assert_eq!(named.status, fnv_game::connections::Status::Vm);
+        let status = |n: &str| functions.iter().find(|f| f.name.eq_ignore_ascii_case(n)).map(|f| (f.status, f.reason.clone()));
+        assert_eq!(status("DisableAllActors"), Some((fnv_game::connections::Status::Unhandled, None)));
+        assert_eq!(status("ActorHasEffect"), Some((fnv_game::connections::Status::Registered, Some("extender: nvse_lutana".into()))));
         assert!(fnv_game::connections::check(&data, &std::collections::BTreeSet::from(["other.esp".into()])).unwrap().is_empty());
     }
 
@@ -1165,7 +1256,7 @@ End
         let forms = fnv_sim::FormStore::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, table, &fjson, &refs);
         let world = fnv_sim::World::new(&forms, &refs, Default::default());
-        let mut game = fnv_game::Game::new(&data, world, Default::default());
+        let mut game = fnv_extender::new_game(&data, world, Default::default());
         game.run_source("ref r\nPrintC \"authored-print-witness\"\nr.Disable\n", Default::default()).unwrap();
         use fnv_game::trace::EventKind;
         assert!(game.events.iter().any(|e| matches!(&e.kind, EventKind::CallFailed { error, .. } if error.contains("empty reference"))), "{:?}", game.events);

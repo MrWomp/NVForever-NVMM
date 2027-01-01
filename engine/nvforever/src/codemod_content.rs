@@ -2,8 +2,8 @@
 //! world objects & layered `.glb` model swaps, plus `ai-patrols` directive sync).
 
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::Phase2aBridge;
-use nvf_play::codemod_p2c::{FormModelSwap, ModelVisualEntry, Phase2cBridge};
+use nvf_codemods::codemod_p2a::Phase2aBridge;
+use nvf_codemods::codemod_p2c::{FormModelSwap, ModelVisualEntry, Phase2cBridge};
 use nvf_play::sim::SimState;
 use nvf_play::{space, RefVisual};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Convert a Phase 2C `AiOrderSpec` into `fnv_ai::CodemodDirective`.
 pub fn to_ai_directive(
     token: u64,
-    order: &nvf_play::codemod_p2a::fnv_codemod::phase2c::AiOrderSpec,
+    order: &nvf_codemods::codemod_p2a::fnv_codemod::phase2c::AiOrderSpec,
 ) -> fnv_ai::CodemodDirective {
     use fnv_ai::{CodemodDirective, CodemodDirectiveKind, CodemodMoveSpeed};
-    use nvf_play::codemod_p2a::fnv_codemod::phase2c::{AiOrderSpec, MoveSpeed};
+    use nvf_codemods::codemod_p2a::fnv_codemod::phase2c::{AiOrderSpec, MoveSpeed};
     let map_speed = |s: MoveSpeed| match s {
         MoveSpeed::Walk => CodemodMoveSpeed::Walk,
         MoveSpeed::Jog => CodemodMoveSpeed::Jog,
@@ -62,6 +62,7 @@ pub fn to_ai_directive(
 
 /// Marker component for a spawned Phase 2C `.glb`/procedural visual root.
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodContentVisual;
 
 #[derive(Resource, Default)]
@@ -162,6 +163,26 @@ fn spawn_model_entity(
         e.insert(RefVisual(rid));
     }
     e.id()
+}
+
+/// `ai-pursuit.set-approach` (#8668): the mods' rings onto their actors, the ids a mod
+/// holds for spawned references made world references first. After
+/// [`drive_codemod_content`], so a ring asked for with an order lands with it.
+pub fn apply_codemod_approaches(
+    bridge1: Option<Res<nvf_codemods::codemod_p2b1::Phase2b1Bridge>>,
+    bridge2c: Option<Res<Phase2cBridge>>,
+    residents: Option<ResMut<crate::residents::Residents>>,
+) {
+    let (Some(bridge1), Some(mut residents)) = (bridge1, residents) else { return };
+    let rings = bridge1.drain_ai_approaches();
+    if rings.is_empty() {
+        return;
+    }
+    let rings = rings
+        .into_iter()
+        .map(|(actor, ring)| (bridge2c.as_deref().map_or(actor, |b| b.resolve_world_ref(actor)), ring))
+        .collect();
+    residents.apply_codemod_approaches(rings);
 }
 
 /// Sync Phase 2C AI directives, runtime `.glb` world objects, and layered `.glb` model swaps.
@@ -333,6 +354,10 @@ pub fn drive_codemod_content(
             transform,
             None,
         );
+        // Drawn where the reference is, which may be the place staged behind a door.
+        if let Some(&orig) = originals.first() {
+            commands.entity(glb_entity).insert(crate::place_layers::InPlaceOf::new(orig));
+        }
         state.swapped_refs.insert(ref_id, (swap, glb_entity, originals));
     }
 }

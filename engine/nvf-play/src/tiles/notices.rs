@@ -29,6 +29,10 @@ const HUD: &str = "HUDMainMenu";
 /// NVForever's own trait on these copies, naming the part each plays, so they are found
 /// again without paths (copies of one template share a name) [design].
 pub const ROLE: &str = "_NVFHudNotice";
+/// NVForever's own trait on the message icon copy: the message (text and icon) whose icon
+/// it was last given, so the icon is written once a message [design].
+const SHOWN: &str = "_NVFHudMessageShown";
+pub(super) const QUEST_CONTRAST: &str = "_NVFQuestContrast";
 
 /// A corner message on screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -212,8 +216,16 @@ fn write_message(ui: &mut Ui, m: Option<&Message>) {
     let bracket = one(ui, "Messages", "template_message_bracket", "bracket");
     let strength = m.map_or(0.0, |m| m.strength.clamp(0.0, 1.0));
     if let Some(t) = icon {
-        if let Some(m) = m {
-            ui.set_trait(t, "filename", Value::Str(m.icon.clone()));
+        // The icon is written when a message comes on, not every frame: a script that sets
+        // the shown message's icon (a corner-message handler's SetUIString on `*:2`'s
+        // `filename`) keeps its picture until the next message (#9217) [hypothesis: the
+        // original writes the copy when it shows a message; not read].
+        let key = m.map_or(String::new(), |m| format!("{}\u{1}{}", m.text, m.icon));
+        if ui.tile(t).get(SHOWN).is_none_or(|v| v.text() != key) {
+            if let Some(m) = m {
+                ui.set_trait(t, "filename", Value::Str(m.icon.clone()));
+            }
+            ui.set_trait(t, SHOWN, Value::Str(key));
         }
         num(ui, t, "alpha", 255.0 * strength);
     }
@@ -255,6 +267,7 @@ fn write_quest(ui: &mut Ui, q: Option<&Quest>, lines: &LineCount<'_>) {
         None => (None, &[][..], 0.0),
     };
     let alpha = 255.0 * strength.clamp(0.0, 1.0);
+    let quest_banner = matches!(q, Some(Quest::Banner { discovered: false, .. }));
     for (tile, place, font, text) in [(label, label_place(), None, banner.map(|b| b.0.to_string())), (title, title_place(), Some(TITLE_FONT), banner.map(|b| b.1.trim().to_uppercase()))] {
         let Some(t) = tile else { continue };
         num(ui, t, "x", place.0);
@@ -266,6 +279,8 @@ fn write_quest(ui: &mut Ui, q: Option<&Quest>, lines: &LineCount<'_>) {
         if let Some(s) = &text {
             string(ui, t, s);
         }
+        // Discovery banners reuse these tiles; they aren't quest notices.
+        num(ui, t, QUEST_CONTRAST, if quest_banner { 1.0 } else { 0.0 });
         // The name fades as one: a tile is one text, the hand-built HUD's letters come one
         // after another [design].
         num(ui, t, "alpha", if text.is_some() { alpha } else { 0.0 });
@@ -284,6 +299,7 @@ fn write_quest(ui: &mut Ui, q: Option<&Quest>, lines: &LineCount<'_>) {
             continue;
         };
         string(ui, t, text);
+        num(ui, t, QUEST_CONTRAST, 1.0);
         num(ui, t, "x", x);
         num(ui, t, "y", y);
         num(ui, t, "wrapwidth", LIST_WRAP);
@@ -387,8 +403,10 @@ pub fn texts(ui: &Ui) -> Vec<TileId> {
 /// 281 wide, under the 330 the hand-built HUD wraps at; the width of a copy holding a
 /// wrapped string was not read].
 ///
+/// With UIO a copy's zoom scales it ([`Ui::text_zoom_scale`]).
+///
 /// `last` keeps what each copy was last measured from: a copy whose string, font, wrap
-/// width and written width are all as they were is not measured again (#1062; seven or
+/// width, zoom and written width are all as they were is not measured again (#1062; seven or
 /// more text layouts a frame otherwise, with nothing changed).
 pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64, &str, Option<f64>) -> f64) {
     let tiles = texts(ui);
@@ -399,14 +417,16 @@ pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64,
         let font = t.get("font").map_or(0.0, Value::num);
         let wrap = t.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
         let width = t.get("width").map(Value::num);
+        let scale = ui.text_zoom_scale(tile);
         if let Some(w) = last.get(&tile) {
-            if w.string == string && w.font == font && w.wrap == wrap && Some(w.width) == width {
+            if w.string == string && w.font == font && w.wrap == wrap && w.scale == scale && Some(w.width) == width {
                 continue;
             }
         }
-        let width = measure(font, &string, wrap);
+        // Made smaller first and wrapped then (menu-xml.md "Text and zoom").
+        let width = measure(font, &string, wrap.map(|w| w / scale)) * scale;
         ui.set_trait(tile, "width", Value::Num(width));
-        last.insert(tile, Written { string, font, wrap, width });
+        last.insert(tile, Written { string, font, wrap, scale, width });
     }
 }
 
@@ -416,6 +436,7 @@ pub struct Written {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     width: f64,
 }
 
@@ -526,6 +547,32 @@ mod tests {
         assert!(ui.mod_added_tiles(menu).is_empty());
     }
 
+    /// #9217: a script that sets the shown message's icon (a corner-message handler's
+    /// SetUIString on `*:2`'s `filename`) keeps it while that message shows; the next
+    /// message gets its own icon again.
+    #[test]
+    fn a_scripts_icon_for_the_shown_message_is_kept_until_the_next_message() {
+        let mut ui = hud();
+        let icon = |ui: &Ui| ui.get_string("HUDMainMenu/Messages/*:2/filename");
+        write(&mut ui, &message("Critical hit on Mudroach's torso", 0.2), &lines);
+        assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds"));
+        let tile = ui.find_tile("HUDMainMenu/Messages/*:2").unwrap();
+        ui.set_trait(tile, "filename", Value::Str("interface\\icons\\mod\\crit.dds".into()));
+        // The frames after: the same message fades in and out, the script's icon drawn.
+        for strength in [0.6, 1.0, 1.0, 0.4] {
+            write(&mut ui, &message("Critical hit on Mudroach's torso", strength), &lines);
+            assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\mod\\crit.dds"));
+            assert_eq!(f(&ui, "Messages/*:2/alpha"), 255.0 * strength);
+        }
+        // The next message, and the same words again after a gap: the message's own icon.
+        write(&mut ui, &message("Challenge completed", 1.0), &lines);
+        assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds"));
+        ui.set_trait(tile, "filename", Value::Str("interface\\icons\\mod\\crit.dds".into()));
+        write(&mut ui, &Notices::default(), &lines);
+        write(&mut ui, &message("Challenge completed", 1.0), &lines);
+        assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds"));
+    }
+
     #[test]
     fn the_renderer_draws_the_message_where_the_hand_built_hud_does() {
         let mut ui = hud();
@@ -538,7 +585,7 @@ mod tests {
         // and icon at the templates' places, the icon and text in front.
         let text = by("justify_left_text");
         assert_eq!((text.rect.left, text.rect.top), (155.0, 60.0));
-        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left, scale: 1.0 });
+        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left, scale: 1.0, fallback_halo: false });
         assert_eq!(by("message_bracket").rect, TileRect { left: 25.0, top: 35.0, width: 470.0, height: 192.0 });
         assert_eq!(by("message_icon").rect, TileRect { left: 25.0, top: 30.0, width: 160.0, height: 160.0 });
         let order: Vec<_> = drawn.iter().map(|p| ui.tile(p.tile).name.clone()).collect();
@@ -606,13 +653,41 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_and_quest_halo_does_not_leak_to_discovery_or_corner_text() {
+        let mut ui = hud();
+        let mut notices = message("Corner", 1.0);
+        notices.subtitles = vec!["Spoken line".into()];
+        notices.quest = Some(Quest::Banner { label: "Journal entry".into(), name: "Find a blue spool".into(), strength: 1.0, discovered: false });
+        let sync = |ui: &mut Ui, notices: &Notices| {
+            write(ui, notices, &lines);
+            ui.update();
+            let menu = ui.menu(HUD).unwrap();
+            pieces(ui, menu, &plain, Select::Whole { kept: &kept_pieces(ui), strip: None }, false).0
+        };
+        let contrast = |piece: &super::super::draw::Piece| matches!(piece.look, Look::Text { fallback_halo: true, .. });
+        let quest = sync(&mut ui, &notices);
+        let fewer = quest.iter().filter(|p| contrast(p)).collect::<Vec<_>>();
+        assert_eq!(fewer.len(), 3);
+        assert!(fewer.iter().all(|p| ui.path_of(p.tile).starts_with("HUDMainMenu/QuestReminder/") || ui.path_of(p.tile).starts_with("HUDMainMenu/Subtitles/")));
+
+        let Some(Quest::Banner { discovered, .. }) = &mut notices.quest else { panic!("quest banner") };
+        *discovered = true; // same visible words, same tiles, different notification type
+        let discovery = sync(&mut ui, &notices);
+        assert_eq!(discovery.iter().filter(|p| contrast(p)).count(), 1);
+        for &p in fewer.iter().filter(|p| ui.path_of(p.tile).starts_with("HUDMainMenu/QuestReminder/")) {
+            let new = discovery.iter().find(|q| q.tile == p.tile).unwrap();
+            assert_eq!(super::super::draw::change(p, new), super::super::draw::Change::Spawn);
+        }
+    }
+
+    #[test]
     fn a_discovery_is_written_under_region_location_too_and_drawn_once() {
         let mut ui = hud();
         // Another quest notice first: nothing under Region_Location.
         let added = Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false };
         write(&mut ui, &Notices { quest: Some(added.clone()), ..Default::default() }, &lines);
         assert!(copies(&ui, "Region_Location", "label").is_empty());
-        write(&mut ui, &discovery("Goodsprings", 0.5), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 0.5), &lines);
         let label = copies(&ui, "Region_Location", "label")[0];
         let title = copies(&ui, "Region_Location", "title")[0];
         fn traits(ui: &Ui, t: TileId) -> [f64; 4] {
@@ -623,7 +698,7 @@ mod tests {
         assert_eq!(traits(&ui, label), [0.0, -505.0, 127.5, 0.0]);
         assert_eq!(traits(&ui, title), [-1.5, -447.0, 127.5, 0.0]);
         assert_eq!(ui.tile(label).get("string").unwrap().text(), "You have discovered");
-        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("GOODSPRINGS".into(), 8.0));
+        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("DUSTYHOLLOW".into(), 8.0));
         // QuestReminder's banner holds the same and is the one shown.
         let shown = copies(&ui, "QuestReminder", "label")[0];
         assert_eq!((ui.tile(shown).get("string").unwrap().text(), ui.tile(shown).get("visible").unwrap().num()), ("You have discovered".into(), 1.0));
@@ -639,7 +714,7 @@ mod tests {
         // Another notice, then none: alpha 0, the discovery held, no more copies.
         write(&mut ui, &Notices { quest: Some(added), ..Default::default() }, &lines);
         assert_eq!((traits(&ui, label)[2], traits(&ui, title)[2]), (0.0, 0.0));
-        assert_eq!(ui.tile(title).get("string").unwrap().text(), "GOODSPRINGS");
+        assert_eq!(ui.tile(title).get("string").unwrap().text(), "DUSTYHOLLOW");
         write(&mut ui, &Notices::default(), &lines);
         assert_eq!(traits(&ui, label)[2], 0.0);
         assert_eq!(ui.tile(ui.find_tile("HUDMainMenu/Region_Location").unwrap()).children.len(), 2);
@@ -684,8 +759,8 @@ mod tests {
         // name there, once however often it is written.
         let region = ui.find_tile("HUDMainMenu/Region_Location").unwrap();
         assert!(ui.tile(region).children.is_empty());
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
         assert_eq!((copies(&ui, "Region_Location", "label").len(), copies(&ui, "Region_Location", "title").len()), (1, 1));
         assert_eq!(ui.tile(region).children.len(), 2);
         // No HUD: nothing, quietly.
@@ -756,19 +831,54 @@ mod tests {
         assert_eq!(calls.get(), 5);
     }
 
+    /// Every area's text copies follow their zoom with UIO, made smaller first and wrapped
+    /// then, and are measured again when only the zoom changed; without UIO it does nothing.
+    #[test]
+    fn a_text_copys_width_follows_its_zoom_only_with_uio() {
+        for uio in [true, false] {
+            let mut ui = hud();
+            if uio {
+                ui.configure_uio(&MemSource::default().with("uio/supported.txt", ""), |_| false);
+            }
+            let list = vec![("x".repeat(69), false)];
+            write(&mut ui, &Notices { quest: Some(Quest::Objectives { list, strength: 1.0 }), subtitles: vec!["Hi.".into()], ..message("Bomb disarmed.", 1.0) }, &lines);
+            write(&mut ui, &Notices { subtitles: vec!["Hi.".into()], ..discovery("Dustyhollow", 1.0) }, &lines);
+            let measure = |_: f64, text: &str, wrap: Option<f64>| (10.0 * text.chars().count() as f64).min(wrap.unwrap_or(f64::MAX));
+            let mut last = WidthsWritten::new();
+            write_widths(&mut ui, &mut last, &measure);
+            let widths = |ui: &Ui| texts(ui).into_iter().map(|t| ui.tile(t).get("width").map(Value::num)).collect::<Vec<_>>();
+            let full = widths(&ui);
+            assert_eq!(full.iter().flatten().count(), texts(&ui).len(), "every copy holds a text");
+            for zoom in [50.0, 0.0, -1.0] {
+                for t in texts(&ui) {
+                    ui.set_trait(t, "zoom", Value::Num(zoom));
+                }
+                write_widths(&mut ui, &mut last, &measure);
+                let long = copies(&ui, "QuestReminder", "objective")[0];
+                let want: Vec<_> = texts(&ui)
+                    .into_iter()
+                    .zip(&full)
+                    // 690 long and wrapped at 570: at half size it stands in one line of 345.
+                    .map(|(t, w)| if uio && zoom > 0.0 { Some(if t == long { 345.0 } else { w.unwrap() / 2.0 }) } else { *w })
+                    .collect();
+                assert_eq!(widths(&ui), want, "uio {uio}, zoom {zoom}");
+            }
+        }
+    }
+
     #[test]
     fn the_log_names_what_each_area_shows() {
         let n = Notices {
             message: Some(Message { text: "Two\nlines".into(), icon: String::new(), strength: 1.0, source: Some("message 0000ABCD".into()) }),
-            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Goodsprings".into(), strength: 1.0, discovered: true }),
+            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Dustyhollow".into(), strength: 1.0, discovered: true }),
             subtitles: vec!["Hi.".into()],
         };
         assert_eq!(
             describe(&n),
             [
                 Some("tiles: Messages text \"Two / lines\" [message 0000ABCD]".to_string()),
-                Some("tiles: QuestReminder banner You have discovered: GOODSPRINGS".to_string()),
-                Some("tiles: Region_Location banner You have discovered: GOODSPRINGS (not drawn)".to_string()),
+                Some("tiles: QuestReminder banner You have discovered: DUSTYHOLLOW".to_string()),
+                Some("tiles: Region_Location banner You have discovered: DUSTYHOLLOW (not drawn)".to_string()),
                 Some("tiles: Subtitles text \"Hi.\"".to_string()),
             ]
         );

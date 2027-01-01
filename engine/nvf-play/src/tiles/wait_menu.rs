@@ -80,8 +80,7 @@ pub fn slider_value(hours: u32) -> f64 {
 /// marker by the value and not by a drag [documented: scrollbar_horiz.xml].
 pub fn write_slider(ui: &mut Ui, hours: u32) {
     let Some(bar) = ui.find_tile(SLIDER) else { return };
-    ui.set_trait(bar, "_current_value", Value::Num(slider_value(hours)));
-    ui.set_trait(bar, "_SetInCode", Value::Num(1.0));
+    super::list::write_bar_value(ui, bar, slider_value(hours));
 }
 
 /// Write what `SleepWaitMenu` shows of `view` [documented: the file's "set in code"

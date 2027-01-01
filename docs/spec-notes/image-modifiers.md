@@ -233,6 +233,13 @@ or the opening's props, enabled with a 2 s fade-in about 1 s before the white st
 lift, are seen arriving in the original too (observer check
 5603-opening-props-under-the-white).
 
+This white is also what takes the intro's black down (issue #8457): the black NVForever
+keeps up from New Game stays over the running opening until the grade hides the world, a
+fade that covers the whole picture or a black screen (`imagespace.rs` `hidden_text`; the
+log's "the world is hidden by a fade over the whole picture (WhiteISFX,
+MQ08AllBlackedOutISFX)"; new-game-start.md, "Nothing of the world before the opening hides
+it").
+
 A black screen names what holds it (issue #7220): "screen black: held by …" when the
 graded picture goes black (the fade covers it in black, or the brightness is at nothing,
 as MQ08AllBlackedOutISFX's Cinematic Brightness Mult 0 makes it), listing the modifiers on
@@ -353,6 +360,11 @@ the point's distance `z` from the eye along the view, in game units:
   full blur and weights between give a softer one.
 - The weight is the point's own (its depth), so a sharp object in front of a blurred
   background keeps its edges.
+- With multisampling an edge pixel's weight is the mean of its samples' weights, as its
+  colour is the mean of theirs [design, #10228]. By one sample's depth alone a pixel half
+  weapon, half background was wholly blurred or wholly sharp: lines one pixel high along
+  the level edges of a blurred weapon at 4x, where that sample lies near the pixel's top
+  [shown on made-up edges; that it is what player report R-KQPCC6GA saw is a hypothesis].
 - Applied with the modifiers' blur (§5.1) where both are on; what is nearer than the
   Pip-Boy's sharp depth stays sharp.
 - The depth is the main passes' own, read after the blended shapes are drawn, not the
@@ -547,7 +559,7 @@ strength/distance/range (`WNAM`, `XNAM`, `YNAM`); 63 edits full-screen motion bl
 strength (`NAM4`).
 
 [design, mapped; engine design choice] For a nonanimatable modifier actually selected
-for the screen or lens, evaluate its ordinary record and then apply the current session's
+for the screen, evaluate its ordinary record and then apply the current session's
 assigned values across traits 1–63 (with a fast exit when no trait overrides exist in the
 session). Follow the existing IMAD getter and decoder: 3–36 map directly to the 17
 `Hdr` multiply/add pairs (`ScreenModifiers::hdr`, feeding eye adaptation, light glow,
@@ -588,9 +600,22 @@ Existing session-only trait lifetime is preserved, and removal must restore the
 current base/other effects rather than replay a cached grade. Authored fixtures
 exercise compiled setter calls and getter-to-setter round trips through
 actual ImageSpaceGrade and ScreenModifiers::hdr output, warm-cache updates, nonfinite
-and f32-overflow guards, removal, re-entry, lens isolation, missing runtime and fresh
+and f32-overflow guards, removal, re-entry, missing runtime and fresh
 restore.
 No native, GPU or full installed-mod acceptance follows from CPU controls.
+
+[design] Cloned `IMAD` records (`TempCloneForm` / `Game::clones`):
+`Game::unclone_checked` provides a shared bounded, cycle-detecting ancestry resolver
+(returning `None` on cyclic clone maps). `ApplyImageSpaceModifier` validates
+`Game::unclone_checked(form)` against `data.image_modifiers` (rejecting both non-`IMAD`
+clones and cyclic ancestry). `Game::image_modifier_trait_override` and
+`Game::image_modifier_timing` require acyclic clone ancestry via `unclone_checked`,
+walking clone parents so live `SetImageSpaceModTrait` edits on a clone (or its base)
+apply without mutating the base record, and overlaying live trait `0` (duration) and
+trait `64` (animatable) onto `data.image_modifiers[base]` for `Game::update_image_modifiers`
+timed expiry (`OnRemoveIMOD`) and `nvforever::imagespace::ScreenModifiers` (active,
+forced, and one-shot playback, `modifier_sounds` with runtime EditorID labels,
+`black_text` and `hidden_text`).
 
 ## Wave 6D-10 Live Clean-Room ImageSpace Modifier Lifecycle & Trait Baselines
 

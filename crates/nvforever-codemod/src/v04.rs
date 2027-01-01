@@ -72,6 +72,8 @@ pub mod bindings {
             "nvforever:api/world-sim@0.3.0": crate::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": crate::v03::pad_input,
+            "nvforever:api/player-facing@0.3.0": crate::v03::player_facing,
+            "nvforever:api/visual-share@0.3.0": crate::v03::visual_share,
             "nvforever:api/input-camera-ext@0.3.1": crate::v031::input_camera_ext,
             "nvforever:api/assets@0.3.1": crate::v031::assets,
             "nvforever:api/world-builder-ext@0.3.1": crate::v031::world_builder_ext,
@@ -81,24 +83,59 @@ pub mod bindings {
             "nvforever:api/spatial-query-ext@0.3.1": crate::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": crate::v031::world_sim_ext,
             "nvforever:api/audio-live@0.3.1": crate::v031::audio_live,
+            "nvforever:api/game-controls@0.3.1": crate::v031::game_controls,
+            "nvforever:api/player-melee@0.3.1": crate::v031::player_melee,
+            "nvforever:api/viewmodel@0.3.1": crate::v031::viewmodel,
+            "nvforever:api/ai-pursuit@0.3.1": crate::v031::ai_pursuit,
+            "nvforever:api/player-barrier@0.3.1": crate::v031::player_barrier,
+            "nvforever:api/player-weapons@0.3.1": crate::v031::player_weapons,
+            "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
         },
     });
 }
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
-    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    world_destruct,
+    actor_control_v04, anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats,
+    container_rules, content_v04, coop_players, coop_revive_v04, crosshair, dialogue_v04,
+    events_v04, external_bridge, forms_v04, lang_v04, motion_debug, motion_kernels, motion_types,
+    movement_control, physical_rig, pose_control, procedural_gfx, radio_audio, screen_v04,
+    second_action_v04, split_premades_v04, vehicle_motion, vehicle_shot_boxes, vfx_render_v04,
+    water, world_builder_v04, world_destruct, world_read_v04,
 };
+pub use vehicle_shot_boxes::ShotBox;
+pub use split_premades_v04::PremadeDef;
+pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
+pub use content_v04::{PerkExtras, PerkRequirement};
+pub use dialogue_v04::{
+    DialogueChoiceSpec, DialogueLayout, DialogueSceneSpec, DialogueStageSpec,
+};
+pub use coop_revive_v04::{
+    CoopPeerEvent, CoopReviveEvent, CoopReviveEventKind, CoopReviveGivenEvent, CoopRevivedEvent,
+};
 pub use events_v04::{
-    CutsceneFinishedEvent, EventV04, EventV04Kind, PropFractureEvent, RadioQuestNewsEvent,
-    RadioTrackEvent, VatsPartHitEvent,
+    CutsceneFinishedEvent, DialogueChoiceEvent as DialogueV04ChoiceEvent, DialogueCloseReason,
+    DialogueClosedEvent, EventV04, EventV04Kind, NetHttpResponseEvent, NetWsClosedEvent,
+    NetWsMessageEvent, NetWsPayload, PropFractureEvent, RadioQuestNewsEvent, RadioTrackEvent,
+    VatsPartHitEvent,
+};
+pub use forms_v04::{ApparelBonus, ApparelStats, BipedSlots};
+pub use external_bridge::{HttpHeader, HttpMethod, HttpRequestSpec, WsMessage};
+pub use procedural_gfx::{
+    BlitOp, CanvasOp, CircleOp, LineOp, ProceduralMeshSpec, RectOp, Rgba8, TextOp,
+    TextureBindTarget, Vec2,
 };
 pub use radio_audio::{
-    MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+    GameStation, MusicStem, MusicStemsSpec, RadioSource, RadioStationSpec, RadioTrack,
+    RadioTransmitter, SourceLine,
+};
+pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
+pub use world_builder_v04::{
+    CellDefSpec, HeightfieldSpec, LightingVolumeShape, LightingVolumeSpec, PlaceKey,
+    StaticChunkSpec, WorldspaceSpec,
 };
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;
@@ -166,6 +203,8 @@ pub trait CodeModV04 {
     fn on_event(_event: Event) {}
 
     fn on_event_v02(_event: EventV02) {}
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -226,6 +265,8 @@ pub trait CodeModV04 {
         Vec::new()
     }
 
+    fn on_pipboy_input(_action: &str) {}
+
     fn on_event_v031(_event: ExtensionEvent) {}
 
     fn on_sounds_start(items: Vec<SoundStartItem>) -> Vec<AudioDecision> {
@@ -237,6 +278,13 @@ pub trait CodeModV04 {
     fn on_sounds_stop(_ids: Vec<SoundId>) {}
 
     fn on_event_v04(_event: EventV04) {}
+
+    /// A co-op revive event this mod subscribed to (`coop_revive_v04::subscribe`).
+    fn on_coop_revive_event(_event: CoopReviveEvent) {}
+
+    /// Ready Item was pressed on the reference this mod claimed a second action on
+    /// (`second_action_v04::set_second_action`).
+    fn on_second_action(_target: u32) {}
 }
 
 /// Export one API 0.4 guest entry point from a `cdylib`. Keep the invocation
@@ -253,8 +301,14 @@ macro_rules! export_codemod_v04 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v04::CodeModV04>::on_event(event);
             }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_explosion(blast);
+            }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v02(event);
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_vehicle_hit(hit);
             }
             fn on_event_v03(event: $crate::v03::EventV03) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v03(event);
@@ -314,6 +368,9 @@ macro_rules! export_codemod_v04 {
             ) -> Vec<$crate::v04::PoseOut> {
                 <$guest as $crate::v04::CodeModV04>::on_pose_finalize(dt, posts)
             }
+            fn on_pipboy_input(action: String) {
+                <$guest as $crate::v04::CodeModV04>::on_pipboy_input(&action);
+            }
             fn on_event_v031(event: $crate::v031::ExtensionEvent) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v031(event);
             }
@@ -330,6 +387,12 @@ macro_rules! export_codemod_v04 {
             }
             fn on_event_v04(event: $crate::v04::EventV04) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v04(event);
+            }
+            fn on_coop_revive_event(event: $crate::v04::CoopReviveEvent) {
+                <$guest as $crate::v04::CodeModV04>::on_coop_revive_event(event);
+            }
+            fn on_second_action(target: u32) {
+                <$guest as $crate::v04::CodeModV04>::on_second_action(target);
             }
         }
 

@@ -14,17 +14,19 @@ use fnv_sim::{FormId, World};
 use std::collections::HashSet;
 
 /// One target of an objective shown and not done, and whether its conditions pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TargetCheck {
     pub quest: FormId,
     pub objective: i32,
-    /// The target's place in the objective's list (record order).
+    /// The target's place in its objective's list, or its slot in the host's quest.
     pub index: usize,
     pub target: FormId,
     /// "Compass Marker Ignores Locks".
     pub ignores_locks: bool,
     /// The conditions pass: the target is marked.
     pub shown: bool,
+    /// The host cell and position for a shared marker.
+    pub at: Option<(FormId, [f32; 3])>,
 }
 
 impl Game<'_> {
@@ -32,8 +34,6 @@ impl Game<'_> {
     /// targets in record order), each with whether its conditions pass now. A target
     /// with no reference (none set, or one the load order lacks) is left out.
     pub fn check_quest_targets(&mut self, quest: FormId) -> Vec<TargetCheck> {
-        let data = self.data;
-        let Some(def) = data.quests.get(&quest) else { return Vec::new() };
         // A co-op guest's: the host's objectives (`Game::coop_host_quest`).
         let open: Vec<i32> = match &self.coop_host_quest {
             Some(h) if self.coop_guest && h.quest == quest => h.objectives.iter().filter(|(_, done)| !**done).map(|(i, _)| *i).collect(),
@@ -43,25 +43,62 @@ impl Game<'_> {
                 state.objectives.iter().filter(|(_, o)| o.displayed && !o.completed).map(|(i, _)| *i).collect()
             }
         };
+        self.check_open_targets(quest, open)
+    }
+
+    /// The tracked quest's markers, using host slots for quests the host has.
+    pub fn check_quest_markers(&mut self, quest: FormId) -> Vec<TargetCheck> {
+        if !self.coop_guest {
+            return self.check_quest_targets(quest);
+        }
+        let active = self.coop_host_quest.as_ref().filter(|h| h.quest == quest);
+        if active.is_some() || self.coop_host_story.quests.contains_key(&quest) {
+            if active.is_some_and(|h| h.completed || h.failed) {
+                return Vec::new();
+            }
+            let mut targets = self.coop_host_story.marked_targets(quest);
+            if let Some(h) = active {
+                targets.retain(|c| h.objectives.get(&c.objective) != Some(&true));
+            }
+            return targets;
+        }
+        let Some(state) = self.quests.get(&quest).filter(|s| !s.completed && !s.failed) else { return Vec::new() };
+        let open = state.objectives.iter().filter(|(_, o)| o.displayed && !o.completed).map(|(i, _)| *i).collect();
+        self.check_open_targets(quest, open)
+    }
+
+    fn check_open_targets(&mut self, quest: FormId, open: Vec<i32>) -> Vec<TargetCheck> {
+        let Some(def) = self.data.quests.get(&quest) else { return Vec::new() };
         let mut out = Vec::new();
         for objective in open {
+            // One111's key for a target's list: the objective by its place among the
+            // quest's objectives, the target by its place in the record
+            // (`crate::ext_state::nvse_one111::ListKey::Three`).
+            let place = def.objectives.keys().position(|k| *k == objective).and_then(|p| i32::try_from(p).ok()).unwrap_or(-2);
+            let key = |t: usize| crate::ext_state::nvse_one111::ListKey::Three(quest, place, i32::try_from(t).unwrap_or(-1));
             // The scripts' target list when they changed it (`crate::nvse_jip10`): a
             // record's target keeps its conditions, an added one has none [hypothesis].
             if self.objective_targets_changed(quest, objective) {
                 let record = def.objectives.get(&objective).map(|d| d.targets.clone()).unwrap_or_default();
                 for (index, target) in self.objective_targets(quest, objective).into_iter().enumerate() {
-                    let t = record.iter().find(|t| t.target == Some(target));
+                    let at = record.iter().position(|t| t.target == Some(target));
+                    let t = at.map(|k| &record[k]);
                     let label = format!("QUST {quest} objective {objective} target {index}");
-                    let shown = t.is_none_or(|t| self.conditions_pass(&t.conditions, Some(target), None, &label));
-                    out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.is_some_and(|t| t.ignores_locks), shown });
+                    let shown = at.zip(t).is_none_or(|(k, t)| {
+                        let conds = self.condition_list(key(k), &t.conditions);
+                        self.conditions_pass(&conds, Some(target), None, &label)
+                    });
+                    out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.is_some_and(|t| t.ignores_locks), shown, at: None });
                 }
                 continue;
             }
             for (index, t) in def.objectives.get(&objective).into_iter().flat_map(|d| d.targets.iter().enumerate()) {
                 let Some(target) = t.target else { continue };
                 let label = format!("QUST {quest} objective {objective} target {index}");
-                let shown = self.conditions_pass(&t.conditions, Some(target), None, &label);
-                out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.ignores_locks, shown });
+                // A list a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.condition_list(key(index), &t.conditions);
+                let shown = self.conditions_pass(&conds, Some(target), None, &label);
+                out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.ignores_locks, shown, at: None });
             }
         }
         out
@@ -70,8 +107,17 @@ impl Game<'_> {
     /// The references marked destroyed (`SetDestroyed 1`, a destruction stage with the
     /// Destroy flag, a save's destroyed form): the doors among them are left out of a
     /// marker's way ([`door_there`]).
+    ///
+    /// While the lazy `ExtraIndex` is up (`ExtraState::refresh_index`), only the references
+    /// it lists as destroyed and those written since it was refreshed are read, with the
+    /// same answer as the walk of every `RefExtra` that is left for when it is not
+    /// [design].
     pub fn destroyed_refs(&self) -> HashSet<FormId> {
-        self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect()
+        if !self.extra.index.initialized {
+            return self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect();
+        }
+        let dirty = self.extra.dirty_refs();
+        self.extra.index.destroyed.iter().chain(dirty).copied().filter(|r| self.extra.get(r).is_some_and(|e| e.destroyed)).collect()
     }
 
     /// The doors outdoors (in an exterior cell) that lead into the interior `cell`, in
@@ -85,6 +131,21 @@ impl Game<'_> {
                     && d.cell.is_some_and(|c| refs.cell_world.contains_key(&c))
             })
             .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+impl crate::coop::HostStory {
+    /// Host slots, excluding endings and completions already heard in the story.
+    pub fn marked_targets(&self, quest: FormId) -> Vec<TargetCheck> {
+        let state = self.quests.get(&quest);
+        if state.is_some_and(|s| s.ended) {
+            return Vec::new();
+        }
+        self.targets.range((quest, 0)..=(quest, u32::MAX))
+            // Target slots can arrive before their quest entry or beyond its objective cap.
+            .filter(|(_, c)| state.and_then(|s| s.objectives.get(&c.objective)) != Some(&true))
+            .map(|(_, c)| *c)
             .collect()
     }
 }
@@ -161,67 +222,107 @@ pub struct DoorGraph {
 /// A quest marker leads through at most this many doors [design].
 pub const MARKER_DOORS_MAX: usize = 8;
 
-/// One breadth-first search over a [`DoorGraph`] from one place through the doors one
-/// test allows, kept so that several targets share it: it goes on only as far as the
-/// next target asked for needs. The way to a place is the one
-/// [`DoorGraph::path`]'s search finds: the same places are reached in the same order,
-/// each by the first door that reaches it, and a place [`MARKER_DOORS_MAX`] doors away
-/// is not gone on from. Unlike that search, a door is tested only when it leads
-/// somewhere not yet reached, and a way is kept as one step back per place instead of a
-/// copy of the whole way per place reached.
+/// Whether a door leads anywhere, and through a lock: `None` when it is no way at all
+/// (not there, [`door_there`]), else whether it counts as locked.
+type DoorTest<'a> = &'a dyn Fn(FormId) -> Option<bool>;
+
+/// What a marker's way makes of a door: one that is not there is no way, and a locked one
+/// is a way to be avoided unless the target `ignores_locks`.
+fn door_test<'a>(world: &'a World, destroyed: &'a HashSet<FormId>, ignores_locks: bool) -> impl Fn(FormId) -> Option<bool> + 'a {
+    move |d| door_there(world, destroyed, d).then(|| !ignores_locks && door_locked(world, d))
+}
+
+/// One breadth-first search over a [`DoorGraph`] from one place (or several at once),
+/// kept so that several targets share it: it goes on only as far as the next target asked
+/// for needs.
+///
+/// The way it gives leads through the fewest locked doors; of those ways, through the
+/// fewest doors; of those, the one found first, a place's doors in FormID order. It is at
+/// most [`MARKER_DOORS_MAX`] doors long. So a lock no way can go around (the Strip's gate
+/// to Freeside) does not make the locks further on count for nothing: until #10601 it
+/// did, and the way from the Strip to Colonel Moore went in at a locked door of Hoover Dam
+/// while the World Map marked an unlocked one [hypothesis: the Objectives Tab's path "will
+/// attempt to avoid locked doors if possible" (GECK wiki), read as every door on the way
+/// for itself].
+///
+/// A place is gone on from again only when it is reached through fewer locked doors than
+/// before; a door is tested only when it could do that.
 #[derive(Debug)]
 struct WaySearch {
-    from: Place,
-    /// Each place reached: the place and door it was reached from.
-    back: std::collections::HashMap<Place, (Place, FormId)>,
-    seen: std::collections::HashSet<Place>,
-    frontier: std::collections::VecDeque<(Place, usize)>,
+    /// Each arrival at a place, the starts first.
+    arrivals: Vec<Arrival>,
+    /// The arrival at each place reached with the fewest locked doors so far.
+    best: std::collections::HashMap<Place, usize>,
+    /// The next arrival to go on from.
+    next: usize,
+}
+
+#[derive(Debug)]
+struct Arrival {
+    place: Place,
+    /// Doors on the way here, and how many of them are locked.
+    doors: usize,
+    locked: usize,
+    /// The arrival and door this one came from; `None` for a start.
+    from: Option<(usize, FormId)>,
 }
 
 impl WaySearch {
-    fn new(from: Place) -> WaySearch {
-        WaySearch {
-            from,
-            back: Default::default(),
-            seen: std::iter::once(from).collect(),
-            frontier: std::iter::once((from, 0)).collect(),
+    fn new(starts: &[Place]) -> WaySearch {
+        let mut s = WaySearch { arrivals: Vec::new(), best: Default::default(), next: 0 };
+        for &place in starts {
+            s.arrive(Arrival { place, doors: 0, locked: 0, from: None });
         }
+        s
     }
 
-    /// The doors from `from` to `to`, empty when they are the same place; `open` must be
-    /// the same test on every call of one search.
-    fn path_to(&mut self, graph: &DoorGraph, to: Place, open: &dyn Fn(FormId) -> bool) -> Option<Vec<FormId>> {
-        if to == self.from {
-            return Some(Vec::new());
-        }
-        while !self.back.contains_key(&to) {
-            let (place, depth) = self.frontier.pop_front()?;
-            if depth >= MARKER_DOORS_MAX {
+    fn arrive(&mut self, a: Arrival) {
+        self.best.insert(a.place, self.arrivals.len());
+        self.arrivals.push(a);
+    }
+
+    /// The fewest locked doors on a way found to `place` so far.
+    fn locked_to(&self, place: Place) -> Option<usize> {
+        self.best.get(&place).map(|&i| self.arrivals[i].locked)
+    }
+
+    /// The doors from a start to `to`, empty when it is one; `test` must be the same test
+    /// on every call of one search.
+    fn path_to(&mut self, graph: &DoorGraph, to: Place, test: DoorTest) -> Option<Vec<FormId>> {
+        // The first way without locked doors is the shortest one, as the arrivals are gone
+        // on from in order of their doors; a way with some may still be bettered.
+        while self.locked_to(to) != Some(0) && self.next < self.arrivals.len() {
+            let i = self.next;
+            self.next += 1;
+            let Arrival { place, doors, locked, .. } = self.arrivals[i];
+            if doors >= MARKER_DOORS_MAX {
                 continue;
             }
             for &(door, next) in graph.edges.get(&place).into_iter().flatten() {
-                if self.seen.contains(&next) || !open(door) {
+                let known = self.locked_to(next);
+                if known.is_some_and(|k| k <= locked) {
                     continue;
                 }
-                self.seen.insert(next);
-                self.back.insert(next, (place, door));
-                self.frontier.push_back((next, depth + 1));
+                let Some(lock) = test(door) else { continue };
+                let locked = locked + usize::from(lock);
+                if known.is_none_or(|k| locked < k) {
+                    self.arrive(Arrival { place: next, doors: doors + 1, locked, from: Some((i, door)) });
+                }
             }
         }
-        let mut doors = Vec::new();
-        let mut at = to;
-        while at != self.from {
-            let (prev, door) = self.back[&at];
-            doors.push(door);
+        let mut at = *self.best.get(&to)?;
+        let mut way = Vec::new();
+        while let Some((prev, door)) = self.arrivals[at].from {
+            way.push(door);
             at = prev;
         }
-        doors.reverse();
-        Some(doors)
+        way.reverse();
+        Some(way)
     }
 }
 
 /// The objective paths from one place to several targets ([`DoorGraph::path`] for each),
-/// sharing one search without locked doors and one through any door that is there.
+/// sharing one search that avoids locked doors and one that does not mind them.
 /// The world and the set of destroyed references must not change between the calls of one `DoorWays`.
 /// GetCurrentQuestObjectiveTeleportLinks ran a new search per target, each testing every
 /// door it met, and cost about 540 µs a call on average, up to 31 ms [observed:
@@ -229,82 +330,75 @@ impl WaySearch {
 #[derive(Debug)]
 pub struct DoorWays<'g> {
     graph: &'g DoorGraph,
-    unlocked: WaySearch,
-    any: WaySearch,
+    avoiding_locks: WaySearch,
+    ignoring_locks: WaySearch,
 }
 
 impl<'g> DoorWays<'g> {
     pub fn new(graph: &'g DoorGraph, from: Place) -> DoorWays<'g> {
-        DoorWays { graph, unlocked: WaySearch::new(from), any: WaySearch::new(from) }
+        DoorWays { graph, avoiding_locks: WaySearch::new(&[from]), ignoring_locks: WaySearch::new(&[from]) }
     }
 
     /// The same as `graph.path(world, destroyed, from, to, ignores_locks)`.
     pub fn path(&mut self, world: &World, destroyed: &HashSet<FormId>, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
-        if !ignores_locks {
-            if let Some(path) = self.unlocked.path_to(self.graph, to, &|d| door_there(world, destroyed, d) && !door_locked(world, d)) {
-                return Some(path);
-            }
+        let search = if ignores_locks { &mut self.ignoring_locks } else { &mut self.avoiding_locks };
+        search.path_to(self.graph, to, &door_test(world, destroyed, ignores_locks))
+    }
+}
+
+/// The ways [`DoorGraph::path`] gave from the player's place, kept while nothing they
+/// depend on changes: the doors' locks ([`World::lock_serial`]), which references are
+/// there ([`World::presence_serial`]), the destroyed references and the place the ways
+/// start from. The compass keeps its first doors by the same rule (nvf-play compass.rs
+/// `QuestDoorCache`).
+#[derive(Debug, Default)]
+pub struct DoorRoutes {
+    of: Option<(u64, u64, Place)>,
+    destroyed: HashSet<FormId>,
+    ways: std::collections::HashMap<(Place, bool), Option<Vec<FormId>>>,
+}
+
+impl DoorRoutes {
+    /// [`DoorGraph::path`] from `from` to `to`, searched for only when it is not known.
+    /// `graph` must be the same one on every call.
+    pub fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
+        let now = Some((world.lock_serial(), world.presence_serial(), from));
+        if self.of != now || self.destroyed != *destroyed {
+            self.of = now;
+            self.destroyed.clone_from(destroyed);
+            self.ways.clear();
         }
-        self.any.path_to(self.graph, to, &|d| door_there(world, destroyed, d))
+        self.ways.entry((to, ignores_locks)).or_insert_with(|| DoorWays::new(graph, from).path(world, destroyed, to, ignores_locks)).as_deref()
     }
 }
 
 impl DoorGraph {
     /// The complete door sequence for an objective, including an empty sequence
-    /// when both references are in the same place. Use the marker's existing
-    /// bounded search and lock preference; the caller appends the target itself.
+    /// when both references are in the same place: the way through the fewest locked doors
+    /// (none counts as locked with `ignores_locks`), then the fewest doors, at most
+    /// [`MARKER_DOORS_MAX`], all in the world ([`WaySearch`]). The caller appends the
+    /// target itself.
     pub fn path(&self, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
-        if !ignores_locks {
-            if let Some(path) = self.search_path(from, to, |d| door_there(world, destroyed, d) && !door_locked(world, d)) {
-                return Some(path);
-            }
-        }
-        self.search_path(from, to, |d| door_there(world, destroyed, d))
+        self.way(&[from], to, &door_test(world, destroyed, ignores_locks))
     }
 
-    fn search_path(&self, from: Place, to: Place, open: impl Fn(FormId) -> bool) -> Option<Vec<FormId>> {
-        self.search_from(&[from], to, open)
-    }
-
-    /// Breadth-first from every place of `starts` at once: the doors of the shortest way
-    /// to `to` (at most [`MARKER_DOORS_MAX`]) through doors `open` allows, the first door
-    /// standing in one of `starts`; empty when `to` is one of them.
-    fn search_from(&self, starts: &[Place], to: Place, open: impl Fn(FormId) -> bool) -> Option<Vec<FormId>> {
-        if starts.contains(&to) { return Some(Vec::new()); }
-        let mut seen: std::collections::BTreeSet<Place> = starts.iter().copied().collect();
-        let mut frontier: std::collections::VecDeque<(Place, Vec<FormId>)> = starts.iter().map(|&p| (p, Vec::new())).collect();
-        while let Some((place, path)) = frontier.pop_front() {
-            if path.len() >= MARKER_DOORS_MAX { continue; }
-            for &(door, next) in self.edges.get(&place).into_iter().flatten() {
-                if !open(door) || !seen.insert(next) { continue; }
-                let mut path = path.clone();
-                path.push(door);
-                if next == to { return Some(path); }
-                frontier.push_back((next, path));
-            }
-        }
-        None
+    /// One [`WaySearch`] from `starts` to `to`.
+    fn way(&self, starts: &[Place], to: Place, test: DoorTest) -> Option<Vec<FormId>> {
+        WaySearch::new(starts).path_to(self, to, test)
     }
 
     /// The door outdoors (standing in a worldspace) where the world map marks a target
-    /// indoors at `to`: the first door of the shortest way into `to` from any worldspace
-    /// (at most [`MARKER_DOORS_MAX`] doors, only doors in the world: [`door_there`]), a way without locked doors when there is one
-    /// unless `ignores_locks`; `None` for a target outdoors or one no way leads to. A target
-    /// several doors deep (Colonel Moore in Hoover Dam's power plant, #2458) is so marked
-    /// at the door outdoors its building starts from [hypothesis: the original's world map
-    /// marker for such a target, observer-checks.md question 179].
+    /// indoors at `to`: the first door of the way into `to` from any worldspace
+    /// ([`DoorGraph::path`]'s rule); `None` for a target outdoors or one no way leads to. A
+    /// target several doors deep (Colonel Moore in Hoover Dam's power plant, #2458) is so
+    /// marked at the door outdoors its building starts from [hypothesis: the original's
+    /// world map marker for such a target, observer-checks.md question 179].
     pub fn outdoor_door(&self, world: &World, destroyed: &HashSet<FormId>, to: Place, ignores_locks: bool) -> Option<FormId> {
         if matches!(to, Place::World(_)) {
             return None;
         }
         let worlds: Vec<Place> = self.edges.keys().copied().filter(|p| matches!(p, Place::World(_))).collect();
-        let first = |open: &dyn Fn(FormId) -> bool| self.search_from(&worlds, to, open).and_then(|p| p.first().copied());
-        if !ignores_locks {
-            if let Some(d) = first(&|d| door_there(world, destroyed, d) && !door_locked(world, d)) {
-                return Some(d);
-            }
-        }
-        first(&|d| door_there(world, destroyed, d))
+        self.way(&worlds, to, &door_test(world, destroyed, ignores_locks))?.first().copied()
     }
 
     pub fn build(refs: &fnv_sim::RefTable) -> DoorGraph {
@@ -317,62 +411,114 @@ impl DoorGraph {
         DoorGraph { edges }
     }
 
-    /// The door of `from` that starts the way to `to` through the fewest doors (at most
-    /// [`MARKER_DOORS_MAX`]) that are in the world ([`door_there`]): a way without locked
-    /// doors when there is one, unless
-    /// `ignores_locks` [hypothesis: the Objectives Tab's marker "will attempt to avoid
-    /// locked doors if possible" (GECK wiki), applied to every door on the way].
+    /// The door of `from` that starts [`DoorGraph::path`]'s way to `to`; `None` when they
+    /// are the same place or no way leads there.
     pub fn first_door(&self, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<FormId> {
-        if !ignores_locks {
-            if let Some(d) = self.search(from, to, |d| door_there(world, destroyed, d) && !door_locked(world, d)) {
-                return Some(d);
-            }
-        }
-        self.search(from, to, |d| door_there(world, destroyed, d))
-    }
-
-    /// Breadth-first over the places from `from`: the first door of the shortest way to
-    /// `to` through doors that `open` allows; doors in FormID order, so ties go to the
-    /// lowest.
-    pub fn search(&self, from: Place, to: Place, open: impl Fn(FormId) -> bool) -> Option<FormId> {
-        if from == to {
-            return None;
-        }
-        let mut seen = std::collections::HashSet::new();
-        seen.insert(from);
-        let mut frontier: Vec<(Place, FormId)> = Vec::new();
-        for &(d, next) in self.edges.get(&from).into_iter().flatten() {
-            if open(d) && seen.insert(next) {
-                if next == to {
-                    return Some(d);
-                }
-                frontier.push((next, d));
-            }
-        }
-        for _ in 1..MARKER_DOORS_MAX {
-            let mut next_frontier = Vec::new();
-            for (place, first) in frontier {
-                for &(d, next) in self.edges.get(&place).into_iter().flatten() {
-                    if open(d) && seen.insert(next) {
-                        if next == to {
-                            return Some(first);
-                        }
-                        next_frontier.push((next, first));
-                    }
-                }
-            }
-            if next_frontier.is_empty() {
-                return None;
-            }
-            frontier = next_frontier;
-        }
-        None
+        self.path(world, destroyed, from, to, ignores_locks)?.first().copied()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The searches through the doors `open` allows, none of them locked.
+    impl DoorGraph {
+        fn search_from(&self, starts: &[Place], to: Place, open: impl Fn(FormId) -> bool) -> Option<Vec<FormId>> {
+            self.way(starts, to, &|d| open(d).then_some(false))
+        }
+
+        fn search_path(&self, from: Place, to: Place, open: impl Fn(FormId) -> bool) -> Option<Vec<FormId>> {
+            self.search_from(&[from], to, open)
+        }
+
+        fn search(&self, from: Place, to: Place, open: impl Fn(FormId) -> bool) -> Option<FormId> {
+            self.search_path(from, to, open)?.first().copied()
+        }
+
+        /// The rule of [`WaySearch`] without its shortcuts: every way of at most
+        /// [`MARKER_DOORS_MAX`] doors that enters no place twice is walked, and the first
+        /// with the fewest locked doors, then the fewest doors, is kept.
+        fn every_way(&self, from: Place, to: Place, test: DoorTest) -> Option<Vec<FormId>> {
+            if from == to {
+                return Some(Vec::new());
+            }
+            let mut best: Option<(usize, Vec<FormId>)> = None;
+            let mut ways = std::collections::VecDeque::from([(vec![from], 0, Vec::new())]);
+            while let Some((places, locked, doors)) = ways.pop_front() {
+                if doors.len() >= MARKER_DOORS_MAX {
+                    continue;
+                }
+                for &(door, next) in self.edges.get(places.last().unwrap()).into_iter().flatten() {
+                    if places.contains(&next) {
+                        continue;
+                    }
+                    let Some(lock) = test(door) else { continue };
+                    let locked = locked + usize::from(lock);
+                    let doors: Vec<FormId> = doors.iter().copied().chain([door]).collect();
+                    if next == to {
+                        // The ways come in order of their doors.
+                        if best.as_ref().is_none_or(|b| locked < b.0) {
+                            best = Some((locked, doors));
+                        }
+                        continue;
+                    }
+                    ways.push_back((places.iter().copied().chain([next]).collect(), locked, doors));
+                }
+            }
+            best.map(|b| b.1)
+        }
+    }
+
+    #[test]
+    fn a_guest_uses_host_markers_for_host_quests_regardless_of_sync() {
+        use crate::coop::{HostQuest, HostQuestState};
+        use crate::coop_questlines::{bit, index, Questlines};
+        use crate::data::GameData;
+        use crate::quest::{Objective, ObjectiveState, QuestDef, QuestState, Target};
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormStore, RefTable};
+
+        let lo = LoadOrder::new(&[]).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let quest = FormId(1);
+        let own = FormId(2);
+        let host = FormId(3);
+        let objective = Objective { index: 10, targets: vec![Target { target: Some(own), ..Default::default() }], ..Default::default() };
+        data.quests.insert(quest, QuestDef { form: quest, objectives: [(10, objective)].into(), ..Default::default() });
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = true;
+        g.quests.insert(quest, QuestState { objectives: [(10, ObjectiveState { displayed: true, completed: false })].into(), ..Default::default() });
+        g.coop_host_story.quests.insert(quest, HostQuestState { objectives: [(10, false)].into(), ..Default::default() });
+        let at = Some((FormId(4), [1.0, 2.0, 3.0]));
+        g.coop_host_story.targets.insert((quest, 0), TargetCheck { quest, objective: 10, index: 0, target: host, ignores_locks: true, shown: true, at });
+        let line = index("house").unwrap();
+        g.coop_questlines_cache.set(Questlines { of: [(quest, bit(line))].into() }).unwrap();
+
+        g.player.quest_sync.on = Some(true);
+        assert_eq!(g.check_quest_markers(quest)[0].at, at);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.player.quest_sync.set_sat_out(line, true);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.player.quest_sync.on = Some(false);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.coop_host_story.quests.get_mut(&quest).unwrap().objectives.insert(10, true);
+        assert!(g.check_quest_markers(quest).is_empty());
+
+        g.coop_host_story.quests.remove(&quest);
+        g.coop_host_quest = Some(HostQuest { quest, objectives: [(10, false)].into(), completed: false, failed: false });
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.coop_host_quest = None;
+        assert_eq!(g.check_quest_markers(quest)[0].at, None);
+        assert_eq!(g.check_quest_markers(quest)[0].target, own);
+    }
 
     /// A worldspace W with a building B (two floors B1, B2) and a cave C entered from W.
     fn graph() -> DoorGraph {
@@ -430,20 +576,32 @@ mod tests {
         places.push(Place::World(FormId(2)));
         places.sort();
         places.dedup();
-        let tests: [&dyn Fn(FormId) -> bool; 4] = [&|_| true, &|d| d != FormId(0x111), &|d| d != FormId(0x100) && d != FormId(0x205), &|d| d.0 % 3 != 0];
-        for open in tests {
+        let tests: [DoorTest; 7] = [
+            &|_| Some(false),
+            &|d| (d != FormId(0x111)).then_some(false),
+            &|d| (d != FormId(0x100) && d != FormId(0x205)).then_some(false),
+            &|d| (d.0 % 3 != 0).then_some(false),
+            // With locked doors: all of them, some, some beside doors that are not there.
+            &|_| Some(true),
+            &|d| Some(d.0 % 3 == 0),
+            &|d| (d.0 % 5 != 0).then_some(d.0 % 2 == 0),
+        ];
+        for test in tests {
             for &from in &places {
-                let mut shared = WaySearch::new(from);
+                let mut shared = WaySearch::new(&[from]);
                 // Forwards, then backwards over the same search: answers do not depend on
                 // what was asked before.
                 for &to in places.iter().chain(places.iter().rev()) {
-                    assert_eq!(shared.path_to(&g, to, open), g.search_path(from, to, open), "{from:?} -> {to:?}");
+                    let way = shared.path_to(&g, to, test);
+                    assert_eq!(way, g.way(&[from], to, test), "{from:?} -> {to:?}");
+                    let locks = |w: &Option<Vec<FormId>>| w.as_ref().map(|w| (w.iter().filter(|&&d| test(d) == Some(true)).count(), w.len()));
+                    assert_eq!(locks(&way), locks(&g.every_way(from, to, test)), "{from:?} -> {to:?}");
                 }
             }
         }
         // The limit holds: I11 is 12 doors from W, I7 is 8.
-        assert_eq!(WaySearch::new(w).path_to(&g, chain[11], &|_| true), None);
-        assert_eq!(WaySearch::new(w).path_to(&g, chain[7], &|_| true).map(|p| p.len()), Some(8));
+        assert_eq!(WaySearch::new(&[w]).path_to(&g, chain[11], &|_| Some(false)), None);
+        assert_eq!(WaySearch::new(&[w]).path_to(&g, chain[7], &|_| Some(false)).map(|p| p.len()), Some(8));
     }
 
     /// `DoorWays::path`, one per start place and shared by every target, gives what
@@ -522,5 +680,80 @@ mod tests {
         assert_eq!(g.first_door(&world, &all, w, b1, false), None);
         assert_eq!(g.outdoor_door(&world, &all, b1, false), None);
         assert_eq!(g.path(&world, &all, w, b1, false), None);
+    }
+
+    /// The Strip and Colonel Moore (#10601): the gate G between the two worldspaces is
+    /// locked and there is no way around it; the dam has a locked way in (the lower FormID)
+    /// and an unlocked one. The way from the Strip goes in at the unlocked one, as the World
+    /// Map's marker does. Failed before: with no way free of locks, all locks were ignored,
+    /// and the way went in at the locked door.
+    #[test]
+    fn a_lock_no_way_goes_around_leaves_the_others_avoided() {
+        let (strip, mojave) = (Place::World(FormId(1)), Place::World(FormId(2)));
+        let (tower1, tower2, plant) = (Place::Interior(FormId(10)), Place::Interior(FormId(11)), Place::Interior(FormId(12)));
+        let (gate, locked, free, up1, up2) = (FormId(0x100), FormId(0x200), FormId(0x201), FormId(0x210), FormId(0x220));
+        let mut g = DoorGraph::default();
+        g.edges.insert(strip, vec![(gate, mojave)]);
+        g.edges.insert(mojave, vec![(locked, tower1), (free, tower2)]);
+        g.edges.insert(tower1, vec![(up1, plant)]);
+        g.edges.insert(tower2, vec![(up2, plant)]);
+
+        let forms = fnv_sim::FormStore::default();
+        let mut placed = fnv_sim::RefTable::default();
+        for door in [gate, locked, free, up1, up2] {
+            placed.refs.insert(door, fnv_sim::refs::PlacedRef {
+                id: door,
+                sig: *b"REFR",
+                edid: None,
+                base: FormId(1),
+                cell: None,
+                stored_in: None,
+                plugin: 0,
+                flags: 0,
+                in_persistent_group: true,
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                scale: None,
+                count: None,
+                ammo: None,
+                health: None,
+                owner: None,
+                lock: None,
+                teleport: None,
+                enable_parent: None,
+                linked: None,
+                patrol_idle: None,
+                patrol_topic: None,
+                merchant_container: None,
+                marker_reputation: None,
+                open_by_default: false,
+                primitive: None,
+                activate_parents: Vec::new(),
+                parent_activate_only: false,
+                ignored_by_sandbox: false,
+                prompt: None,
+                radiation: None,
+                radius: None,
+                encounter_zone: None,
+                level_modifier: None,
+                map_marker: None,
+                radio: None,
+            });
+        }
+        let mut world = World::new(&forms, &placed, fnv_sim::SimConfig::default());
+        world.lock(gate, None).unwrap();
+        world.lock(locked, None).unwrap();
+        let none = HashSet::new();
+        assert_eq!(g.outdoor_door(&world, &none, plant, false), Some(free));
+        assert_eq!(g.path(&world, &none, strip, plant, false), Some(vec![gate, free, up2]));
+        assert_eq!(DoorWays::new(&g, strip).path(&world, &none, plant, false), Some(vec![gate, free, up2]));
+        assert_eq!(g.first_door(&world, &none, strip, plant, false), Some(gate));
+        // A target that ignores locks: the lowest door, on both.
+        assert_eq!(g.outdoor_door(&world, &none, plant, true), Some(locked));
+        assert_eq!(g.path(&world, &none, strip, plant, true), Some(vec![gate, locked, up1]));
+        // The unlocked way gone: through both locks rather than no way at all.
+        let gone: HashSet<FormId> = [free].into_iter().collect();
+        assert_eq!(g.outdoor_door(&world, &gone, plant, false), Some(locked));
+        assert_eq!(g.path(&world, &gone, strip, plant, false), Some(vec![gate, locked, up1]));
     }
 }

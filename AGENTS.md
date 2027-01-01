@@ -75,6 +75,7 @@ this list, CONTRIBUTING.md, docs/development.md, the `[[check]]` entries and ci.
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p gilrs --lib)
 (cd engine && cargo test --release --locked -p nvforever --lib)
 (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
@@ -91,9 +92,11 @@ python -m unittest discover -s tools/release/tests
 ```
 
 **Scope the run to the change** (owner decision 2026-12-04): the suites above are what CI
-runs on the pull request; on your machine run only what the branch touched. For each crate
-you changed, its own tests and clippy: `cargo test --release --locked -p <crate>` (while
-iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
+runs on the pull request (with `--profile ci-test` in `ci.yml`, opt-level 1 for workspace
+crates and opt-level 3 for dependencies, while `.github/workflows/release-tests.yml` runs
+the full test suite daily at `--release`); on your machine run only what the branch touched.
+For each crate you changed, its own tests and clippy: `cargo test --release --locked -p <crate>`
+(while iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
 --all-targets -- -D warnings`. For what depends on it, one compile and no tests:
 `cargo check --workspace --all-targets --release --locked`, and
 `(cd engine && cargo check --release --locked --all-targets)` when `crates/` changed. A
@@ -105,8 +108,8 @@ change in one crate; leave that to CI.
 --locked -p <crate> --lib -- <filter>` reuses `cargo quick`'s incremental build (in `engine/`
 for the engine crates), where a `--release` test run compiles everything again in a profile
 of its own. The workspace's own crates build at opt-level 1 there, so the last run before the
-push is the `--release` command above, as CI runs it: a test that depends on timing can pass
-under one profile and fail under the other.
+push is the `--release` command above: a test that depends on timing or optimization level can
+pass under one profile and fail under the other.
 
 With game data available (owner's install, read-only): build `fnvtool`, set
 `parity-lab/lab.local.json`, run `python -m fnvlab run` and report the summary.
@@ -200,8 +203,25 @@ without `--data` that must start like a player's sets `NVF_REPORTS=0`.
   it is finished: `gh pr create --draft`, a title saying what it changes, `Fixes #n` (or
   `Part of #n`) naming the issue. Mark it ready (`gh pr ready`) when the push checks pass.
   A pushed branch with no pull request is invisible to contributors.
+  CI builds nothing for a draft (#9641): only the Python suites and cargo-deny run, and the
+  Rust jobs start when it is marked ready. So push to a draft as often as the work needs,
+  mark it ready once, when it is meant to be merged, and do not mark it ready to "see what
+  CI says": the push checks above are for that.
 - Comment on the issue that a pull request is under way (link it). Leaving work
   unfinished: say so in the draft's description and on the issue, or close it.
+- **Small fixes travel together** (owner decision 2026-12-22, #9641): a CI run costs the
+  same for one fix as for five, and runs wait hours for runners. A session that takes
+  small issues takes up to five in the same area (one crate or one subsystem), comments on
+  each as above, and puts them in one pull request: one commit per issue, each naming its
+  issue, and a `Fixes #n` line for each in the description, whose title names the area.
+  - Small means a bug fix that changes no default, needs no yes from the owner
+    ("Graphics board", "Settings rows") and touches no contested rule. Anything else gets
+    a pull request of its own, as does one part of a bigger issue.
+  - A fix that stalls (a failing check it cannot explain, a question for the owner) leaves
+    the batch for a pull request of its own; it does not hold the others.
+  - Merge a batch with a merge commit, never squashed, so each fix stays one commit that
+    can be reverted alone.
+  - Outside contributors keep one pull request per change (CONTRIBUTING.md).
 
 ## Graphics board (rendering and graphics options)
 
@@ -257,16 +277,77 @@ shows Title Case); notes within 200 characters. **NVF Features** holds only what
 named: for a bigger gameplay change, *recommend* that tab to the owner and never move a row
 there without their word. The layout, notes and slider checks fail when a row breaks this.
 
+## Code Mods hooks on major engine changes
+
+When adding a new engine subsystem or making a major change to an existing one (rendering,
+lighting/post-processing, weather, cameras, audio, animation/locomotion, physics, AI,
+HUD/menus, or DevTools/world editing), check whether Code Mods should be able to read,
+react to, or override it. High-value hooks include live world/cell and placement editing,
+shader/material/weather/post-FX parameters, camera and first-person mounts, actor,
+animation and AI overrides, UI/HUD overlays, and audio.
+
+- **Expose clean opt-in seams, not internal hacks.** Prefer bounded, owner-scoped state
+  queries, lifecycle events, and transactional overrides (with rollback on guest error and
+  clean teardown on mod unload or save restore) over exposing raw Bevy/ECS internals. Keep
+  bridges beside the subsystem (`engine/nvf-codemods/src/codemods/`,
+  `engine/nvforever/src/codemod_*.rs`), reset stateful hooks on save load,
+  `Moment::Restart` and exterior worldspace changes, and register a save hook only when
+  persistence is explicitly desired.
+- **Keep vanilla unchanged and zero-cost when unused.** Every new hook must default to off:
+  when no loaded mod requests the capability or activates the override, vanilla gameplay,
+  rendering, GPU buffer uploads, and frame time stay unchanged.
+- **Follow API versioning and capability rules.** Never change a frozen API line (today
+  only `0.1`), and keep changes to the released unstable lines (`0.2`–`0.3.1`) additive
+  where you can; put new domains or breaking shapes in the current development line
+  (`0.4`: `schemas/codemod/`, `crates/nvforever-codemod`, `crates/fnv-codemod`,
+  `crates/fnv-codemod/assets/nvforever.d.luau`, and `docs/codemods/`). Gate write/override
+  hooks behind least-privilege manifest permissions and clamp untrusted guest inputs.
+- **Sync tests, docs, and Wasm artifacts.** Update `docs/codemods/`, `nvforever.d.luau`,
+  and host tests; if WIT or the bundled Luau host changes, rebuild `luau_host.wasm` and
+  run `python -m unittest discover -s tools/codemod_wasm` and
+  `python -m unittest discover -s tools/codemods/tests`.
+- **Keep PRs focused.** Small bug fixes and internal refactors do not need new Code Mod
+  surface. If a major engine PR is already large, either leave a clean resource/bridge seam
+  in `nvf-play`/`nvforever` and open a linked follow-up issue for the Code Mods hook, or
+  split the Code Mods exposure into a stacked PR. A missing hook is never a reason to hold
+  a bug fix. Ask the owner in `docs/owner-review.md` before adding a new permission class
+  or capability domain.
+
 ## Commits
 
 End commit messages with the session's attribution lines and sign them off
 (`git commit -s`, the Developer Certificate of Origin; CONTRIBUTING.md). Keep commits focused; write
 what changed and what was verified.
 
+## Merging: through the queue
+
+Main has a merge queue since 2026-12-31 (#9647): GitHub tests a pull request together with
+the latest main, and with those queued before it, and merges only what passes.
+
+- **`gh pr merge <n>`, never with `--admin`.** Only when the pull request's own `ci` and
+  `guard` are green and its game runs are done: on one whose checks still run, the same
+  command turns on auto-merge instead, which sessions never do.
+- Every merge through the queue is a merge commit titled by the pull request, so the title
+  says what changed. A squash or a hand-written merge message is not possible there.
+- Pull requests that must land in order are queued one after the other: the next once the
+  one before is on main.
+- One the queue throws out has a real conflict or failure with the latest main: read its
+  `merge_group` run and fix it, don't queue it again unchanged.
+- **Squash merges** (a branch whose early commits must stay out of main's history) go in
+  around the queue with the maintainer's bypass, only for pull requests the owner names, one
+  yes per pull request. The queue is empty and stays so meanwhile; `ci` has passed on the
+  latest main with the pull request's head merged in (push that merge as a temporary
+  `claude/ci-check-<n>` branch, run `ci` on it with `gh workflow run`, delete it
+  afterwards). Then `gh pr merge <n> --squash --admin --match-head-commit <sha>`, and check
+  that main's tree is the tested one. GitHub writes the author's account email into the
+  squash commit unless they keep it private in their settings.
+- Otherwise going around the queue (`--admin`, a direct push) is only for repairing a red
+  main while the queue itself is stuck. Tell the owner when you do.
+
 ## While main is red, only the fix is merged
 
-Main has no merge queue and cannot require up-to-date branches (#7891), so two pull
-requests that each passed can break main together. **Before merging anything:
+The queue keeps most breaks out; a merge around it, or a check that passes only sometimes,
+can still turn main red. **Before merging anything:
 `python tools/release/main_red.py status`** (exit code 1 and the commits since the last
 green run when main's `ci` is red). While it is red, or while an issue titled "CI: main is
 red …" is open (`.github/workflows/main-red.yml` opens and closes it), merge only the pull

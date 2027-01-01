@@ -49,6 +49,8 @@ fn scenario_relinked(handler: Option<&str>, relink: bool) -> (usize, usize, [f32
     player.grounded = true;
     phys.player = Some(player);
     let mut script = ScriptState::over_no_plugins();
+    // No plugin, so no player record to read a Speed Mult from: the usual 100 of one.
+    crate::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| rt.game.run_source("Player.SetAV SpeedMult 100", Default::default())).unwrap();
     if relink {
         script.rt.as_mut().unwrap().game.jip2.links.insert(FormId(MARKER), FormId(RELINKED));
     }
@@ -144,7 +146,7 @@ fn a_second_confirmation_before_play_resumes_cannot_replace_the_paid_trip() {
     let mut forms = fnv_sim::FormStore::default();
     let base_sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(BOTTLE)], Vec::new());
     forms.bases.clone_from(&base_sim.forms.bases);
-    forms.edids.insert("nukacolaquantum".into(), FormId(BOTTLE));
+    forms.edids.insert("ms05nukacolaqtm".into(), FormId(BOTTLE));
     let forms = Box::leak(Box::new(forms));
     let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
     sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FROM);

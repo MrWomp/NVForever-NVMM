@@ -82,6 +82,8 @@ struct Burst {
     particles: Vec<Particle>,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// The world root `entity` hangs under.
+    root: Entity,
     owed: f32,
     /// The play still goes on (births); once it ends the burst goes when empty.
     playing: bool,
@@ -159,7 +161,7 @@ pub fn draw(
     shown: Query<&InheritedVisibility>,
     layers: Query<&bevy::camera::visibility::RenderLayers>,
     camera: Query<&Transform, crate::particles::WorldCamera>,
-    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    photo: Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
 ) {
     st.basis = None;
     let Ok((root, root_at)) = root.single() else { return };
@@ -177,6 +179,13 @@ pub fn draw(
         let Some(def) = a.shader.particles.as_ref() else { continue };
         if let Some(b) = st.bursts.get_mut(key) {
             b.playing = true;
+            // A play that goes on through a seamless door is drawn in the place entered,
+            // without the particles of the place left (`particles::Live::follow`, #10966).
+            if b.root != root {
+                b.root = root;
+                b.particles.clear();
+                commands.entity(b.entity).try_insert((ChildOf(root), crate::place_layers::Retag));
+            }
             continue;
         }
         let path = a.shader.particle_texture.as_deref().map(|t| {
@@ -219,7 +228,7 @@ pub fn draw(
             def.frames[0],
             def.frames[1]
         );
-        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, root, owed: 0.0, playing: true });
     }
 
     // Births on the covered meshes.
@@ -357,7 +366,18 @@ pub fn build(
             continue;
         }
         let Some(mut mesh) = meshes.get_mut(&b.mesh) else { continue };
+        let started = counts.is_some().then(std::time::Instant::now);
         let g = squares(b, basis);
+        if let (Some(c), Some(t)) = (counts.as_deref_mut(), started) {
+            // The build's time alone, before the profile's own count of unseen squares.
+            let secs = t.elapsed().as_secs_f64();
+            // Fresh buffers each frame: 4 vertices of position, normal, uv and colour and 6
+            // indices a square (#7556).
+            let n = b.particles.len();
+            let bytes = n * 4 * (12 + 12 + 8 + 16) + n * 6 * 4;
+            let unseen = b.particles.iter().filter(|q| !frame.may_see(particle_box(b, q), b.entity, &views)).count();
+            c.built(crate::profile::ParticleKind::Effect, n, bytes, secs, unseen);
+        }
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, g.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, g.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, g.uvs);
@@ -398,6 +418,13 @@ fn squares(b: &Burst, [right, up, back]: [Vec3; 3]) -> Squares {
         indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
     }
     Squares { positions, normals: vec![back.to_array(); n * 4], uvs, colors, indices }
+}
+
+/// One particle's own box, as [`burst_bounds`] takes it (the profile's unseen-square
+/// count, #7556).
+fn particle_box(b: &Burst, q: &Particle) -> Option<Aabb> {
+    let half = 0.5 * b.def.scale((q.age / q.life).clamp(0.0, 1.0)).max(0.0);
+    crate::particles::sphere_bounds([(q.pos, half * std::f32::consts::SQRT_2)])
 }
 
 /// A game-space box holding every corner [`squares`] makes of the burst, whatever the
@@ -450,7 +477,7 @@ mod tests {
                 frame: i as u32,
             })
             .collect();
-        Burst { def, edid: "TestShader".into(), particles, mesh, entity, owed: 0.0, playing: true }
+        Burst { def, edid: "TestShader".into(), particles, mesh, entity, root: Entity::PLACEHOLDER, owed: 0.0, playing: true }
     }
 
     /// The burst's box holds every corner of its squares whatever way the camera faces.
@@ -595,7 +622,7 @@ mod tests {
             world.insert_resource(shaders);
             let mut st = EffectParticles::default();
             // The burst made already (its texture is not looked up again).
-            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, root, owed: 0.0, playing: true });
             world.insert_resource(st);
             let mut most = 0;
             for k in 0..150 {

@@ -112,6 +112,20 @@ plugins`).
 To settle these: enter Goodsprings and the Prospector Saloon's neighbours many times in
 the original and count the screens (docs/spec-notes/layer4-captures.md style).
 
+### 3.1 A picture a script sets
+
+- `SetLoadScreenTexture screen path` changes an LSCR's picture, its ICON [documented: GECK
+  wiki, SetLoadScreenTexture]. Which screen is shown does not change [design].
+- NVForever reads the path as a screen comes up, so the last one set counts
+  (`nvf_play::loading`, `picture_path`) [design]. When the original reads it is not captured.
+- An empty path counts as none set: the record's picture [design]. A path with no file gives
+  a black screen with the tip and the emblem, as a record's missing picture does [design].
+- Loading a save starts a new run of the engine (docs/design/save-load.md). That run's screen
+  comes up before its scripts exist, so it shows the record's picture [design: a limit]; the
+  old run's screen, up until the new one takes over, shows the script's. The
+  main menu's and the credits' pictures are the records' too [design].
+- SetLoadScreenTypeTextRGB, the tip's colour, does not reach the screen [not built].
+
 ## 4. The layout
 
 [observed: frames of the original at 1280x720 and 1280x1024, 2026-11-06, private and not
@@ -187,6 +201,16 @@ Not built, though the original has them:
   after a screen, not during it.
 - When the original shows a loading screen at all (it does for doors, fast travel and
   loading a save [observed by playing]; the shortest wait is not known).
+- A script's move of the player within the interior they are in (`player.MoveTo` to a
+  marker of the same cell, however far): NVForever puts the player there, facing the
+  marker, with no loading screen and no autosave, when the cell is loaded
+  (`nvf_play::script` `script_move`, #9289) [hypothesis: the Dunwich Building's vision of
+  the past under Tale of Two Wastelands moves the player twice a few thousand units within
+  one cell, one second apart, under an image-space flash, which suggests no screen;
+  observer check 9289-same-cell-moveto]. As on a travel, furniture holding the player lets
+  go and the target is checked for a floor like any arrival (#9791) [design]. A move to
+  another cell or worldspace, and a far move outdoors, stays a travel behind the loading
+  screen [design]. Moves of a step or less have their own rule (#8915).
 
 ## 5. Behind the main menu
 

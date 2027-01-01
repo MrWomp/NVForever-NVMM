@@ -62,12 +62,12 @@ pub fn row_of(world: &World<'_>, item: u32, units: Units, count: u16) -> Row {
         name: model::modded_name(model::display_name(world, id), units.mods),
         count: count as i32,
         weight: it.as_ref().and_then(|i| i.weight),
-        value: it.as_ref().and_then(|i| i.worth()),
+        value: world.effective_worth(id),
         kind: it.as_ref().map(|i| i.kind),
         equipped: false,
         quest: false,
         condition: units.at,
-        icon: it.as_ref().and_then(|i| i.icon.clone()),
+        icon: world.item_icon(id),
         price: None,
         bartered: false,
         loaded: false,
@@ -156,6 +156,7 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[Line], world: &
         withheld: Vec::new(),
         mult_set: [None; 2],
         also_from: Vec::new(),
+        value_vectors: Default::default(),
     };
     let mut changed = false;
     // The selection stays on the same item when the rows move (as the barter menu's).

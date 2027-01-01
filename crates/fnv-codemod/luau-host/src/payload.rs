@@ -57,7 +57,10 @@ pub fn lua_value(lua: &Lua, value: Value) -> Result<LuaValue> {
 pub fn script_value(_lua: &Lua, value: LuaValue) -> Result<Value> {
     Ok(match value {
         LuaValue::Nil => Value::None,
-        LuaValue::Integer(n) => Value::Int(n),
+        LuaValue::Integer(n) => match crate::lua_integer_to_i32(n) {
+            Ok(value) => Value::Int(value),
+            Err(_) => Value::Number(n as f64),
+        },
         LuaValue::Number(n) if n.is_finite() => {
             if n.fract() == 0.0 && n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) {
                 Value::Int(n as i32)
@@ -77,6 +80,24 @@ pub fn script_value(_lua: &Lua, value: LuaValue) -> Result<Value> {
             ));
         }
     })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn wide_integer_payload_preserves_value_and_tag() {
+    let lua = Lua::new();
+    for n in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1, 4_294_967_295] {
+        assert!(matches!(
+            script_value(&lua, LuaValue::Integer(n)),
+            Ok(Value::Number(x)) if x == n as f64
+        ));
+    }
+    for n in [i32::MIN, i32::MAX] {
+        assert!(matches!(
+            script_value(&lua, LuaValue::Integer(i64::from(n))),
+            Ok(Value::Int(x)) if x == n
+        ));
+    }
 }
 
 pub fn call(lua: &Lua, id: u32, args: Vec<Value>, call_ctx: CallCtx) -> Result<MultiValue> {
@@ -168,6 +189,9 @@ pub fn event(lua: &Lua, event: events::Event) -> Result<MultiValue> {
             K::QuestStage
         }
         E::Menu((kind, name)) => {
+            if crate::is_v031_or_newer() {
+                data.set("code", nvforever_codemod::v031::render_ext::menu_code(&name))?;
+            }
             data.set("name", name)?;
             kind
         }

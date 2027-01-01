@@ -3,7 +3,7 @@
 21 JohnnyGuitar functions, a slice the coordinator gave this builder beside the
 JohnnyGuitar batches (GetNiLODLevel, SetNiLODLevel, SetCameraShake, the viewmodel clip
 distance and StopVATSCam were built already in batch 7; GetPlayerCamFOV is batch 9's, #1930). Code:
-`crates/fnv-game/src/nvse_jg_nif.rs`, the scene mirror's node info and particle edits in
+`crates/fnv-extender/src/nvse_jg_nif.rs`, the scene mirror's node info and particle edits in
 `crates/fnv-game/src/nif_blocks.rs`, the camera's state in
 `crates/fnv-game/src/functions/camera.rs`; the engine's side in
 `engine/nvforever/src/nif_mirror.rs` (bounds, particle systems, alpha and stencil
@@ -112,7 +112,7 @@ attached `NiParticleSystem` overrides work through the existing attachment and m
 pipelines [design; hypothesis: overlay camera-local axes follow game-space NIF conventions]:
 - `JG_CameraOverlayRef_PreIS` spawns under the main `WorldCamera` on dedicated
   `OVERLAY_PRE_IS_LAYER` (18), rendered by the main camera before `ImageSpaceGrade` and
-  excluded from sun shadows, water reflection, scope lens, and extra PiP cameras [design].
+  excluded from sun shadows, water reflection, and extra PiP cameras [design].
 - `JG_CameraOverlayRef_PreUI` spawns under a lazily created offscreen `Camera3d` (`order: -5`,
   transparent clear, `near: 0.1`, `far: 10_000.0`, FOV/aspect synced from the main camera)
   on dedicated `OVERLAY_PRE_UI_LAYER` (19), composited full-screen via `ImageNode` at

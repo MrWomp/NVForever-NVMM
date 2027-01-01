@@ -44,12 +44,16 @@ impl Plugin for TextureSwapPlugin {
 }
 
 /// The materials made for swaps: (original material, texture) → copy, and each copy's
-/// original.
+/// original, held: a mesh whose material nothing else holds (an arm the Pip-Boy shows) would
+/// lose it with its first swap, and every later swap would find nothing to copy [observed: a
+/// mod's clock on the Pip-Boy stood still from the first swap on].
 #[derive(Resource, Default)]
 pub(crate) struct Swapped {
     made: HashMap<(AssetId<NifMaterial>, String), Handle<NifMaterial>>,
-    original: HashMap<AssetId<NifMaterial>, AssetId<NifMaterial>>,
+    original: HashMap<AssetId<NifMaterial>, Handle<NifMaterial>>,
     generation: u64,
+    /// The swaps of `generation`, as last put on ([`Swapping::sync`]).
+    applied: std::collections::BTreeMap<fnv_sim::FormId, Vec<(String, String)>>,
 }
 
 impl Swapped {
@@ -127,15 +131,24 @@ impl Swapping<'_, '_> {
         if swaps.by_ref.is_empty() {
             return;
         }
-        let gen_changed = swaps.generation != swapped.generation;
-        if !gen_changed
+        // Two scripts may each set their own texture on one shape every update, so the
+        // calls count up while the frame ends with the swaps it began with: those are put
+        // on already. A redo would be a whole new material each frame on a shape its clips
+        // drive, which wears a copy of the swapped one (`actor_materials`) [observed: a
+        // Securitron's screen under two scripts of a 244-plugin load order, 1,736 copies
+        // in one run].
+        let changed = swaps.generation != swapped.generation && swaps.by_ref != swapped.applied;
+        swapped.generation = swaps.generation;
+        if !changed
             && !added
                 .iter()
                 .any(|rv| rv.is_none_or(|r| swaps.by_ref.contains_key(&fnv_sim::FormId(r.0))))
         {
             return;
         }
-        swapped.generation = swaps.generation;
+        if changed {
+            swapped.applied.clone_from(&swaps.by_ref);
+        }
         for (&r, list) in &swaps.by_ref {
             let model = sim
                 .base_of(r.0)
@@ -162,12 +175,12 @@ impl Swapping<'_, '_> {
                     // an effect shader's holed copy and an extra camera's projected copy,
                     // which their owners then make again from the swapped material (#2981,
                     // #3105, #5134).
-                    let own = nvf_play::fade::persistent_material(mat, drawing, fading, holed, projected).id();
-                    let original = swapped.original.get(&own).copied().unwrap_or(own);
-                    if !targets.contains(&original) && name.is_none_or(|n| !same_shape(&n.0, shape)) {
+                    let own = nvf_play::fade::persistent_material(mat, drawing, fading, holed, projected);
+                    let original = swapped.original.get(&own.id()).unwrap_or(own).clone();
+                    if !targets.contains(&original.id()) && name.is_none_or(|n| !same_shape(&n.0, shape)) {
                         continue;
                     }
-                    let key = (original, texture.clone());
+                    let key = (original.id(), texture.clone());
                     let copy = match swapped.made.get(&key) {
                         Some(h) => h.clone(),
                         None => {
@@ -176,7 +189,7 @@ impl Swapping<'_, '_> {
                                 warn!("SwapTexture: {texture} not found (reference {:08X}, shape {shape})", r.0);
                                 continue;
                             };
-                            let Some(mut m) = models.materials.get(original).cloned() else { continue };
+                            let Some(mut m) = models.materials.get(&original).cloned() else { continue };
                             m.base.base_color_texture = Some(image);
                             // The new diffuse's authored set, or the legacy look (#2981).
                             let a = &mut *models;
@@ -190,7 +203,7 @@ impl Swapping<'_, '_> {
                     };
                     // Already its own (worn, or beneath a fade's, a cloak's, a holed or a
                     // projected copy): nothing to put on.
-                    if own == copy.id() {
+                    if own.id() == copy.id() {
                         continue;
                     }
                     nvf_play::fade::put_own_material(commands, e, copy, mat, drawing, fading, holed, projected);
@@ -214,6 +227,8 @@ mod tests {
     struct Alphas(std::collections::BTreeMap<FormId, f32>);
 
     const TEXTURE: &str = "textures\\synthetic-fade-swap.dds";
+    /// A second one, for a shape swapped again.
+    const SECOND: &str = "textures\\synthetic-second-swap.dds";
     /// An unknown reference is present, so a fade in runs for it (nvf_play fade.rs `start`).
     const REFERENCE: u32 = 0xFF00_0001;
 
@@ -266,7 +281,9 @@ mod tests {
             dds[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         dds[84..88].copy_from_slice(b"DXT1");
-        app.world_mut().resource_mut::<nvf_assets::TextureCache>().offer(texture.into(), dds, 0.0);
+        let mut textures = app.world_mut().resource_mut::<nvf_assets::TextureCache>();
+        textures.offer(SECOND.into(), dds.clone(), 0.0);
+        textures.offer(texture.into(), dds, 0.0);
         // An unknown reference is present, so a fade in runs for it (nvf_play fade.rs `start`).
         let reference = REFERENCE;
         let own = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
@@ -348,7 +365,7 @@ mod tests {
                         let swapped = app.world().resource::<super::Swapped>();
                         assert_eq!(swapped.made.len(), 1, "{case}");
                         let copy = swapped.made.values().next().unwrap().clone();
-                        assert_eq!(swapped.original.get(&copy.id()), Some(&own.id()), "{case}: the swap copied the model's material");
+                        assert_eq!(swapped.original.get(&copy.id()), Some(&own), "{case}: the swap copied the model's material");
                         let materials = app.world().resource::<Assets<NifMaterial>>();
                         let m = materials.get(&copy).unwrap();
                         assert!(m.base.base_color_texture.is_some(), "{case}: the new diffuse");
@@ -567,7 +584,7 @@ mod tests {
         let swapped = app.world().resource::<super::Swapped>();
         assert_eq!(swapped.made.len(), 1, "the swap was made");
         let copy = swapped.made.values().next().unwrap().clone();
-        assert_eq!(swapped.original.get(&copy.id()), Some(&own.id()), "the swap copied the model's material");
+        assert_eq!(swapped.original.get(&copy.id()), Some(&own), "the swap copied the model's material");
         let m = app.world().resource::<Assets<NifMaterial>>().get(&copy).unwrap();
         assert!(m.base.base_color_texture.is_some(), "the new diffuse");
         assert_eq!(m.base.base_color.alpha(), 1.0, "no fade's alpha baked in");
@@ -625,6 +642,68 @@ mod tests {
         let worn = |app: &App, e| app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0.id();
         assert_ne!(worn(&app, counter), own.id(), "the counter's shape wears the swapped copy");
         assert_eq!(worn(&app, arm), own.id(), "another shape of the body keeps its material");
+    }
+
+    /// A mod's clock swaps its digits again and again on a shape whose first material only
+    /// the mesh itself held: each new texture is put on, not the first alone.
+    #[test]
+    fn a_second_swap_lands_on_a_shape_whose_own_material_nothing_else_holds() {
+        let (mut app, _files, e, own) = overlap_app();
+        drop(own);
+        // The fixture's material store never drops one; the game's does, a frame after its
+        // last handle went (`Assets::track_assets`).
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), bevy::asset::AssetPlugin::default())).init_asset::<NifMaterial>();
+        let own = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
+        let mut worn = vec![own.id()];
+        app.world_mut().entity_mut(e).insert(MeshMaterial3d(own));
+        for texture in [TEXTURE, SECOND] {
+            let mut swaps = app.world_mut().resource_mut::<Swaps>();
+            swaps.0.by_ref.insert(FormId(REFERENCE), vec![("testshape".into(), texture.into())]);
+            swaps.0.generation += 1;
+            for _ in 0..3 {
+                app.update();
+            }
+            let now = app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0.clone();
+            let m = app.world().resource::<Assets<NifMaterial>>().get(&now).unwrap();
+            assert!(m.base.base_color_texture.is_some(), "{texture}: the new diffuse");
+            assert!(!worn.contains(&now.id()), "{texture}: put on");
+            worn.push(now.id());
+        }
+    }
+
+    /// Two scripts that each set their own texture on one shape every update leave the swaps
+    /// as they were at the frame's end: the copy a clip made of the swapped material
+    /// (`actor_materials`) stays on. A swap that differs at the frame's end is put on over it.
+    #[test]
+    fn swaps_that_end_a_frame_as_they_began_are_not_put_on_again() {
+        let (mut app, _files, e, _own) = overlap_app();
+        let set = |app: &mut App, shape: &str, textures: &[&str]| {
+            let mut swaps = app.world_mut().resource_mut::<Swaps>();
+            for texture in textures {
+                assert!(swaps.0.follow_host(FormId(REFERENCE), shape.into(), (*texture).into()), "{texture} is a new swap");
+            }
+        };
+        let worn = |app: &App| app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0.clone();
+        set(&mut app, "testshape", &[TEXTURE]);
+        app.update();
+        let swapped = worn(&app);
+        // As a clip that drives the shape does: a copy of its own of what the shape wears.
+        let mut materials = app.world_mut().resource_mut::<Assets<NifMaterial>>();
+        let m = materials.get(&swapped).unwrap().clone();
+        assert!(m.base.base_color_texture.is_some(), "the new diffuse");
+        let clip_copy = materials.add(m);
+        app.world_mut().entity_mut(e).insert(MeshMaterial3d(clip_copy.clone()));
+        for _ in 0..3 {
+            let before = app.world().resource::<Swaps>().0.generation;
+            set(&mut app, "testshape", &["textures\\another-script.dds", TEXTURE]);
+            app.update();
+            assert_eq!(app.world().resource::<Swaps>().0.generation, before + 2);
+            assert_eq!(worn(&app), clip_copy, "nothing to put on");
+        }
+        assert_eq!(app.world().resource::<super::Swapped>().made.len(), 1);
+        set(&mut app, "othershape", &[TEXTURE]);
+        app.update();
+        assert_ne!(worn(&app), clip_copy, "a frame that ends with other swaps puts them on");
     }
 
     #[test]

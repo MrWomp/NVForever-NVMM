@@ -43,7 +43,7 @@
 //!   Hardcore a sleep restores Health and every crippled limb in full"; #1177].
 //! - Only the player has needs here [design].
 
-use crate::aid::{DEHYDRATION, HUNGER, RAD_LEVEL, SLEEP_DEPRIVATION};
+use crate::aid::{AidExpiryMode, DEHYDRATION, HUNGER, RAD_LEVEL, SLEEP_DEPRIVATION};
 use crate::combat::setting;
 use crate::functions::actor as fa;
 use crate::game::Game;
@@ -70,7 +70,7 @@ pub const NEEDS: [(u16, &str, f64); 3] = [
 /// The TimeScale used when the world has none (game seconds per real second).
 const DEFAULT_TIME_SCALE: f64 = 30.0;
 
-/// What passing hours did ([`Game::pass_hours`]).
+/// What passing hours did ([`Game::pass_hours`], [`Game::pass_wait_hours`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Passed {
     /// The seconds of play the hours stood for.
@@ -138,9 +138,16 @@ impl Game<'_> {
         }
     }
 
+    /// Whether Hardcore needs (dehydration, hunger, sleep deprivation) are currently
+    /// accumulating: Hardcore mode is enabled and `ToggleHardcoreTracking 0` has not
+    /// paused tracking.
+    pub fn hardcore_tracking_active(&self) -> bool {
+        self.hardcore() && !self.jip2.hardcore_tracking_off
+    }
+
     /// One frame of game-mode time for the player's needs and stages.
     pub(crate) fn tick_needs(&mut self, dt: f64) {
-        if self.hardcore() && dt > 0.0 {
+        if self.hardcore_tracking_active() && dt > 0.0 {
             for (code, _, _) in NEEDS {
                 let rate = self.need_rate(code);
                 self.shift_need(code, dt / rate);
@@ -176,16 +183,33 @@ impl Game<'_> {
     /// As [`Game::pass_hours`]; `heal` false keeps a sleep from healing (the Sleep
     /// Healing Min Duration tweak before its hours are slept, docs/design/tweaks.md).
     pub fn pass_hours_healing(&mut self, hours: f64, sleeping: bool, heal: bool) -> Passed {
+        self.pass_hours_inner(hours, sleeping, heal, None)
+    }
+
+    /// Advance one menu Wait step (the menu calls once per hour). Unlike generic
+    /// clock advancement, a proven Health/END pair due in this step can expire jointly.
+    pub fn pass_wait_hours(&mut self, hours: f64) -> Passed {
+        self.pass_hours_inner(hours, false, false, Some(AidExpiryMode::Wait))
+    }
+
+    fn pass_hours_inner(
+        &mut self,
+        hours: f64,
+        sleeping: bool,
+        heal: bool,
+        aid_expiry: Option<AidExpiryMode>,
+    ) -> Passed {
         let seconds = hours.max(0.0) * 3600.0 / self.time_scale();
         let p = FormId::PLAYER_REF;
         let started: Vec<u32> = self.effects.iter().filter(|e| e.target == p).map(|e| e.id).collect();
-        self.advance_effects(seconds);
+        self.advance_effects_with_aid_expiry(seconds, aid_expiry);
         // Explosions' radiation zones fade over the hours waited too (radiation.md §2.1).
         self.age_radiation_zones(seconds);
         let effects_ended = started.iter().filter(|id| !self.effects.iter().any(|e| e.id == **id)).count();
         let mut needs = Vec::new();
         if self.hardcore() {
             let from: Vec<f64> = NEEDS.iter().map(|n| fa::actor_value(self, p, n.0).unwrap_or(0.0)).collect();
+            let tracking = self.hardcore_tracking_active();
             let mut left = hours.max(0.0);
             while left > 0.0 {
                 let step = left.min(1.0);
@@ -194,8 +218,10 @@ impl Game<'_> {
                     if sleeping && code == SLEEP_DEPRIVATION {
                         self.shift_need(code, -SLEEP_RECOVERY_PER_HOUR * step);
                     }
-                    let by = self.need_hour_points(code, step);
-                    self.shift_need(code, by);
+                    if tracking {
+                        let by = self.need_hour_points(code, step);
+                        self.shift_need(code, by);
+                    }
                 }
             }
             for (i, (code, _, _)) in NEEDS.into_iter().enumerate() {
@@ -246,7 +272,7 @@ impl Game<'_> {
         }
     }
 
-    pub(crate) fn update_need_stage(&mut self, code: u16) {
+    pub fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
         let p = FormId::PLAYER_REF;
         let Some(stages) = data.need_stages.get(&code) else { return };

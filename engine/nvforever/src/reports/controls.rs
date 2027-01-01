@@ -79,11 +79,11 @@ struct Builtins<'w> {
 
 #[derive(SystemParam)]
 struct Games<'w> {
-    blackjack: Option<Res<'w, nvf_play::blackjack::BlackjackScreen>>,
-    roulette: Option<Res<'w, nvf_play::roulette::RouletteScreen>>,
-    slots: Option<Res<'w, nvf_play::slots::SlotsScreen>>,
-    poker: Option<Res<'w, nvf_play::poker::PokerScreen>>,
-    caravan: Option<Res<'w, nvf_play::caravan::CaravanScreen>>,
+    blackjack: Option<Res<'w, nvf_minigames::blackjack::BlackjackScreen>>,
+    roulette: Option<Res<'w, nvf_minigames::roulette::RouletteScreen>>,
+    slots: Option<Res<'w, nvf_minigames::slots::SlotsScreen>>,
+    poker: Option<Res<'w, nvf_minigames::poker::PokerScreen>>,
+    caravan: Option<Res<'w, nvf_minigames::caravan::CaravanScreen>>,
 }
 
 fn hash_debug(value: &impl std::fmt::Debug, hash: &mut impl Hasher) {
@@ -566,7 +566,8 @@ mod tests {
 
     #[test]
     fn detect_every_hold_player_screen_resets_for_progress_but_not_attempt_counters() {
-        use nvf_play::{blackjack, caravan, companion_wheel, console, crafting, creator, lockpick, poker, repair, roulette, slots};
+        use nvf_minigames::{blackjack, caravan, poker, roulette, slots};
+        use nvf_play::{companion_wheel, console, crafting, creator, lockpick, repair};
         macro_rules! check {
             ($module:ident, $last:expr, $name:expr) => {
                 for step in 1..=$last {

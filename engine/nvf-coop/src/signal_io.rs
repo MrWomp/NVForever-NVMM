@@ -88,7 +88,7 @@ pub struct SignalIo {
 /// What the thread starts with.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 enum Start {
-    Create(CreateLobby),
+    Create(Box<CreateLobby>),
     Resume { code: String },
     Lookup(Code),
 }
@@ -96,7 +96,7 @@ enum Start {
 impl SignalIo {
     /// A host's lobby: created, then its socket opened.
     pub fn create(service: &str, body: CreateLobby) -> Self {
-        Self::spawn(service, Start::Create(body))
+        Self::spawn(service, Start::Create(Box::new(body)))
     }
 
     /// A host's lobby again after a restart (the service keeps it 120 s): its socket only.
@@ -491,9 +491,14 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let client = std::thread::spawn(move || {
+            // The handshake with a long wait, then the short one, as the real client does
+            // (`connect`, then `set_read_wait`): with the 30 ms wait set first, a server
+            // slower to answer than that (a busy CI machine) failed the handshake with
+            // `Interrupted` (#10512).
             let tcp = TcpStream::connect(at).unwrap();
-            tcp.set_read_timeout(Some(READ_WAIT)).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (mut ws, _) = tungstenite::client(format!("ws://{at}/"), tcp).unwrap();
+            ws.get_ref().set_read_timeout(Some(READ_WAIT)).unwrap();
             pump(&mut ws, &out_tx, &cmd_rx, Duration::from_millis(200));
         });
         let (tcp, _) = listener.accept().unwrap();
@@ -569,7 +574,7 @@ mod tests {
     fn live_lobby_attempts() {
         let svc = nvf_signal::DEFAULT_SERVICE;
         for i in 0..5 {
-            let body = CreateLobby { wire: 1, protocol: crate::net::FAMILY, build: "test".into(), load_order_hash: String::new(), max_players: 6, host_key: "ab".repeat(32), name: "probe".into(), listing: None, origin: None, edition: None };
+            let body = CreateLobby { wire: 1, protocol: crate::net::FAMILY, build: "test".into(), load_order_hash: String::new(), plugins: Vec::new(), max_players: 6, host_key: "ab".repeat(32), name: "probe".into(), listing: None, origin: None, edition: None };
             let resp = agent().post(format!("{svc}/v1/lobbies")).header("content-type", "application/json").send(serde_json::to_string(&body).unwrap().as_str());
             let made: LobbyCreated = match answer(resp, "404") {
                 Ok(m) => m,

@@ -90,6 +90,7 @@ pub struct BookView {
     pub(crate) consumed_key: Option<KeyCode>,
     /// Last `(BookMenu root tile, book serial, page)` written to `ui_tree` by [`sync_book_tiles`].
     synced_tiles: Option<(fnv_ui::TileId, u64, usize)>,
+    page_counts: PageCounts,
     kit: Option<Kit>,
 }
 
@@ -336,6 +337,66 @@ impl Plugin for BookMenuPlugin {
     }
 }
 
+// The existing viewer-to-XML body slot, shared by the writer and its consumers.
+const BODY_TRAIT: &str = "user2";
+
+/// Only a text tile displaying this body can use the viewer's pagination.
+/// Match the binding, not a particular layout or a coincidentally equal string.
+fn paginated_body(ui: &fnv_ui::Ui, root: fnv_ui::TileId, id: fnv_ui::TileId) -> bool {
+    use fnv_ui::expr::{Arg, Op, OpKind};
+
+    let tile = ui.tile(id);
+    if tile.kind != "text" || tile.get("pagenum").is_none() {
+        return false;
+    }
+    let ops = tile.trait_index("string").and_then(|i| tile.traits[i].expr.as_deref());
+    matches!(ops, Some([Op { kind: OpKind::Copy, arg: Arg::Ref { src, name } }])
+        if name.eq_ignore_ascii_case(BODY_TRAIT) && ui.resolve(id, src) == Some(root))
+}
+
+#[derive(Default)]
+struct PageCounts {
+    // UI instance, menu, menu structure and last measured total.
+    published: Option<(u64, fnv_ui::TileId, u64, usize)>,
+    writes: Vec<(fnv_ui::TileId, fnv_ui::TraitWriteSerial)>,
+}
+
+impl PageCounts {
+    fn clear(&mut self, ui: &mut fnv_ui::Ui) {
+        let previous = self.published.take();
+        if previous.is_some_and(|(instance, ..)| instance == ui.instance_id()) {
+            for (id, serial) in self.writes.drain(..) {
+                if ui.is_live(id) && ui.trait_write_serial(id, "pagecount") == Some(serial) {
+                    ui.remove_trait(id, "pagecount");
+                }
+            }
+        } else {
+            self.writes.clear();
+        }
+    }
+
+    fn sync(&mut self, ui: &mut fnv_ui::Ui, root: fnv_ui::TileId, total: usize) {
+        if self.published == Some((ui.instance_id(), root, ui.root_shape(root), total)) {
+            return;
+        }
+        self.clear(ui);
+        if total == 0 {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            stack.extend_from_slice(&ui.tile(id).children);
+            if paginated_body(ui, root, id) && ui.tile(id).get("pagecount").is_none() {
+                ui.set_trait(id, "pagecount", fnv_ui::Value::Num(total as f64));
+                if let Some(serial) = ui.trait_write_serial(id, "pagecount") {
+                    self.writes.push((id, serial));
+                }
+            }
+        }
+        self.published = Some((ui.instance_id(), root, ui.root_shape(root), total));
+    }
+}
+
 /// Sync open-book traits onto `BookMenu`'s tile tree when `menus\book_menu.xml` is loaded
 /// so NVSE UI getters observe live book state.
 ///
@@ -367,7 +428,7 @@ fn sync_book_tiles(
     if book_or_root_changed {
         let on = |b: bool| fnv_ui::Value::Num(f64::from(u8::from(b)));
         game.ui_tree.set_trait(root, "user0", on(!open.is_scroll));
-        game.ui_tree.set_trait_str(root, "user2", &open.text);
+        game.ui_tree.set_trait_str(root, BODY_TRAIT, &open.text);
         game.ui_tree.set_trait(root, "user3", on(open.can_take));
     }
     if let Some(bg) = game.ui_tree.find_tile("BookMenu/book_background") {
@@ -421,7 +482,13 @@ pub fn keys(
             || view.page != 0
             || view.hover.is_some()
             || view.synced_tiles.is_some()
+            || view.page_counts.published.is_some()
         {
+            if let Some(rt) = script.rt.as_mut() {
+                view.page_counts.clear(&mut rt.game.ui_tree);
+            } else {
+                view.page_counts = PageCounts::default();
+            }
             view.active_serial = None;
             view.page = 0;
             view.total_pages = 0;
@@ -449,6 +516,8 @@ pub fn keys(
 
     if view.active_serial != Some(open.serial) {
         view.active_serial = Some(open.serial);
+        // The previous book's measurement cannot describe this body.
+        view.total_pages = 0;
         view.page = 0;
         view.page_step = if open.is_scroll { 1 } else { 2 };
         view.hover = None;
@@ -537,17 +606,18 @@ pub fn keys(
             Some(BookCommand::Take) => {
                 if let Some(rt) = script.rt.as_mut() {
                     let result = match sim.as_deref_mut() {
-                        Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_open_book()),
-                        None => rt.game.take_open_book(),
+                        Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_open_book_result()),
+                        None => rt.game.take_open_book_result(),
                     };
                     match result {
-                        Ok(true) => {
+                        Ok(fnv_game::game::TakeOpenBook::Taken) => {
                             info!(
                                 "book menu: took {:?} ({}, ref {:?}) ({how})",
                                 open.title, open.book, open.reference
                             );
                         }
-                        Ok(false) => {
+                        Ok(fnv_game::game::TakeOpenBook::Vetoed) => {}
+                        Ok(fnv_game::game::TakeOpenBook::Refused) => {
                             if script.answer(None, how) {
                                 info!("book menu: closed ({how}) {:?} ({})", open.title, open.book);
                             }
@@ -579,8 +649,19 @@ pub fn keys(
     if let Some(rt) = script.rt.as_mut().filter(|rt| rt.game.menu == Some(menus::BOOK)) {
         let page = view.page;
         sync_book_tiles(&mut rt.game, &open, page, &mut view.synced_tiles);
+        // Consume the last completed layout here, before scripts. Drawing keeps
+        // read-only access to ScriptState and never writes to the tile tree.
+        if let Some((root, ..)) = view.synced_tiles {
+            let total = view.total_pages;
+            view.page_counts.sync(&mut rt.game.ui_tree, root, total);
+        } else {
+            view.page_counts.clear(&mut rt.game.ui_tree);
+        }
     } else {
         view.synced_tiles = None;
+        if let Some(rt) = script.rt.as_mut() {
+            view.page_counts.clear(&mut rt.game.ui_tree);
+        }
     }
 }
 
@@ -968,6 +1049,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn take_input_finishes_answer_only_for_non_veto() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        use fnv_sim::FormId;
+        fn sub(sig: &[u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
+            Subrecord { sig: *sig, data: data.into(), extended: false }
+        }
+        fn record(sig: &[u8; 4], id: u32, flags: u32, subs: &[Subrecord]) -> Vec<u8> {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &[0; 4], &[0; 8], body].concat()
+        }
+        fn finish(mut script: ResMut<ScriptState>) {
+            script.rt.as_mut().unwrap().finish_answer();
+        }
+        let header = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let book_data = [vec![0, 255], 10i32.to_le_bytes().to_vec(), 1f32.to_le_bytes().to_vec()].concat();
+        let bytes = [
+            record(b"TES4", 0, 1, &[sub(b"HEDR", header)]),
+            top(b"NPC_", &record(b"NPC_", 7, 0, &[sub(b"EDID", b"Player\0")])),
+            top(b"BOOK", &record(b"BOOK", 0x800, 0, &[sub(b"EDID", b"TestBook\0"), sub(b"FULL", b"Book\0"), sub(b"DESC", b"Text\0"), sub(b"DATA", book_data)])),
+        ].concat();
+        for case in ["veto", "success", "refusal", "close"] {
+            let plugin = fnv_esm::Plugin::parse(&bytes, "BookTest.esm".into()).unwrap();
+            let mut state = ScriptState::over_plugins(&[plugin]);
+            let game = &mut state.rt.as_mut().unwrap().game;
+            let book = FormId(0x800);
+            let reference = FormId(0xff00_0201);
+            game.world.place_as(reference, book, None, [0.0; 3], [0.0; 3]).unwrap();
+            game.menu = Some(menus::BOOK);
+            game.open_book = Some(Arc::new(OpenBook {
+                serial: 1, book, reference: (case != "refusal").then_some(reference),
+                can_take: true, is_scroll: false, title: "Book".into(), text: "Text".into(),
+            }));
+            if case == "veto" {
+                game.run_source(r#"SetEventHandler "ITR:OnPrePickUp" (Begin Function {}
+SetFunctionValue 0
+End)"#, Default::default()).unwrap();
+            }
+            let mut app = App::new();
+            app.init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<BookView>()
+                .insert_resource(state)
+                .add_message::<MouseWheel>()
+                .add_systems(Update, (keys, finish).chain());
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(
+                if case == "close" { KeyCode::Escape } else { KeyCode::KeyE }
+            );
+            app.update();
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            assert_eq!(game.menu, (case == "veto").then_some(menus::BOOK), "{case}");
+            assert_eq!(game.open_book.as_ref().and_then(|b| b.reference), (case == "veto").then_some(reference), "{case}");
+            assert_eq!(game.world.item_count(FormId::PLAYER_REF, book).unwrap(), i32::from(case == "success"), "{case}");
+            assert_eq!(game.world.get(reference).unwrap().deleted(), case == "success", "{case}");
+        }
+    }
+
+    #[test]
     fn parse_book_text_strips_gamebryo_markup_and_keeps_breaks() {
         let raw = "<font face=\"1\"><div align=\"center\"><b>Chapter I</b></div><br>First line.<br/>Second line.<p>Next paragraph with &amp; &quot;quotes&quot; &lt;ok&gt; &nbsp;and <img src=\"Book/img.dds\" width=64 height=64>image stripped.</p></font>";
         let parsed = parse_book_text(raw);
@@ -1038,6 +1179,12 @@ mod tests {
             title: "Test Book".into(),
             text: "Body text".into(),
         }));
+        let xml = r#"<menu name="BookMenu"><rect name="Spread">
+            <text name="Column"><string><copy src="BookMenu" trait="user2"/></string>
+                <pagenum>0</pagenum></text>
+        </rect></menu>"#;
+        let src = fnv_ui::MemSource::default().with("reader.xml", xml);
+        game.ui_tree.load_menu(&src, "reader.xml").unwrap();
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<BookView>()
@@ -1059,7 +1206,12 @@ mod tests {
         }
         app.update();
         let view = app.world().resource::<BookView>();
-        let answered = app.world().resource::<ScriptState>().answered();
+        let script = app.world().resource::<ScriptState>();
+        let answered = script.answered();
+        if !answered {
+            let ui = &script.rt.as_ref().unwrap().game.ui_tree;
+            assert_eq!(ui.get_float("BookMenu/Spread/Column/pagecount"), Some(total_pages as f64));
+        }
         (view.page, answered)
     }
 
@@ -1162,6 +1314,40 @@ mod tests {
         assert!(!p.saw_e, "KeyE must be consumed before downstream systems run");
         assert!(p.pipboy_held, "Pip-Boy KeysTaken must be held for the frame");
         assert!(app.world().resource::<BookView>().owns_input);
+    }
+
+    #[test]
+    fn measured_pages_follow_body_bindings_and_respect_authored_traits() {
+        let xml = r#"<menu name="Reader"><user2>Sample</user2>
+            <text name="Leaf"><string><copy src="parent()" trait="user2"/></string>
+                <pagenum>0</pagenum><_total><copy src="me()" trait="pagecount"/></_total>
+            </text>
+            <text name="Other"><pagenum>0</pagenum><string>Sample</string></text>
+            <text name="Custom"><string><copy src="parent()" trait="user2"/></string>
+                <pagenum>1</pagenum><pagecount>17</pagecount>
+            </text>
+        </menu>"#;
+        let src = fnv_ui::MemSource::default().with("reader.xml", xml);
+        let mut ui = fnv_ui::Ui::new();
+        let root = ui.load_menu(&src, "reader.xml").unwrap();
+        let leaf = ui.find_tile("Reader/Leaf").unwrap();
+        let mut counts = PageCounts::default();
+        let pages = paginate_lines(&[1, 2, 3, 4, 5], |_| false, 1, 2);
+        counts.sync(&mut ui, root, pages.len());
+        ui.update();
+        assert_eq!(ui.get_float("Reader/Leaf/_total"), Some(3.0));
+        assert_eq!(ui.get_float("Reader/Other/pagecount"), None);
+        assert_eq!(ui.get_float("Reader/Custom/pagecount"), Some(17.0));
+        let serial = ui.trait_write_serial(leaf, "pagecount");
+        counts.sync(&mut ui, root, pages.len());
+        assert_eq!(ui.trait_write_serial(leaf, "pagecount"), serial);
+        counts.sync(&mut ui, root, 0);
+        assert_eq!(ui.get_float("Reader/Leaf/pagecount"), None);
+        counts.sync(&mut ui, root, 1);
+        assert_eq!(ui.get_float("Reader/Leaf/pagecount"), Some(1.0));
+        ui.set_trait(leaf, "pagecount", fnv_ui::Value::Num(9.0));
+        counts.clear(&mut ui);
+        assert_eq!(ui.get_float("Reader/Leaf/pagecount"), Some(9.0));
     }
 
     #[test]

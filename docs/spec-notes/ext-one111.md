@@ -1,7 +1,7 @@
 # The 1111 NVSE plugin's functions (2026-11-01, #1012)
 
 One111's 51 script functions as NVForever builds them, all on the game side
-(`crates/fnv-game/src/nvse_one111.rs`, reached from `nvse::call`). Sources: the GECK
+(`crates/fnv-extender/src/nvse_one111.rs`, reached from `nvse::call`). Sources: the GECK
 wiki export [documented: the page named], and the probe set `one111` of
 `tools/capture/jip_probes.py` run in the game with OneOneOneOne.dll installed
 (2026-11-01) [observed: one111, the probe id named]. Every change lasts for the session
@@ -52,10 +52,23 @@ GetConditionFormTwoCount, GetConditionFormThreeCount]:
 | DeleteConditionForm…, SwapConditionForm… | [documented]; 0 for a position without a condition |
 | EvalConditionListForm… `action target` | 1 when the list passes with `action` as the subject and `target` as the target, the game's own condition evaluation (`Game::conditions_pass`) [documented]; an empty list passes [hypothesis: as the game's own lists] |
 
-A changed list is kept whole and read instead of the record's by these functions and by
-the message box's buttons (`Game::hidden_buttons`). **Follow-up**: recipes, idles,
-packages, topic infos, effects, terminal items, quest targets and perks still read their
-records' lists in the game's own systems.
+A changed list is kept whole and read instead of the record's by these functions and, in
+the game's own systems, through `Game::condition_list` (the changed copy, else the
+record's): the message box's buttons (`Game::hidden_buttons`), the recipe menu
+(`Game::recipe_shown`) and GetAvailableRecipes, terminal menu items (`terminal::items`,
+keyed by the item's place in the record; an item a script added has no list), topic infos
+(`Game::line_verdict`, `run_info`), packages (`Game::check_package`,
+`package_conditions_pass`), idles (`Game::idle_allowed`, the idle tree walk's test), effects
+(`Game::apply_magic_item`, the condition recheck, the aid preview), a quest's own list (its
+dialogue gate) and its objectives' targets (`Game::check_quest_targets`, the objective by
+its place among the quest's objectives, the target by its place in the record), and perks:
+the perk's own list (`chargen::requirements_met`, `requirement_line`) and its entry points'
+pages (`Game::perk_entry_conditions`, read by the entry points and the activation choices;
+a page the record leaves empty counts once a script gives it conditions) [hypothesis: that
+the game's own tests read a changed list, the plugin changing the list in place; #9201].
+The idle tree's grouping (which branch is a talking or weapon-out one, `FidgetKind::gates`,
+`talk_node`) still reads the record's lists: it sorts the tree, it does not test it
+[decision].
 
 **Catalogue fixes**: the wiki pages GetConditionFormOneFloat, SetConditionFormOneFloat and
 SetConditionFormOneForm carry the template name of the Int function (copied from a
@@ -79,10 +92,72 @@ numbers read INT_MIN, the additional numbers 0, the flags −1, the references n
 SetOnDamageCalcNumb 0 [observed: one.damage.*]; in an event a number not calculated
 reads INT_MIN and SetOnDamageCalcNumb 1 [hypothesis].
 
-The game keeps the hit (`One111State::damage_calc`) between
-`Game::one111_damage_calc_begin` and `one111_damage_calc_end`. **Follow-up (engine)**: the
-engine's damage calculation (`nvf_play::combat`) does not dispatch One111's `One:On…`
-events nor call these yet, so in play the getters read the outside values.
+The game keeps the hit (`One111State::damage_calc`) while an event runs
+(`Game::one111_damage_event`); a hit that a handler causes has values of its own, and the
+outer one's are back after it.
+
+### 2.1 The events of a hit (#9204)
+
+What the pages of the five functions say of the events, read by the maintainer in a local
+export of the GECK wiki on 2026-12-27 (issue #9204). The wiki has no page for the events
+themselves. The order below is that of the pages' lists of links [hypothesis]; the table's
+"ready" facts, which confirm parts of it, are [documented: GetOnDamageCalcNumb,
+SetOnDamageCalcNumb, GetOnDamageCalcFlag, GetOnDamageCalcRef,
+GetOnDamageCalcAdditionalNumb].
+
+| Event | Ready from here on | Number 9 |
+|---|---|---|
+| `One:OnPreDamageCalc` | location (2), VATS (7), shots in the VATS burst (8); flags 11-13 | - |
+| `One:OnCritChanceCalc` | the critical chance (additional 0), final after it; IsSneakAttack (flag 10) after it, IsCritical (flag 2) after it when the roll succeeds | the chance |
+| `One:OnCritDamageCalc` | the critical damage (additional 1), final after it | the critical damage |
+| `One:OnDamageCalcDTGet` | the DT (additional 2); TargetIsBlocking and TargetWeaponOut (flags 0, 1) after it | the DT |
+| `One:OnDamageCalcDTCalc` | the DR as a fraction (additional 3); DT and DR final after it; ArmorPenetrated (flag 31) after it | the DT |
+| `One:OnAfterArmorHitDamageCalc` | only for a hit with flag 31: the after-armour multiplier (additional 4) | - |
+| `One:OnDamageCalc` | the armour damage (6), always 0 with fatigue damage | - |
+| `One:OnDamageLimbCalc` | the limb damage and its multiplier (4, 5) | - |
+| `One:OnHitLimbExpl` | the explosion's limb (additional 5), inside it only | that limb's damage |
+
+Number 0 is the health damage, 1 the weapon's base damage, which is the base of the minimum
+damage and so of whether armour was penetrated, 3 the fatigue damage. Death, dismemberment,
+crippling and a broken weapon (flags 3-9) are set after all events, so no handler sees them
+[all documented].
+
+**In NVForever** (`fnv_combat::damage::HitSteps`, `nvf_play::combat::one111_damage`): the
+player's and the actors' shots and blows and the blasts raise the events as the hit is
+worked out. When no script listens for any of them, a hit is worked out as it was before; it
+only looks for a handler once. Not known, and chosen here [hypothesis; observer check
+9204-one111-damage-events]:
+
+- A handler's calling reference is the actor hit, and it is given no arguments.
+- Number 0 reads the damage as far as it is worked out: before the critical damage in the
+  first three events, before the armour in the two of the DT, after it in the next, and what
+  is to be dealt in `One:OnDamageCalc`. A change goes on from there. Number 1 reads the
+  damage without the ammunition's Damage Mod, which the armour floor is a share of here
+  (damage-armour.md §1); a change moves the floor only.
+- Setting number 9 changes the event's own value; 3, 4 and 6 the fatigue, limb and armour
+  damage. Setting 2, 5, 7 or 8 changes nothing. The armour damage is what the hit takes off
+  all the struck pieces together, and counts for the player only, whose armour alone wears.
+- `One:OnCritDamageCalc` runs for a critical only. A blast has no critical here, so it raises
+  neither critical event, and `One:OnDamageLimbCalc` is not raised for it either. A sneak
+  attack is a critical whatever the chance.
+- The DT of `One:OnDamageCalcDTGet` is the target's, before the ammunition and the perks;
+  that of `One:OnDamageCalcDTCalc` is with them.
+- The critical chance is in percent. The explosion's limb is the limb condition's actor value
+  (25-30). The after-armour multiplier reads 1: none is applied yet (§3.1, type 3).
+
+A block takes its part before `One:OnDamageCalc`, so that number 0 there is what is dealt;
+the difficulty's multiplier and the limits of `Game::hit` come after all the events
+[design]. A value below 0 counts as 0, and one that is no number is ignored [design].
+
+Not built: `One:OnCancelHit` and `One:OnHitApplyEnchantmentEffect` (the pages name them, not
+their place), what cancels a hit in `One:OnPreDamageCalc` and so flag 30, the shots of a VATS
+burst (number 8 reads INT_MIN), and flags 11 and 12: VATS' prediction raises no events here.
+
+**In co-op** the game whose combat works the hit out raises them: a player's own game for that
+player's shots, blows and blasts, the host for its actors'. The host takes a guest's hit as
+damage already worked out and raises none for it, and nor does a guest for a hit the host
+sends it [design]. So a mod that changes damage this way has to be loaded in each player's
+game, as the co-op load-order check asks anyway.
 
 ## 3. The weapons' additional stats
 
@@ -100,8 +175,27 @@ damage, 1 value, 2 min spread (replaces the weapon's), 3 after-armour damage, 4 
 | GetWeapAdditionalFlag | −1 [observed: one.weap.flag]; "There is not flags for now" [documented]. SetWeapAdditionalFlag has a See-also link but no page or catalogue entry |
 | GetCalculatedSpreadAlt `[type]` | the actor's spread with its equipped weapon: 1 the wobble, 2 the weapon's, 0 (default) both [documented]. The wobble by the Gun Spread Formula (New Vegas) terms `fnv_combat::spread::actor_spread` uses (unaimed, moving, standing, Strength and skill shortfalls, times 1 − fWobbleToSkillConversion × skill/100, at least fMinGunSpreadValue), from the game's settings, the motion the engine tells and the player's aiming; crippled arms and perks left out, and the full spread taken as the sum [hypothesis]. The weapon's part is its Min Spread, or vector 2 at its condition |
 
-**Follow-up (engine)**: `Game::one111_vector_at` gives a vector's value at a health; the
-engine's damage, value, spread, DT/DR and projectile speed do not read it yet.
+### 3.1 Where the engine reads the vectors (#9203)
+
+`Game::one111_weapon_stat(weapon, type, condition)` gives a weapon's vector at its condition
+(a created clone reads its base's), `None` when a script set none; with none the record's
+figures and the condition rules stand everywhere below. The vector's value is read as a
+**multiplier on the record's figure, in place of the condition's own effect on it**
+[hypothesis: the page's example pairs for damage, (0.9; 1) and (0.5; 0.2), read as a
+condition curve; observer check 9203-one111-weapon-vectors].
+
+| Type | Read by |
+|---|---|
+| 0 damage | every hit's inputs (`nvf_play::combat::one111_vectors::damage`): the player's shots and blows, the NPCs' shots and blows (not a creature's own blow, which has no weapon), VATS' damage estimate and pre-rolled outcome. The hit is dealt at whole condition and the multiplier is folded into the weapon's base damage multiplier (`split_beam_mult`), so `fnv_combat::damage::hit` is unchanged |
+| 1 value | the barter menu's prices and item figures (`menu::model::worth_with_vectors`; the trade takes the vectors when it opens, `Game::one111_vectors`), the Pip-Boy's VAL (`pipboy::items::vector_value_mult`: the Value times the vector, where without one it shows the Value), ShowOff's GetCalculatedItemValue. Attached mods add their full values as without a vector [hypothesis]. Weapons only |
+| 2 min spread | GetCalculatedSpreadAlt only (§3 above) |
+| 6 projectile speed | the player's and NPCs' shots as they leave (`one111_vectors::projectile_speed`, after a mod's Increase Projectile Speed); a value of 0 or less is not applied [design: it would stop the shot] |
+
+**Still open (engine)**: type 2 in the engine's own aim cone (`fnv_combat::spread`), and
+types 3 (after-armour damage), 4 (DT) and 5 (DR): the page names them, but not whose DT and
+DR (the target's, scaled, or the share the weapon ignores) nor where after-armour damage
+applies, so nothing reads them yet. The container menu's (not barter) item figures keep the
+condition formula, and the Pip-Boy's DAM figure does not read the damage vector.
 
 ## 4. Armour, ammunition and weapon fields
 
@@ -115,6 +209,20 @@ engine's damage, value, spread, DT/DR and projectile speed do not read it yet.
 | SetWeaponItemModValue2 `weapon slot value` | the slot's second value [documented]; read by GetWeaponItemModValue2 |
 | GetWeaponScopeEffectShader, SetWeaponScopeEffectShader | WEAP `EFSD` "Scope Effect" [documented: the Layer 1 schema]; the setter takes an EFSH [hypothesis: anything else refused] |
 
-**Follow-up (engine)**: the engine's combat reads the records' ammo effects and weapon mod
-effects (`fnv_combat::data`), not these session changes, and One111's new effect types
-(Mod DT, Ignore DR/DT …) are not applied.
+**In combat (#9205)**: combat takes a script's change to an ammunition effect's type,
+operation or value (SetAmmoEffectTraitNumericAlt, and JIP LN's SetAmmoEffectTraitNumeric)
+and to a weapon mod slot's effect, value A or value B (SetWeaponItemModEffectAlt,
+SetWeaponItemModValue2, JIP LN's SetWeaponItemModEffect and SetWeaponItemModValue), and
+the record's figures for everything a script left alone (`Game::ammo_effect_change`,
+`Game::weapon_mod_changes`, read by `nvf-play` `combat::session_effects`) [hypothesis: the
+setters change the form, which the original's combat reads; observer check
+9205-ammo-and-mod-effect-changes-in-combat]. Where: a shot's or blow's damage and fatigue,
+the shot's spread and crosshair, the wear a shot puts on the weapon, the player's fire and
+swing figures. A mod effect code is named by the schema's WeaponModEffect list (0–16)
+[documented: the Layer 1 schema]. The player's other weapon figures read without a game
+(`Combat::player_stats`: the zoom, the Pip-Boy and the wheel) and `combat::ammo_fatigue`
+still read the records.
+
+**Follow-up (engine)**: One111's new effect types (ammo effects 6–9, mod effects 17–26:
+Mod DT, Ignore DR/DT …) are not applied; combat leaves them out [hypothesis: what each code
+does is not written down here].

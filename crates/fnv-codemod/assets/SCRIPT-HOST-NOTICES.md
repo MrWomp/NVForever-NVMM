@@ -1,9 +1,14 @@
 # Bundled Script Host Notices
 
 NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
-0.1, 0.2, 0.3 and 0.3.1:
+0.1, 0.2, 0.3, 0.3.1, 0.4 and 0.4.1.
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
+
+The bundled `luau_host.wasm` is 2,989,338 bytes, SHA-256
+`4d29377a9647821a0be1838545652d885c4adf2f9f19ee564b403a9f401aa828`.
+The build records and link maps below describe earlier binaries. In the
+audit, "shipped guest" refers to the binary distributed at the time.
 
 Each guest package's `Cargo.lock` pins its exact dependency tree. This file
 records third-party notices for components in the locked host dependency
@@ -27,18 +32,64 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
-Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 in run
+The previous Linux CI host was the unified API 0.4 `luau_host.wasm` (serving
+API versions 0.1, 0.2, 0.3, 0.3.1 and 0.4), built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`, Rust 1.100.1
+`20ddd0171`, WASI SDK 34.0, `wasi-libc` `2e6fb9d8ee0c`, LLVM/Clang
+`23.1.0-wasi-sdk` `895aa2c896ad`, `--locked`, `incremental=0`, remapped
+`/nvf-src` and `/cargo-registry`) in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/52046334333>
+(2,910,441 bytes, SHA-256
+`434293b80ed9bff02f3df0012da6b89853c234d1235f35276bf22917b7159ca8`,
+superseding run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/51984773623>
+of 2,869,153 bytes, SHA-256
+`7264fba052c48a79711e3460a2c8ce23cdc195c75c832a2902f3f713fcb30ab3`, run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/50822322015>
+of 2,803,095 bytes, SHA-256
+`71f989f51379a9235a430764d4cf19987eb61d3636962c59d225dbd9c5b931ea`, run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/50262685289>
+of 2,803,079 bytes, SHA-256
+`38a70dc58fdf679a41e9d8e2988554e70a6e18d9de60b55c117a24db94b9e977`, and
+the `9fa5f24230d` bytes of 2,748,324 bytes, SHA-256
+`cc01b88845aa978bede199319957e0393f0b66d0e84ac9cef63b9d75ec7b75f1`).
+The linked-content audit below is historical.
+
+The previous Windows build of `luau_host.wasm` uses Rust 1.100.1, WASI SDK 34.0
+and the locked release build for `wasm32-wasip2`. It contains 2747172 bytes
+(SHA-256 `f7189f70879d902391a3e511209838bcc063ebb9ce6fcbf4c537c0671ac3a782`).
+
+The previous API 0.4 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`) for
+`wasm32-wasip2` with Rust 1.100.1 (`20ddd0171`) and WASI SDK 34.0 (`wasi-libc`
+`2e6fb9d8ee0c`, LLVM/Clang `23.1.0-wasi-sdk` `895aa2c896ad`) from the unchanged
+locked dependency graph (`--locked`, `incremental=0`, remapped repository
+`/nvf-src` and registry `/cargo-registry`), from `codemod-wasm` CI run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/50769357292>. It
+contains 2,748,340 bytes (SHA-256
+`092e9f95bd67cec1ec8946addad84ea08a2f098c8563c203b61ed87d3ee55323`).
+
+The prior API 0.4 `luau_host.wasm` baseline (synced in commit `9fa5f24230d`) was
+built on Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with
+Rust 1.100.1 and WASI SDK 34.0 from the unchanged locked dependency graph
+(`--locked`, `incremental=0`, remapped repository `/nvf-src` and registry
+`/cargo-registry`), verified green by `codemod-wasm` in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/50262433468>. It
+contains 2,748,324 bytes (SHA-256
+`cc01b88845aa978bede199319957e0393f0b66d0e84ac9cef63b9d75ec7b75f1`).
+
+The prior `main` API 0.3.1 `luau_host.wasm` baseline was built on Linux
+(`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and
+WASI SDK 34.0 in run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49536126511>
 (combining the API 0.3.1 world, acoustics, and rig extensions from #7509–#7511,
 the `pad-input` import from #8005, and the `coop-net` Luau bindings from
 #7620). It contains 2,556,895 bytes (SHA-256
-`a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The prior
-`main` baseline (`3a89aa1b509`,
-#7511, 2,510,188 bytes, SHA-256
-`c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was built on
-Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1
-and WASI SDK 34.0 in run
+`a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The
+earlier pre-#7620 `main` baseline (`3a89aa1b509`, #7511, 2,510,188 bytes,
+SHA-256 `c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was
+built on Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust
+1.100.1 and WASI SDK 34.0 in run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49506311024>,
 incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes
 from <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
@@ -46,7 +97,11 @@ and <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attemp
 and the API 0.3.1 world, acoustics, and rig extensions (prior #7620 Linux CI
 runs before the 0.3.1 merge:
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418> and
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>).
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>; prior
+pre-#7620 API 0.4 Linux CI run:
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49557999270>,
+2,700,556 bytes, SHA-256
+`b8e865de89913f5ad3cf8717b927b708ca0826473ef1f1c12bafe32bfdbe6a75`).
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.
 
@@ -446,12 +501,12 @@ The test fixture links no Luau or SDK C++/EH members.
 The documented SDK 34 rebuild environment identifies wasi-libc revision
 `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` and LLVM revision
 `895aa2c896ada719451be2e3673c83da8ddf1141`. The historical `5c8d3446`
-hosted run reproduced the checked-in bytes with pinned Rust 1.100.1
-and SDK 34.0 (see surviving hashes above); its evidence applies to
-those identical bytes. There is no observed run of the revised
-Luau-only recipe on this candidate or the eventual integrated head —
-prospective exact-head verification is still required and must be
-linked when that head exists. The pinned source texts are included
+hosted run reproduced the bytes checked in at that revision with
+pinned Rust 1.100.1 and SDK 34.0. Its evidence applies only to
+those bytes. Verifying the current guest requires a separate
+rebuild with the Luau-only recipe. Link the verification results
+for the exact revision that ships.
+The pinned source texts are included
 here to preserve the applicable copyright, license and exception
 language; inclusion alone does not assert that any particular component
 was linked or retained — retained components are marked above and in
@@ -513,8 +568,8 @@ the link-map verified associations section below.
 
 ## Link-map verified associations
 
-Production link maps bound to the byte-identical checked-in outputs
-(hashes at the top of this file) positively verify, for the shipped
+The production link maps document the following retained archive
+members and symbols for the earlier API 0.3 build of the
 Luau guest: retained `mlua-sys` native Luau members (62 of 63 extracted;
 `lgcdebug.o` extracted with no positive row); retained SDK C++/EH
 members (above); retained `libc.a` members including the Doug Lea
@@ -542,9 +597,9 @@ every retained byte is not asserted.
 
 Cargo lockfiles and target metadata identify resolved packages, including build
 and proc-macro dependencies; they do not by themselves establish the contents
-of the checked-in Wasm. The shipped host is stripped. The pinned CI byte-match
-jobs prove the checked-in `luau_host.wasm` and `scope_fixture.wasm` are
-locked-source rebuilds, and the link-map associations above bind the named
+of the checked-in Wasm. The pinned CI byte-match jobs verified locked-source
+rebuilds of the audited versions of `luau_host.wasm` and `scope_fixture.wasm`.
+The link maps for those builds bind the named
 retained archive members (including Luau, `dlmalloc`, musl math, `libunwind`,
 and `compiler_builtins`) to those exact bytes within the fat-LTO bounds stated
 above. Every package in `crates/fnv-codemod/luau-host/Cargo.lock` and every
