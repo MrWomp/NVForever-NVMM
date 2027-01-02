@@ -674,15 +674,17 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `frame-cap`: Frame rate limit
 
-- On the page: At most this many frames a second (Off: no limit of its own). A lower limit
-  keeps the computer cooler and quieter.
+- On the page: At most this many frames a second (Off: no limit of its own). Pick a preset
+  or type any number (15-1000, or 0 for Off).
 - In full: At most this many frames a second (Off: as many as the computer draws, or the
   display's refresh with vertical sync; with variable refresh the lower of this and its own
-  limit). It counts the frames shown: with frame generation the real frames are this divided
-  by the frames shown for each. With vertical sync a limit at or above the display's refresh
-  is left to vsync. A lower limit keeps the computer cooler and quieter.
-- Shown as a list since the menu overhaul; an older slider number in the INI still loads as
-  the nearest choice.
+  limit). Offers quick presets (Off, 30, 60, 90, 120, 144) and direct numeric input for any
+  exact integer limit from 15 to 1000 fps (or 0 / Off for unlimited). It counts the frames
+  shown: with frame generation the real frames are this divided by the frames shown for
+  each. With vertical sync a limit at or above the display's refresh is left to vsync. A
+  lower limit keeps the computer cooler and quieter.
+- Shown as a list since the menu overhaul, with direct numeric typing for custom caps; an
+  older slider number in the INI still loads as the nearest preset.
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
 ### `physics-rate`: Physics rate
