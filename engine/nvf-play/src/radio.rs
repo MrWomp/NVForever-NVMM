@@ -2065,7 +2065,9 @@ fn play(
         now,
     );
     let stopped = held && carried.is_none();
-    // A mod's source heard from inside it counts as the Pip-Boy does.
+    // A mod's source heard from inside it counts as the Pip-Boy does, and in the Esc menu
+    // too: the menu only pauses it. A loading screen that is no travel's lets the music go.
+    let source_gone = carried.is_none() && matches!(state.get(), PlayState::Loading);
     radio.pipboy_playing = pipboy_holds_music(
         tuned.map(|(s, _)| s),
         stopped,
@@ -2073,7 +2075,7 @@ fn play(
         radio.pipboy_line_at,
         now,
     ) || (inside_source
-        && !stopped
+        && !source_gone
         && radio_volume > 0.0
         && radio.mod_sources.iter().any(|s| {
             s.spec.listener_inside
