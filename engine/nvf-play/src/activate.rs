@@ -345,7 +345,7 @@ pub(crate) fn find_target(
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
+        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),cast_in:location.as_deref().map(|l| crate::script::Place { play: play.0, worldspace: l.world }),p2b_hooks:p2b_hooks.as_deref_mut()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -481,6 +481,8 @@ struct TargetPicker<'a,'w,'s>{
     bindings: Option<&'a crate::bindings::Bindings>,
     /// The place picks keep to ([`PickPlace::here`]).
     here:Option<crate::Location>,
+    /// Where a crosshair handler's ray is cast.
+    cast_in: Option<crate::script::Place>,
     p2b_hooks: Option<&'a mut crate::codemod_hooks::Phase2bEventQueue>,
 }
 impl TargetPicker<'_,'_,'_>{
@@ -850,7 +852,9 @@ impl TargetPicker<'_,'_,'_>{
             rt.game.senses.any_prompt_shown = None;
             // The events after the flag (see `publish` above).
             if let Some((now, preview)) = publish {
-                rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
+                // The handlers read and change the played world, and may cast rays in it.
+                let reach = crate::script::WorldReach::new(phys, self.cast_in);
+                crate::script::with_script_world(rt, sim, reach, |rt| rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref()));
             }
         }
     }

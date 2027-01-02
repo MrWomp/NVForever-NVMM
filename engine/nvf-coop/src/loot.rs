@@ -505,6 +505,17 @@ impl Guest {
         self.seen.iter().filter(|(_, s)| !s.closed).map(|(&r, _)| r)
     }
 
+    /// Whether `reference` is open here and follows the host: its contents came, and every
+    /// change of the copy is told.
+    pub fn follows(&self, reference: u32) -> bool {
+        self.seen.get(&reference).is_some_and(|s| !s.closed && !s.refused && s.host.is_some())
+    }
+
+    /// Whether the host refused the open of `reference` ([`Loot::Refused`]).
+    pub fn refused(&self, reference: u32) -> bool {
+        self.seen.get(&reference).is_some_and(|s| s.refused)
+    }
+
     /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
     pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
         self.seen.insert(reference, Seen { copy, ..Seen::default() });

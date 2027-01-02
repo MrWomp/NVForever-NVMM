@@ -383,6 +383,8 @@ mod shared_table_tests {
         ("vanity-camera-distance", "Gameplay"),
         ("camera-recoil", "Gameplay"),
         ("gore-shake", "Gameplay"),
+        ("head-bob-walk", "Gameplay"),
+        ("head-bob-sprint", "Gameplay"),
         ("real-terminals", "Gameplay"),
         ("advanced-movement", "Gameplay"),
         ("movement-weight", "Gameplay"),
@@ -391,6 +393,7 @@ mod shared_table_tests {
         ("advanced-recoil", "Gameplay"),
         ("sprint", "Gameplay"),
         ("sprint-ap-combat-only", "Gameplay"),
+        ("sprint-speed-scale", "Gameplay"),
         ("animation-smoothing", "Gameplay"),
         ("sound-cover", "Gameplay"),
         ("poker-tables", "Gameplay"),
@@ -464,6 +467,8 @@ mod shared_table_tests {
         ("dialogue-subtitles", "Gameplay"),
         ("general-subtitles", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
+        ("unarmed-zoom", "Gameplay"),
+        ("unarmed-zoom-amount", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
         ("sprint-mode", "Gameplay"),
         ("button-style", "Controller"),
@@ -489,6 +494,8 @@ mod shared_table_tests {
         ("subtitle-position", "Interface"),
         ("settings-view", "Interface"),
         ("location-load-screens", "Interface"),
+        ("loading-screen-fade", "Interface"),
+        ("loading-screen-brightness", "Interface"),
         ("head-tracking", "World"),
         ("foot-ik", "World"),
         // NPC diagonal movement (owner 2026-12-08, #6536).
@@ -559,6 +566,7 @@ mod shared_table_tests {
         ("cloud-shadows", "Graphics"),
         ("terrain-shadows", "Graphics"),
         ("light-shadows", "Graphics"),
+        ("light-shadows-interior-only", "Graphics"),
         ("bloom", "Graphics"),
         ("glow", "Graphics"),
         ("eye-adaptation", "Graphics"),
@@ -710,7 +718,7 @@ mod shared_table_tests {
         no-caps-added subtitle-names compass-pips-danger neutral-foes-compass sneak-label-standing no-xp-meter-combat \
         no-limb-indicator skip-death-cam skip-death-cam-attack help-is-console heartbeat-fade heartbeat-fade-seconds \
         terminal-fade terminal-fade-seconds containers-show-ammo descriptive-marker-added no-grenade-indicator \
-        grenade-indicator-harmless grenade-indicator-destructibles keep-acting-notes hide-completed-quests \
+        grenade-indicator-harmless grenade-indicator-destructibles keep-acting-notes show-line-speaker hide-completed-quests \
         hide-marker-reputation no-show-quest-location hide-trait-ranks hide-quest-item-figures single-item-figures \
         mark-other-ammo show-fame-infamy take-all-confirm take-all-confirm-min repair-all-confirm repair-all-threshold \
         take-all-stays hide-equipped-barter hide-equipped-containers title-case-categories no-right-click-drop \
@@ -979,11 +987,13 @@ mod shared_table_tests {
         assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain", "lip-sync", "head-tracking", "foot-ik", "sky-clock", "child-world-door-handoff", "deferred-present"]);
         assert_eq!(keys(&list, &l, COOP_TAB), ["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume", "coop-skip-scenes"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
-        // These registry rows cover the flashlight and the optional list setting.
-        let mut tweaks = vec!["[Flashlight]"];
+        // These registry rows cover sprint speed, the flashlight and the optional list setting.
+        let mut tweaks = vec!["[Movement and Jumping]", "sprint-speed-scale", "", "[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);
         tweaks.extend(["", "[Pip-Boy Items]", "menu-list-virtualization"]);
         assert_eq!(keys(&list, &l, "Tweaks"), tweaks);
+        assert_eq!(at("sprint-speed-scale"), "Tweaks > Gameplay > Movement and Jumping");
+        assert_eq!(needs("sprint-speed-scale").iter().map(|r| r.parent).collect::<Vec<_>>(), ["advanced-movement", "sprint"]);
         assert_eq!(at("flashlight-shadows"), "Tweaks > Quality of Life > Flashlight");
         assert!(needs("flashlight-shadows").is_empty(), "the rows apply at once, no main switch");
         assert!(needs("flashlight-beam-width").iter().any(|r| r.parent == "flashlight-type" && r.choices == ["Spot"]), "a point light has no cone");
@@ -992,6 +1002,9 @@ mod shared_table_tests {
         assert_eq!(at("upscaler"), "Display > Upscaling and Anti-Aliasing");
         assert_eq!(at("sky-clock"), "Debug", "[owner 2026-12-23, #9746]");
         assert_eq!(at("aim-down-sights"), "Controls > Combat");
+        assert_eq!(at("unarmed-zoom"), "Gameplay > Camera");
+        assert_eq!(at("unarmed-zoom-amount"), "Gameplay > Camera");
+        assert_eq!(needs("unarmed-zoom-amount"), vec![Rule { parent: "unarmed-zoom", choices: &[], why: "Needs Empty-hands zoom." }]);
         assert_eq!(at("field-of-view"), "Display > Screen");
         assert_eq!(at("dialogue-subtitles"), "Display > Interface");
         assert_eq!(at("grade"), "Graphics > Lighting and Effects");
@@ -1034,6 +1047,12 @@ mod shared_table_tests {
         assert_eq!(at("cloud-shadows"), "Graphics > Shadows", "after Longer sun shadows (#2670)");
         assert_eq!(at("terrain-shadows"), "Graphics > Shadows", "after Cloud shadows (#2671)");
         assert_eq!(at("light-shadows"), "Graphics > Shadows", "after Terrain shadows (light_shadows.rs)");
+        assert_eq!(at("light-shadows-interior-only"), "Graphics > Shadows", "right after ALCS (experimental)");
+        assert_eq!(after("light-shadows"), "light-shadows-interior-only", "right after ALCS (experimental)");
+        assert_eq!(
+            needs("light-shadows-interior-only"),
+            vec![Rule { parent: "light-shadows", choices: &["Performance", "Quality"], why: "Needs ALCS (experimental)." }]
+        );
         assert_eq!(at("sound-cover"), "Gameplay > Rules", "#2688");
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
@@ -1045,6 +1064,10 @@ mod shared_table_tests {
         assert_eq!(at("restart-prompt"), "Display > Interface", "#5091");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Rules", "#3845");
         assert_eq!(at("bed-lie-down"), "Gameplay > Rules", "#7423");
+        assert_eq!(at("head-bob-walk"), "Gameplay > Camera");
+        assert_eq!(at("head-bob-sprint"), "Gameplay > Camera");
+        assert_eq!(needs("head-bob-walk").iter().map(|r| r.parent).collect::<Vec<_>>(), ["advanced-movement", "camera-motion"]);
+        assert_eq!(needs("head-bob-sprint").iter().map(|r| r.parent).collect::<Vec<_>>(), ["advanced-movement", "camera-motion", "sprint"]);
         assert_eq!(at("real-terminals"), "NVF Features > Gameplay", "#10281, moved by the owner 2026-12-28 (#10519)");
         assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
         assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");
@@ -1176,7 +1199,7 @@ mod shared_table_tests {
             assert!(s.placement.subgroup.is_some() && s.placement.heading.is_some(), "{}: a group and a heading", s.placement.path());
             assert!(s.placement.closed_by_default());
         }
-        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 1, "the tweaks, flashlight rows and list virtualization");
+        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 2, "the tweaks, sprint speed, flashlight rows and list virtualization");
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         assert_eq!(at("tweak-no-xp-messages"), "Tweaks > HUD > Messages");
         assert_eq!(at("tweak-weightless-ammo"), "Tweaks > Cheats > Weight");
@@ -1430,8 +1453,8 @@ mod android_profile_tests {
         );
         assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain", "lip-sync", "head-tracking", "foot-ik", "sky-clock", "child-world-door-handoff", "deferred-present"]);
         assert_eq!(keys(&list, &l, COOP_TAB), ["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume", "coop-skip-scenes"]);
-        // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
-        let mut tweaks = vec!["[Flashlight]"];
+        // These registry rows cover sprint speed, the flashlight and the optional list setting.
+        let mut tweaks = vec!["[Movement and Jumping]", "sprint-speed-scale", "", "[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);
         tweaks.extend(["", "[Pip-Boy Items]", "menu-list-virtualization"]);
         assert_eq!(keys(&list, &l, "Tweaks"), tweaks);
@@ -1441,6 +1464,9 @@ mod android_profile_tests {
         assert_eq!(at("upscaler"), "Display > Upscaling and Anti-Aliasing");
         assert_eq!(at("sky-clock"), "Debug", "[owner 2026-12-23, #9746]");
         assert_eq!(at("aim-down-sights"), "Controls > Combat");
+        assert_eq!(at("unarmed-zoom"), "Gameplay > Camera");
+        assert_eq!(at("unarmed-zoom-amount"), "Gameplay > Camera");
+        assert_eq!(needs("unarmed-zoom-amount"), vec![Rule { parent: "unarmed-zoom", choices: &[], why: "Needs Empty-hands zoom." }]);
         assert_eq!(at("field-of-view"), "Display > Screen");
         assert_eq!(at("dialogue-subtitles"), "Display > Interface");
         assert_eq!(at("grade"), "Graphics > Lighting and Effects");
@@ -1546,7 +1572,7 @@ mod android_profile_tests {
             assert!(s.placement.subgroup.is_some() && s.placement.heading.is_some(), "{}: a group and a heading", s.placement.path());
             assert!(s.placement.closed_by_default());
         }
-        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 1, "the tweaks, flashlight rows and list virtualization");
+        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 2, "the tweaks, sprint speed, flashlight rows and list virtualization");
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         assert_eq!(at("tweak-no-xp-messages"), "Tweaks > HUD > Messages");
         assert_eq!(at("tweak-weightless-ammo"), "Tweaks > Cheats > Weight");

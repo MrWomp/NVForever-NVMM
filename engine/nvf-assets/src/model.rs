@@ -117,7 +117,8 @@ pub struct PreparedModel {
     /// read by `ModelCtx::particles` (a placed fire's flames).
     pub particles: bool,
     /// The first named point or spot light of the file, when a sequence of the rig
-    /// drives it (docs/spec-notes/model-lights.md): where it hangs in the rig, so that the
+    /// drives it or moves a node above it (docs/spec-notes/model-lights.md): where it
+    /// hangs in the rig, so that the
     /// light of a LIGH reference can follow its model (nvforever `lights.rs`).
     pub light: Option<ModelLight>,
     /// Standalone light intensity animation for a LIGH source using this model.
@@ -173,7 +174,7 @@ impl ModelLightDimmer {
     }
 }
 
-/// A light inside a model whose colour or dimmer a sequence drives. Lights are not
+/// A light inside a model whose colour, dimmer or place a sequence drives. Lights are not
 /// scene objects (not rig nodes); the light hangs from its parent node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelLight {
@@ -832,6 +833,14 @@ fn model_light(file: &NifFile, dec: &Decoded) -> Option<ModelLight> {
     })
 }
 
+/// Whether one of the `moved` nodes is the one holding a light (`parent`) or lies above
+/// it: the silo lift's lamps run along the shaft on `LightHelper`, two nodes over the
+/// light, and no track names the light itself (docs/spec-notes/model-lights.md §5).
+fn moves_light<'a>(nodes: &[ModelNode], parent: Option<&str>, mut moved: impl Iterator<Item = &'a str>) -> bool {
+    let Some(holder) = parent.and_then(|p| nodes.iter().position(|n| n.name.as_deref() == Some(p))) else { return false };
+    moved.any(|m| std::iter::successors(Some(holder), |&i| nodes[i].parent).any(|i| nodes[i].name.as_deref() == Some(m)))
+}
+
 /// `clip` when it can be played ([`Clip::check`]); a broken one is logged and dropped
 /// (once per model: prepared models are cached).
 /// The names of the groups a model's own idle and door logic plays, not a script
@@ -1144,6 +1153,13 @@ impl ModelCache {
         let path = fnv_vfs::normalize(path);
         self.map.insert(format!("{path}|actor-idle-{idle:08x}"), Some(Arc::new(model)));
         self.node_strings.insert((path, "prn".into()), Arc::new(parents));
+    }
+
+    /// Supply a prepared model without a game archive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_model(&mut self, path: &str, model: PreparedModel) {
+        self.map.insert(fnv_vfs::normalize(path), Some(Arc::new(model)));
     }
 
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
@@ -1841,6 +1857,16 @@ impl ReadyKey {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, false, false, &swaps);
         Self { key, path, swaps }
+    }
+
+    /// The model's normalised path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The key of the model at `path` drawn with this one's textures.
+    pub fn with_path(&self, path: &str) -> Self {
+        Self::new(path, self.swaps.clone())
     }
 }
 
@@ -2614,8 +2640,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         }
     }
     let scale_animated = |x: &SceneObject| clip_scales_node(&scale_keyed, &scale_posed, x.name.as_deref(), x.transform.scale, x.parent.is_none());
-    // The light a clip of the rig drives.
-    out.light = first_light.filter(|l| idle.iter().chain(groups.iter()).any(|c| c.lights.iter().any(|t| t.light == l.name)));
+    // The light a clip of the rig drives: its colour or dimmer, or a node it hangs below.
+    out.light = first_light.filter(|l| {
+        idle.iter().chain(groups.iter()).any(|c| c.lights.iter().any(|t| t.light == l.name) || moves_light(&out.nodes, l.parent.as_deref(), c.tracks.iter().map(|(n, _)| n.as_str())))
+    });
     // Rig nodes: the root first, then every object reachable from it.
     let jointed = file.blocks.iter().any(|b| b.type_name.ends_with("Constraint"));
     out.jointed = jointed;
@@ -2685,6 +2713,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     // Shapes without any property beside shaded ones: editor geometry (`Props::is_helper`).
     let shaded = shaded_model(&file, &dec);
     let mut editor_shapes: Vec<String> = Vec::new();
+    // Shapes stored with alpha 0 that the game does not draw (`Props::stored_unseen`).
+    let mut unseen_shapes: Vec<String> = Vec::new();
     let mut rejected = NumericRejections::default();
     // Shapes drawn with a window environment map, and how (nif.md §6 "Window glass and
     // environment maps").
@@ -2759,6 +2789,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             }
             continue;
         }
+        props.unseen = props.stored_unseen(&dec, path);
+        if props.unseen {
+            unseen_shapes.push(shape_name.clone());
+        }
         if let Some(set) = swap_of.get(&o.block) {
             if props.use_texture_set(set) > 0 {
                 swapped.push(format!("{shape_name} → {}", props.textures.first().map_or("-", String::as_str)));
@@ -2809,7 +2843,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         }
         // Not on object LOD, which nvforever's lod.rs pushes back with a bias of its own
         // (and whose large blocks would only cost time here).
-        if !props.no_authored {
+        if !props.no_authored && !props.unseen {
             let planar = plane_triangles(&mesh, t);
             let repeated = planar.iter().filter(|tri| earlier_triangles.overlaps(tri)).count();
             if repeated > 0 && draw_over_earlier(&mut material) {
@@ -2923,6 +2957,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     }
     if !editor_shapes.is_empty() {
         info!("{path}: {} editor shape(s) without any property left out: {}", editor_shapes.len(), editor_shapes.join(", "));
+    }
+    if !unseen_shapes.is_empty() {
+        info!("{path}: {} lit shape(s) stored with alpha 0 and no alpha property, not drawn: {}", unseen_shapes.len(), unseen_shapes.join(", "));
     }
     if !env_shapes.is_empty() {
         info!("{path}: {} shape(s) with a window environment map ({env_how}): {}", env_shapes.len(), env_shapes.join(", "));
@@ -3331,6 +3368,19 @@ mod tests {
         assert_eq!(attach_light(&nested).map(|t| t.translation.z), Some(15.0));
         assert_eq!(attach_light(&[node("AttachLightBeam", None, 1.0)]), None);
         assert_eq!(attach_light(&[]), None);
+    }
+
+    /// #11392, a made-up model shaped as the silo lift's lamps are.
+    #[test]
+    fn a_light_follows_a_sequence_that_moves_a_node_above_it() {
+        let node = |name: &str, parent| ModelNode { name: Some(name.into()), parent, local: Affine3A::IDENTITY, billboard: None, addon: None, damage_stages: None };
+        let nodes = [node("Accum", None), node("Helper", Some(0)), node("Lamp", Some(1)), node("Marker", Some(2)), node("Cable", Some(0))];
+        let moved = |names: &[&str]| moves_light(&nodes, Some("Lamp"), names.iter().copied());
+        assert!(moved(&["Helper"]) && moved(&["Lamp"]) && moved(&["Cable", "Accum"]));
+        // A node beside or below the lamp does not carry it.
+        assert!(!moved(&["Cable", "Marker"]) && !moved(&[]));
+        assert!(!moves_light(&nodes, None, ["Helper"].into_iter()));
+        assert!(!moves_light(&nodes, Some("Elsewhere"), ["Helper"].into_iter()));
     }
 
     #[test]

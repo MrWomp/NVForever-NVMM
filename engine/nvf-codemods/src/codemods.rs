@@ -1226,6 +1226,12 @@ impl Session {
                 let cache = launch.compile_cache_trust();
                 match Host::new(cache, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
+                        host.set_vfs_config_host(Arc::new(
+                            fnv_codemod::vfs_config::LayeredVfsConfigHost::new(Arc::clone(
+                                &launch.vfs,
+                            )),
+                        ))
+                        .expect("fresh code-mod host has no guests");
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
                                 .expect("fresh code-mod host has no guests");

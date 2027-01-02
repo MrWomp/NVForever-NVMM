@@ -5,7 +5,7 @@ use crate::game::Game;
 use fnv_sim::FormId;
 
 /// One leveled list as the functions see it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LevList {
     pub chance_none: u8,
     pub flags: u8,

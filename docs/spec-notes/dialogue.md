@@ -835,6 +835,55 @@ Pointer for the AI package work: the owner states that an actor's package is cho
 same way, the first eligible one from the top of its list [owner statement 2026-10-10];
 `Game::select_package` already does that (scripts.md §7.5).
 
+### 4.1 Lines said for somebody else
+
+Some lines are said to the player by one actor for another: the line's fixed speaker (ANAM) is
+somebody else, and the line's own `GetIsID <actor> == 1` lets the actor say it. Old World Blues
+holds the whole talk with the Think Tank that way: it is a conversation with Dr. Klein, and the
+other four take part through him.
+
+**Counts** [observed: the records, `fnvtool dialogue said-for` (§8) on 2027-01-01; Dr. Klein's
+own lines and the cell's name are not in its output and come from a separate read of the same
+records], topic lines of the retail FalloutNV.esm, Dead Money, Honest Hearts, Old World Blues,
+Lonesome Road and Gun Runners' Arsenal:
+
+- Quest NVDLC03DialogueKlein: 140 lines (171 responses) are said through Klein for another: 49
+  for Dr. O, 40 for Dala, 27 for Borous, 24 for Dr. 8. 221 are his own. Each of the five has
+  one reference, enabled at the start, all in the cell NVDLC03ThinkTank.
+- 1,205 topic lines in all have the shape. In 142 of them the fixed speaker has a reference in the
+  actor's cell, enabled at the start, and another name: the 140, and INFOs 0x001584C6 and
+  0x001584C7 in the Ultra-Luxe, where a bartender says two lines of the food supplier's.
+- The rest have nobody beside the actor (end slides, intercoms, logs), a fixed speaker of the
+  same name (soldiers, guards and children who share lines), or one who is disabled at the
+  start (Dead Money's Dog and God: 210 lines).
+
+**The original** shows Dr. Klein's name and keeps the view on him through the others' lines,
+while the member's own recording plays [observed: the retail game with Old World Blues, in the
+Think Tank's first talk, from pictures of the running game; the two Ultra-Luxe lines were not
+looked at, hypothesis that it does the same there]. NVForever does the same by default.
+
+**The tweak Show Who Is Speaking** (`Tweaks::show_line_speaker`, off by default;
+`crate::line_speaker`) shows the one whose line it is instead. Everything here is [design]:
+
+- *Who*: the line's fixed speaker, when the line's own GetIsID names the actor and not the
+  fixed speaker, and there is exactly one reference of the fixed speaker in the actor's cell
+  that is enabled, alive and goes by another name. Otherwise the actor, as in the original. So
+  Dog and God would count once both stood there; nobody is guessed between two.
+- *What follows*: the name in the menu and the subtitle, the turn of the view, the close-up and
+  its free camera, where the voice comes from and whose mouth moves, and the speaker's idle of
+  the response. If that one is already saying something else, the sound stays with the actor.
+- *From one speaker to the next* the close-up's field of view goes over in the 0.4 s the view
+  turns in (`DialogueZoom::go_over`). Followed slowly, as one speaker's distance is, it showed
+  Klein, close by, through the narrow view of Dala across the room for about 2 s [observed in
+  NVForever, 2027-01-01].
+- *What does not*: the conversation itself. Conditions, result scripts, Say Once, the trace
+  events and who may end the talk go by the actor, so the switch changes no quest and is safe
+  to turn in the middle of a line. Nothing is saved.
+- *The choices* stay with whoever spoke last: they answer that one.
+- *Not covered*: a co-op player who listens in still sees the actor; through a talking
+  activator the activator stays; the talk gestures between lines and the turn of the body are
+  the actor's and the renderer's as before.
+
 ## 5. Conversations (`crate::dialogue`)
 
 State: `Game::dialogue` (`Conversation`: the actor, the line being said with the
@@ -1717,6 +1766,14 @@ lines are tried: `form`, `plugin`, `definitions`, `topic`, `position`, `quest`,
 `choices`, `link_from`, `follow_ups`, `add_topics`, `challenge`, `previous`
 (`"absent"`, null or a FormID). `--speaker` takes an actor base or a placed reference
 and selects lines whose fixed speaker it is.
+
+**`dialogue said-for` → `fnv.dialogue.said-for/1`** (§4.1): `load_order`; `lines`, the topic
+lines an actor says for somebody else, each once; `lines_shown_as_the_fixed_speakers`, those
+the tweak Show Who Is Speaking changes as the plugins place everybody; `groups`, by quest, fixed speaker and
+actor: `quest`, `fixed_speaker`, `said_by`, `lines`, `responses`, `fixed_speaker_beside` (its
+references in a cell the actor is placed in), `of_them_initially_enabled`, `same_name`,
+`shown_as_speaking`. A group's names are those a fresh game at level 1 shows. A line that names
+several actors is in the group of each. No text.
 
 **`dialogue talk --actions <file> [--text]`: `fnv.dialogue.actions/1` →
 `fnv.dialogue.trace/1`.** The input has the fields of `fnv.script.actions/1`

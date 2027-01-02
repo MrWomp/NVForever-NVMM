@@ -278,7 +278,7 @@ pub fn failing_mods(source: Option<Res<crate::codemod_hooks::FailingMods>>, mut 
 /// A note given to the player (picked up, taken, added by a script or a terminal) is
 /// named in the corner, with the default icon (`fnv_game::Game::file_note`, issue #1163).
 /// One given behind a menu waits for it to close ([`held`]).
-fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>) {
+fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>, mut sim: Option<ResMut<crate::sim::SimState>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
         corner.take_announced();
         return;
@@ -293,9 +293,12 @@ fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corn
         corner.push(Note::from(text));
     }
     // ShowOff's and ITR's corner-message handlers (#9041): they run now, in the frame the
-    // line was queued (#9310).
+    // line was queued (#9310), in the played world.
     for (text, icon, seconds) in corner.take_announced() {
-        rt.game.notify_corner_message(&text, &icon, seconds);
+        match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.notify_corner_message(&text, &icon, seconds)),
+            None => rt.game.notify_corner_message(&text, &icon, seconds),
+        }
     }
     let total = corner.total();
     if rt.game.events.is_empty() && (rt.game.hud.corner_queue != total || !rt.game.hud.corner_queue_synced) {
@@ -643,6 +646,28 @@ mod tests {
             fnv_script::vm::XVal::Num(x) => x,
             other => panic!("expected number, got {other:?}"),
         }
+    }
+
+    /// The handlers read the played world, not the stand-in the runtime holds between turns.
+    #[test]
+    fn a_corner_messages_handler_reads_the_played_world() {
+        let mut app = corner_test_app();
+        let (forms, refs) = {
+            let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let handler = r#"SetEventHandler "ITR:OnCornerMessage" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}
+PrintC "%g" (PlayerREF.GetPos X)
+End)"#;
+            game.run_source(handler, fnv_game::game::RunCtx::default()).unwrap();
+            (game.world.forms, game.world.placed)
+        };
+        let mut world = fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default());
+        world.get(fnv_sim::FormId::PLAYER_REF).unwrap().pos[0] = 25.0;
+        app.insert_resource(crate::sim::SimState { forms, refs, world });
+        assert!(app.world_mut().resource_mut::<CornerMessages>().push(note("Test line", Some(3.0))));
+        app.update();
+        let script = app.world().resource::<crate::script::ScriptState>();
+        assert_eq!(script.rt.as_ref().unwrap().game.console_out, ["25"]);
     }
 
     fn corner_test_app() -> App {

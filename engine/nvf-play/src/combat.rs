@@ -458,8 +458,9 @@ impl PlayerRecoil {
 }
 
 /// The co-op blocks the host's combat knows of (docs/design/combat-ai.md §14.3): each guest's
-/// stand-in actor blocks as the host's NPCs do, with a guard it faces, so the host's NPCs'
-/// melee blows on it are reduced as they are on the host's own player.
+/// stand-in actor blocks as the host's NPCs do, with a guard it faces, so the melee blows
+/// of the host's NPCs and of the host's own player on it are reduced as they are on the
+/// host's own player.
 #[derive(Debug, Clone, Default)]
 pub struct CoopGuards {
     /// Each guest stand-in holding a block now, and the way it faces (horizontal, game space).
@@ -2173,6 +2174,7 @@ impl Combat {
             info!("combat: fGrenadeRestitution {restitution} is no share of a speed: read as {grenade_restitution}");
         }
         let grenade_friction = forms.setting(live_settings::GRENADE_FRICTION).unwrap_or(CombatTuning::default().grenade_friction);
+        let dt_floor = CombatTuning::floor_of(&forms);
         let fists = forms.by_edid("Fists");
         Combat {
             forms,
@@ -2180,6 +2182,7 @@ impl Combat {
             settings_at: None,
             settings_revision: 0,
             tuning: CombatTuning {
+                dt_floor,
                 grenade_restitution,
                 grenade_friction,
                 ..CombatTuning::default()
@@ -2352,6 +2355,29 @@ impl Combat {
         c.weapon = Some(weapon);
         c.equipped = Some(Some(weapon));
         c.melee = false;
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_unarmed(fists: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(fists, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.fists = Some(fists);
+        c.weapon = Some(fists);
+        c.equipped = Some(None);
+        c.melee = true;
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_melee(weapon: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = true;
         c
     }
 }
@@ -2641,6 +2667,14 @@ impl Combat {
     /// The weapon the player fights with now: the equipped one, else the Fists.
     pub fn player_weapon(&self) -> Option<FormId> {
         self.weapon
+    }
+
+    /// Whether the player currently has a weapon equipped (false when unarmed / bare fists).
+    pub fn has_equipped_weapon(&self) -> bool {
+        match self.equipped {
+            Some(equipped) => equipped.is_some(),
+            None => self.weapon.is_some() && self.weapon != self.fists,
+        }
     }
 
     /// Whether the equipped weapon's firing cycle will accept a fresh trigger pull.
@@ -3334,6 +3368,8 @@ impl Plugin for CombatPlugin {
             // dropped, so nobody could kill an NPC the host was talking to. Its death ends
             // the conversation (`fnv_game::Game::update_dialogue`). Without co-op no
             // [`RemoteHit`] is ever written, so this does nothing [design].
+            .init_resource::<HeldHits>()
+            .add_systems(Update, hold_remote_hits.in_set(CombatSteps).run_if(not(remote_hits_land)))
             .add_systems(Update, remote_impacts.in_set(CombatSteps).after(fly).after(fly_remote).before(remote_hits).run_if(remote_hits_land))
             .add_systems(Update, remote_hits.in_set(CombatSteps).after(fly).after(fly_remote).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
             .add_systems(Update, apply_codemod_melee_strikes.in_set(CombatSteps).after(fly).after(fly_remote).after(remote_hits).before(crate::dismember::resolve).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(crate::codemod_hooks::host_active_or_ending).run_if(resource_exists::<Combat>))
@@ -3543,12 +3579,8 @@ fn scribe_counter(script: Option<&mut ScriptState>, sim: &mut SimState) -> Optio
 fn knock_down(script: Option<&mut ScriptState>, sim: &mut SimState, by: FormId, target: FormId, dir: V3, why: &str) -> bool {
     let shove = [dir[0] * BLAST_KNOCKDOWN_SPEED, dir[1] * BLAST_KNOCKDOWN_SPEED, BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
     let down = script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| {
-        if rt.game.is_coop_actor(by) {
-            // The host needs the live base and flags for a guest's hit on a spawned actor.
-            with_world(rt, sim, |rt| rt.game.knock_down(target, Some(by), shove))
-        } else {
-            rt.game.knock_down(target, Some(by), shove)
-        }
+        // Only the live world holds an actor a script made, with its base and its flags (#11279).
+        with_world(rt, sim, |rt| rt.game.knock_down(target, Some(by), shove))
     });
     if down {
         info!("combat: {why} knocks {target} down");
@@ -6878,20 +6910,58 @@ fn remote_hits_land(state: Res<State<PlayState>>, hold: Option<Res<crate::coop_h
     matches!(state.get(), PlayState::Playing | PlayState::Dialogue) || crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default())
 }
 
-type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>, Option<ResMut<'w, ActorParts>>, MessageWriter<'w, WeaponBroken>);
+/// Hits from another game that came while every player was in a menu ([`hold_remote_hits`]).
+#[derive(Resource, Default)]
+struct HeldHits(Vec<RemoteHit>);
+
+/// The most [`HeldHits`] keeps [design: a pause takes what was already under way, no more].
+const HELD_HITS_MAX: usize = 64;
+
+/// While [`remote_hits`] does not run: a hit that comes as every player is in a menu waits
+/// for the world to run again (#11281). Nothing waits over a loading screen or past the
+/// end of the lobby [design].
+fn hold_remote_hits(mut remote: ResMut<Messages<RemoteHit>>, mut held: ResMut<HeldHits>, state: Res<State<PlayState>>, hold: Option<Res<crate::coop_hold::CoopHold>>) {
+    let waits = *state.get() == PlayState::Menu && hold.is_some_and(|h| h.active);
+    if !waits {
+        held.0.clear();
+    }
+    if remote.is_empty() {
+        return;
+    }
+    // Taken out of the queue, so that `remote_hits` does not meet them a second time there.
+    for hit in remote.drain().filter(|_| waits) {
+        if held.0.len() < HELD_HITS_MAX {
+            info!("combat: {}'s hit (another game's) on {} waits: every player is in a menu", hit.by, hit.hit.target);
+            held.0.push(hit);
+        }
+    }
+}
+
+type RemoteHitContext<'w> = (Option<ResMut<'w, Combat>>, Option<ResMut<'w, PhysState>>, MessageWriter<'w, ActorPush>, Guard<'w>, Option<ResMut<'w, ActorParts>>, MessageWriter<'w, WeaponBroken>, Option<ResMut<'w, HeldHits>>, Option<Res<'w, crate::coop_hold::CoopHold>>);
 
 /// Hits from another game ([`RemoteHit`]: a co-op guest's on this host's actors), applied
 /// as this game's own are. Only co-op writes a [`RemoteHit`].
 fn remote_hits(
-    mut remote: MessageReader<RemoteHit>,
+    mut remote: ResMut<Messages<RemoteHit>>,
     mut sim: ResMut<SimState>,
     mut stats: ResMut<CombatStats>,
     mut script: Option<ResMut<ScriptState>>,
     mut feedback: ResMut<HitFeedback>,
     mut messages: MessageWriter<ActorHit>,
-    (mut combat, mut phys, mut pushes, guard, mut parts, mut broken): RemoteHitContext,
+    (mut combat, mut phys, mut pushes, guard, mut parts, mut broken, held, hold): RemoteHitContext,
 ) {
-    for RemoteHit { by, mut hit, from_guest } in remote.read().copied() {
+    if held.as_ref().is_none_or(|h| h.0.is_empty()) && remote.is_empty() {
+        return;
+    }
+    // Taken out of the queue: one that has landed must not be there for [`hold_remote_hits`]
+    // when a pause begins a frame later, or it lands again.
+    let taken: Vec<RemoteHit> = remote.drain().collect();
+    // Those that waited first ([`hold_remote_hits`]); none once the lobby is gone.
+    let mut waited = held.filter(|h| !h.0.is_empty()).map(|mut h| std::mem::take(&mut h.0)).unwrap_or_default();
+    if !hold.is_some_and(|h| h.active) {
+        waited.clear();
+    }
+    for RemoteHit { by, mut hit, from_guest } in waited.into_iter().chain(taken) {
         // A guest's hit on the weapon an NPC holds: this world's weapon takes it, as a shot of
         // this game's own does (#11002).
         if hit.location == WEAPON_LOCATION {
@@ -7047,8 +7117,8 @@ fn remote_hits(
         let mut through = 0.0;
         let mut guard_broken = false;
         // A hit on this player in the host's world, dealt against an actor that wears
-        // nothing there: this player's armour takes its part here, a shot or a blow in the
-        // order of `damage::hit`, a blast in that of `damage::blast_hit`.
+        // nothing there: this player's armour takes its part here, a shot, a blow or a blast
+        // in the order of `damage::hit` and `damage::blast_hit`.
         if let (FormId::PLAYER_REF, Some(c)) = (hit.target, combat.as_deref()) {
             // Of the place struck where DT and DR are localized, as a hit of this game's own.
             let zone = relayed_zone(&hit);
@@ -7064,15 +7134,10 @@ fn remote_hits(
                 dealt = through * mult;
             } else {
                 let dr = dr.clamp(0.0, c.rules.max_armor_rating);
+                // DR first, then DT, and DR does not cut the floor.
                 let mitigate = |damage: f32| {
-                    if hit.more.blast.is_some() {
-                        // As `damage::blast_hit`: DT first, and DR cuts the floor too [design].
-                        (damage - dt).max(damage * c.tuning.dt_floor) * (1.0 - dr / 100.0)
-                    } else {
-                        // As `damage::hit`: DR first, then DT, and DR does not cut the floor.
-                        let (left, floor) = damage::dr_then_dt(damage, damage, dt, dr, c.tuning.dt_floor);
-                        left.max(floor)
-                    }
+                    let (left, floor) = damage::dr_then_dt(damage, damage, dt, dr, c.tuning.dt_floor);
+                    left.max(floor)
                 };
                 dealt = mitigate(hit.dealt);
                 through = mitigate(hit.dealt / mult);
@@ -7392,7 +7457,7 @@ fn blast_knockdown(
     // The rules lay it down (unconscious.md §5); refused for actors flagged
     // No Knockdowns and for the player seated or talking.
     let shove = [push[0] * BLAST_KNOCKDOWN_SPEED, push[1] * BLAST_KNOCKDOWN_SPEED, push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
-    if !script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, by, shove)) {
+    if !script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, sim, |rt| rt.game.knock_down(target, by, shove))) {
         return BlastFall::Refused;
     }
     stats.knockdowns += 1;
@@ -8296,7 +8361,7 @@ fn melee(
     // Both legs crippled: no directional power attacks outside VATS mode (crippled-limbs.md
     // §4): the swing takes the standing one.
     let (forward, right) = if limbs.both_legs() { (0.0, 0.0) } else { (intent.forward, intent.right) };
-    // The weapon's power attack override plays for the standing power attack.
+    // The weapon's power attack override plays for the forward power attack.
     // Holding Block suppresses starting a melee/unarmed swing unless Power Attack From a
     // Block is enabled (`instant_power`, docs/design/tweaks.md; #3753).
     let blocking = control.aiming && !vats_tap;
@@ -8671,7 +8736,7 @@ fn melee(
                 location: bp.as_ref().map_or(0, BodyPart::location),
                 vats: vats_mark.is_some(),
                 sneak_attack: a.sneaking,
-                blocking: c.guarding.contains_key(&target),
+                blocking: c.guarding.contains_key(&target) || c.coop_guards.guests.contains_key(&target),
                 ..one111_damage::About::on(target)
             };
             let mut events = one111_damage::Events::of(script.as_deref(), about);
@@ -8689,9 +8754,15 @@ fn melee(
             // power attack breaks through and staggers it (combat-rules.md §12).
             let mut guard_broken = false;
             let mut blocked = false;
-            if c.guarding.get(&target).is_some_and(|f| damage::from_front(*f, player.look_dir())) {
+            // Another player's stand-in blocks by the same rule (co-op host).
+            let met = if c.coop_guards.guests.contains_key(&target) {
+                c.coop_guards.meet(&c.tuning, target, player.look_dir(), d.dealt, power.is_some(), c.time)
+            } else {
+                c.guarding.get(&target).filter(|f| damage::from_front(**f, player.look_dir())).map(|_| damage::against_block(&c.tuning, d.dealt, power.is_some()))
+            };
+            if let Some((left, broken)) = met {
                 let before = d.dealt;
-                (d.dealt, guard_broken) = damage::against_block(&c.tuning, before, power.is_some());
+                (d.dealt, guard_broken) = (left, broken);
                 if guard_broken {
                     stats.blocks_broken += 1;
                     info!("combat: the player's power attack breaks {target}'s block ({before:.1}, all dealt)");
@@ -14361,6 +14432,140 @@ mod tests {
                 assert!(!tap_until_recoil(&mut app), "{guard:?}");
                 assert_eq!(app.world().resource::<CombatStats>().melee_hits, 1);
                 assert_eq!(app.world().resource::<WeaponAnim>().recoils, 0);
+            }
+        }
+
+        /// Co-op: the target is a guest's stand-in with friendly fire on, its torso in the way
+        /// of the blow, holding a guard that faces `guard`.
+        fn guest_app(guard: Option<[f32; 2]>) -> App {
+            const BODY: FormId = FormId(0x0000_9120);
+            let mut app = make_app(false, false);
+            app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET_REF, "Guest".into());
+            let volume = crate::hitvol::volume_for([-15.0, 55.0, 0.0], [15.0, 95.0, 100.0], false);
+            let torso = fnv_phys::PartCapsule { part: 0, a: [0.0, 75.0, 15.0], b: [0.0, 75.0, 85.0], radius: 15.0 };
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            phys.world.set_actor_parts(TARGET_REF.0, volume, &[torso]);
+            phys.world.update_queries();
+            app.world_mut().resource_mut::<ActorParts>().by_ref.insert(TARGET_REF.0, crate::hitvol::PosedParts { data: BODY, segments: Vec::new(), weapon: None });
+            let part = BodyPart { part_type: Some("Torso".into()), actor_value: Some("EnduranceCondition".into()), damage_mult: 1.0, health_percent: 50, ..Default::default() };
+            let mut c = app.world_mut().resource_mut::<Combat>();
+            c.forms.body_parts.insert(BODY, fnv_combat::data::BodyPartData { edid: None, model: None, parts: vec![part], ragdoll: None });
+            c.forms.weapons.get_mut(&FISTS).unwrap().limb_dmg_mult = 1.0;
+            c.coop_guards.guests.extend(guard.map(|g| (TARGET_REF, g)));
+            app
+        }
+
+        /// The hits on the guest since the last look, for its own game.
+        fn sent(app: &mut App) -> Vec<RelayedHit> {
+            app.world_mut().resource_mut::<CombatStats>().coop_hits.drain(..).map(|(_, h)| h).collect()
+        }
+
+        /// Co-op: the host's own blow on a guest who holds a block is stopped as an NPC's is,
+        /// its limb damage too, and counts for the other players' copies of that block.
+        #[test]
+        fn a_guests_block_stops_the_host_players_own_blow_once() {
+            let mut open = guest_app(None);
+            assert!(!tap_until_recoil(&mut open));
+            let [whole] = sent(&mut open)[..] else { panic!("one hit") };
+            assert!(whole.dealt > 0.0 && !whole.power);
+
+            let mut app = guest_app(Some([0.0, -1.0]));
+            assert!(tap_until_recoil(&mut app), "the host's player recoils");
+            let [hit] = sent(&mut app)[..] else { panic!("one hit") };
+            let c = app.world().resource::<Combat>();
+            let left = damage::against_block(&c.tuning, whole.dealt, false).0;
+            assert!(left < whole.dealt && (hit.dealt - left).abs() < 1e-4, "{} of {}", hit.dealt, whole.dealt);
+            let (all, kept) = (whole.limb.expect("a limb").damage, hit.limb.expect("a limb").damage);
+            assert!((kept / all - f64::from(left / whole.dealt)).abs() < 1e-4, "{kept} of {all}");
+            assert_eq!(c.coop_guards.blocked, [TARGET_REF]);
+            assert_eq!(c.blocked_blows, [BlockedBlow { attacker: FormId::PLAYER_REF, blocker: TARGET_REF, damage: whole.dealt, dealt: hit.dealt }]);
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.blows_blocked, stats.blocks_broken), (1, 0));
+
+            // From behind the guard the whole blow lands.
+            let mut app = guest_app(Some([0.0, 1.0]));
+            assert!(!tap_until_recoil(&mut app));
+            assert_eq!(sent(&mut app)[0].dealt, whole.dealt);
+            assert!(app.world().resource::<Combat>().coop_guards.blocked.is_empty());
+        }
+
+        /// Co-op: the host's power attack opens a guest's guard, which stays open for a while.
+        #[test]
+        fn the_host_players_power_attack_opens_a_guests_guard() {
+            let mut app = guest_app(Some([0.0, -1.0]));
+            use_key(&mut app, true);
+            let mut hits = Vec::new();
+            for _ in 0..40 {
+                step(&mut app, 0.05);
+                hits = sent(&mut app);
+                if !hits.is_empty() {
+                    break;
+                }
+            }
+            use_key(&mut app, false);
+            assert_eq!(hits.len(), 1);
+            let c = app.world().resource::<Combat>();
+            assert!(!c.player_recoiling() && c.coop_guards.blocked.is_empty());
+            let until = c.coop_guards.down_until[&TARGET_REF];
+            assert!((until - c.time - c.tuning.guard_break).abs() < 1e-4);
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.power_attacks, stats.blocks_broken, stats.blows_blocked), (1, 1, 0));
+
+            // An ordinary blow meets no guard until then, and the guard again after it.
+            for (down, blocked) in [(f32::MAX, false), (0.0, true)] {
+                let mut app = guest_app(Some([0.0, -1.0]));
+                app.world_mut().resource_mut::<Combat>().coop_guards.down_until.insert(TARGET_REF, down);
+                assert_eq!(tap_until_recoil(&mut app), blocked);
+                assert_eq!(app.world().resource::<CombatStats>().blows_blocked, u32::from(blocked));
+            }
+        }
+
+        /// Co-op: with friendly fire off the swing passes the guest, so its guard takes nothing.
+        #[test]
+        fn a_guests_guard_takes_nothing_with_friendly_fire_off() {
+            let mut app = guest_app(Some([0.0, -1.0]));
+            app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_no_friendly_fire = true;
+            assert!(!tap_until_recoil(&mut app));
+            assert!(sent(&mut app).is_empty());
+            let c = app.world().resource::<Combat>();
+            assert!(c.coop_guards.blocked.is_empty() && c.blocked_blows.is_empty());
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.swings, stats.melee_hits, stats.blows_blocked), (1, 0, 0));
+        }
+
+        /// Co-op: a blade held against a guest goes over as whole blows; its guard takes its
+        /// share of each, and the host's player does not recoil.
+        #[test]
+        fn a_guests_guard_takes_its_share_of_each_blow_of_a_held_blade() {
+            let held = |guard: Option<[f32; 2]>| {
+                let mut app = guest_app(guard);
+                let mut c = app.world_mut().resource_mut::<Combat>();
+                let blade = c.forms.weapons.get_mut(&FISTS).unwrap();
+                // Its clips play at their own speed.
+                (blade.automatic, blade.anim_mult, blade.attack_mult) = (true, 1.0, 1.0);
+                use_key(&mut app, true);
+                step(&mut app, 0.05);
+                // The body's clip: struck at 0.2 s, held round its loop until 1 s.
+                let mut anim = app.world_mut().resource_mut::<WeaponAnim>();
+                anim.timed = anim.swing.clone();
+                (anim.timing.attack_len, anim.timing.hit_time) = (Some(1.5), Some(0.2));
+                (anim.timing.spin_up, anim.timing.loop_end) = (Some(0.2), Some(1.0));
+                let mut hits = Vec::new();
+                for _ in 0..80 {
+                    step(&mut app, 0.05);
+                    assert!(!app.world().resource::<Combat>().player_recoiling());
+                    hits.extend(sent(&mut app).into_iter().map(|h| h.dealt));
+                }
+                let c = app.world().resource::<Combat>();
+                assert!(c.held_blade.secs > 1.0, "held, not swung");
+                (hits, c.coop_guards.blocked.len())
+            };
+            let ((open, none), (met, blocked)) = (held(None), held(Some([0.0, -1.0])));
+            assert!(open.len() > 1 && open.len() == met.len(), "{open:?} {met:?}");
+            assert_eq!((none, blocked), (0, met.len()));
+            let share = damage::against_block(&CombatTuning::default(), 1.0, false).0;
+            for (o, m) in open.iter().zip(&met) {
+                assert!((m - o * share).abs() < 1e-3, "{m} of {o}");
             }
         }
 

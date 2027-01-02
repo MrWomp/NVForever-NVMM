@@ -402,6 +402,12 @@ fn grid_hash<'a>(cells: impl Iterator<Item = &'a Grid>) -> u64 {
 }
 
 impl FullDetailRing {
+    /// Whether the ring draws reference `r` of cell `c` (imposters.rs: a region's listed
+    /// reference is not drawn a second time).
+    pub(crate) fn draws(&self, c: Grid, r: u32) -> bool {
+        self.cells.get(&c).is_some_and(|cell| !cell.leaving && !cell.small.contains(&r))
+    }
+
     /// Drop every ring cell and every reading now: a door's travel, a change of
     /// worldspace, going indoors (the loaded cells go at once then too).
     fn clear(&mut self, commands: &mut Commands) {
@@ -414,6 +420,11 @@ impl FullDetailRing {
         self.retired_now.clear();
         self.quiet = None;
         self.faded_quiet = None;
+    }
+
+    /// Base forms took other models ([`ReadAhead::remodel`]).
+    pub(crate) fn remodel(&mut self, instead: &HashMap<String, BTreeSet<String>>) {
+        self.ahead.remodel(instead);
     }
 
     /// The kept references of the cell whose entity is `e`, drawn or still spawning;
@@ -669,7 +680,7 @@ pub fn stream(
         // is not given up here: the loaded cells' read-ahead may want the same models, and
         // what it wants is not seen from here.
         let area = AheadArea { centre, inner: loaded + 1, ring: outer, near: loaded, give_up: false, start: idle && !streamer.ahead.busy(), deadline: Some(deadline) };
-        world::read_ahead_cells(&world, ahead, area, |c| cells.contains_key(c) || spawning.contains_key(c), &streamer.hide, ring_models, tile, &mut models);
+        world::read_ahead_cells(&world, ahead, area, |c| cells.contains_key(c) || spawning.contains_key(c), &streamer.hide, &streamer.base_models, ring_models, tile, &mut models);
     }
     if !idle {
         ring.stats.ms += ms(started);
@@ -887,7 +898,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
     if !drawn_for_enable_state(enabled, p.deleted(), ctx.sim.is_some()) {
         return Spawned::Done;
     }
-    let base = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| ctx.streamer.base_models.apply(b));
     let flag = flagged(world.lo, &p);
     match ring_choice(classify_ref(&p, base.as_ref(), || true), base.as_ref().map(|b| &b.sig), flag) {
         RingRef::Draw => {}
@@ -1658,6 +1669,32 @@ mod tests {
         assert!(step_cells(&mut cells, |_| Some((0.5, false)), (1, 0), 2, 3, false, true, 0.1, &[]).is_empty());
         assert_eq!(ring_range(cells[&(3, 0)].level, Some(0.5)), RingRange::Under(fade::step(0.5)));
         assert_eq!(step_cells(&mut cells, |_| Some((1.0, true)), (1, 0), 2, 3, false, true, 0.1, &[]), [(3, 0)], "one door, the loaded cell's");
+    }
+
+    /// A ring cell draws the model a script gave a static's base.
+    #[test]
+    fn a_ring_cell_draws_the_model_a_script_set() {
+        use crate::destroyed::tests::{lamp_app, models_drawn, LAMP, LAMP_REF};
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::script_draw::EditedModels;
+        let (mut app, _files) = lamp_app();
+        for (edits, shown) in [(HashMap::new(), "bare"), (HashMap::from([(LAMP, "pack.nif".to_string())]), "pack")] {
+            app.world_mut().resource_mut::<Streamer>().base_models = EditedModels::new(edits);
+            let entity = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+            app.world_mut()
+                .run_system_once(move |mut commands: Commands, world: Res<WorldData>, streamer: Res<Streamer>, mut models: ModelCtx, mut emittance: ResMut<EmittanceState>, mut trees: crate::tree::TreeCtx| {
+                    for name in ["bare", "pack"] {
+                        assert!(models.model(&format!("meshes\\{name}.nif")).is_some(), "prepared, as the read-ahead leaves it");
+                    }
+                    let ctx = RefCtx { world: &world, streamer: &streamer, centre: (4, 0), sim: None, now: 0.0, tree_builds: std::cell::Cell::new(0) };
+                    let (mut refs, mut no_trees) = (KeptRefs::default(), false);
+                    let mut kept = Kept { refs: &mut refs, trees: &mut no_trees };
+                    let target = Target { entity, origin: Vec3::ZERO, outer: false };
+                    assert_eq!(spawn_ring_ref(&mut commands, &ctx, target, &mut kept, LAMP_REF, &mut models, &mut emittance, &mut trees, &mut FullDetailRing::default()), Spawned::Done);
+                })
+                .unwrap();
+            assert_eq!(models_drawn(&mut app, entity, LAMP_REF), [shown]);
+        }
     }
 
     /// Stage 2: the distant tree billboards crossfade against ring cells' trees as against

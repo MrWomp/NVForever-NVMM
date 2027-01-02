@@ -1202,8 +1202,7 @@ impl MenuPages<'_> {
         if let Some(at) = self.minigames.as_ref().and_then(|m| m.caravan_hint).filter(|_| code == Some(crate::minigame_hooks::MENU_CARAVAN)) {
             return at;
         }
-        let help = self.minigames.as_ref().is_some_and(|m| m.casino_help_open)
-            || self.lockpick.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
+        let help = self.lockpick.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
             // "How many?" over an item menu: the D-pad steps the amount, the triggers
             // and bumpers by a share of the most (`AMOUNT_BUTTONS`), A
             // is Ok and B Cancel, its keys through the shared buttons, not the menu's own

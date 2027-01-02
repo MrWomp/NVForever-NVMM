@@ -15,6 +15,7 @@ use fnv_game::game::Game;
 use fnv_sim::FormId;
 use rand_core::RngCore;
 use serde_json::Value as Json;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 // This module's state in `Game` is defined in `fnv_game::ext_state` (#9648).
 pub use fnv_game::ext_state::nvse_anim_folders::{AnimFolders, FolderEntries, FolderEntry, ModFilesBucket, WeightedGroup};
@@ -655,6 +656,30 @@ fn folder_entry_names(e: &FolderEntry, forms: &[FormId]) -> bool {
         || forms.iter().any(|&f| e.plugins.contains(&plugin_of(f)))
 }
 
+/// The weapon-mod buckets of an entry's third- or first-person files that `weapon_mods`
+/// (the equipped weapon's) takes in, in their order.
+fn worn_buckets(e: &FolderEntry, first: bool, weapon_mods: u8) -> impl Iterator<Item = &ModFilesBucket> {
+    let buckets = if first { &e.first_mods } else { &e.third_mods };
+    buckets.iter().filter(move |b| b.mask != 0 && weapon_mods & b.mask == b.mask)
+}
+
+/// The `chances.txt` pools of one of an entry's buckets, each with its key.
+fn bucket_pools<'e>(e: &FolderEntry, first: bool, bucket: &'e ModFilesBucket) -> impl Iterator<Item = (PoolKey, &'e WeightedGroup)> {
+    let (entry_order, mod_mask) = (e.order, bucket.mask);
+    bucket.weighted.iter().enumerate().map(move |(pool_index, wg)| (PoolKey { first, entry_order, mod_mask, pool_index }, wg))
+}
+
+/// The `chances.txt` pools an entry gives: its base files' and then those of its
+/// [`worn_buckets`].
+fn pools(e: &FolderEntry, first: bool, weapon_mods: u8) -> impl Iterator<Item = (PoolKey, &WeightedGroup)> {
+    let base = if first { &e.first_weighted } else { &e.third_weighted };
+    let entry_order = e.order;
+    base.iter()
+        .enumerate()
+        .map(move |(pool_index, wg)| (PoolKey { first, entry_order, mod_mask: 0, pool_index }, wg))
+        .chain(worn_buckets(e, first, weapon_mods).flat_map(move |b| bucket_pools(e, first, b)))
+}
+
 /// What this module adds to `Game`.
 pub trait NvseAnimFoldersGame {
     fn anim_overrides(&self, actor: FormId, first: bool) -> Vec<String>;
@@ -762,6 +787,13 @@ impl NvseAnimFoldersGame for Game<'_> {
     }
 }
 
+/// The most files read ahead for the player's entries with a condition
+/// (`note_conditional_files`): a bound for a broken pack; the rest is read when its
+/// condition turns true, as before [design: above a mod with a crouched and a prone set of
+/// its own for every weapon type, whose two sets are over 1000 files; a limit of 512 left its
+/// prone set as late as before].
+const AHEAD_LIMIT: usize = 4096;
+
 /// The `Game` methods of this module that only this crate uses.
 pub(crate) trait NvseAnimFoldersOwn {
     fn weapon_overrides(&self, actor: FormId, first: bool) -> Vec<String>;
@@ -785,9 +817,11 @@ pub(crate) trait NvseAnimFoldersOwn {
         cached_non_polled: &mut HashMap<FormId, Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     );
+    fn note_conditional_files(&mut self, entries: &[FolderEntry], conditional: Vec<usize>, weapon_mods: u8);
     fn eval_polled_folders_for(
         &mut self,
         entries: &[FolderEntry],
+        polled: &[usize],
         a: FormId,
         cached_non_polled: &HashMap<FormId, Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
@@ -884,77 +918,51 @@ impl NvseAnimFoldersOwn for Game<'_> {
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     ) {
         hold.sort_by_key(|e| (e.priority, e.order));
-        let context = ActorPickContext {
-            weapon,
-            weapon_mods,
-            entry_orders: hold.iter().map(|e| e.order).collect(),
-        };
-        let mut chosen = match self.anim_folders.picks.remove(&a) {
-            Some(cached) if cached.context == context => cached.chosen,
-            _ => HashMap::new(),
-        };
-        let mut has_weighted = false;
-        for first in [false, true] {
-            let mut files = Vec::new();
-            for e in &hold {
-                let (base_files, base_weighted, mod_buckets) = if first {
-                    (&e.first, &e.first_weighted, &e.first_mods)
-                } else {
-                    (&e.third, &e.third_weighted, &e.third_mods)
-                };
-                files.extend(base_files.iter().cloned());
-                for (pool_index, wg) in base_weighted.iter().enumerate() {
-                    has_weighted = true;
-                    let key = PoolKey { first, entry_order: e.order, mod_mask: 0, pool_index };
-                    let pick = match chosen.get(&key) {
-                        Some(existing) => Some(existing.clone()),
-                        None => {
-                            let u = rng_unit(&mut self.anim_folders.rng);
-                            select_weighted(&wg.candidates, u).map(|p| {
-                                let owned = p.to_string();
-                                chosen.insert(key, owned.clone());
-                                owned
-                            })
-                        }
-                    };
-                    if let Some(pick) = pick {
-                        files.push(pick);
-                    }
-                }
-                if weapon_mods != 0 {
-                    for bucket in mod_buckets {
-                        if bucket.mask != 0 && (weapon_mods & bucket.mask) == bucket.mask {
-                            files.extend(bucket.files.iter().cloned());
-                            for (pool_index, wg) in bucket.weighted.iter().enumerate() {
-                                has_weighted = true;
-                                let key = PoolKey { first, entry_order: e.order, mod_mask: bucket.mask, pool_index };
-                                let pick = match chosen.get(&key) {
-                                    Some(existing) => Some(existing.clone()),
-                                    None => {
-                                        let u = rng_unit(&mut self.anim_folders.rng);
-                                        select_weighted(&wg.candidates, u).map(|p| {
-                                            let owned = p.to_string();
-                                            chosen.insert(key, owned.clone());
-                                            owned
-                                        })
-                                    }
-                                };
-                                if let Some(pick) = pick {
-                                    files.push(pick);
-                                }
-                            }
+        // The weighted pools' picks first, each pool without one drawn in the order its files
+        // are listed below. No two pools of an actor have one key: an entry has its own order
+        // and one bucket for a mask.
+        if hold.iter().any(|e| [false, true].iter().any(|&first| pools(e, first, weapon_mods).next().is_some())) {
+            let context = ActorPickContext {
+                weapon,
+                weapon_mods,
+                entry_orders: hold.iter().map(|e| e.order).collect(),
+            };
+            let mut picks = match self.anim_folders.picks.remove(&a) {
+                Some(cached) if cached.context == context => cached,
+                _ => CachedActorPicks { context, chosen: HashMap::new() },
+            };
+            for first in [false, true] {
+                for (key, wg) in hold.iter().flat_map(|e| pools(e, first, weapon_mods)) {
+                    if let Entry::Vacant(pick) = picks.chosen.entry(key) {
+                        let u = rng_unit(&mut self.anim_folders.rng);
+                        if let Some(p) = select_weighted(&wg.candidates, u) {
+                            pick.insert(p.to_string());
                         }
                     }
                 }
             }
+            self.anim_folders.picks.insert(a, picks);
+        } else {
+            self.anim_folders.picks.remove(&a);
+        }
+        let chosen = self.anim_folders.picks.get(&a).map(|p| &p.chosen);
+        for first in [false, true] {
+            let mut files: Vec<&str> = Vec::new();
+            for e in &hold {
+                let base = if first { &e.first } else { &e.third };
+                files.extend(base.iter().map(String::as_str));
+                files.extend(pools(e, first, 0).filter_map(|(key, _)| chosen?.get(&key)).map(String::as_str));
+                for bucket in worn_buckets(e, first, weapon_mods) {
+                    files.extend(bucket.files.iter().map(String::as_str));
+                    files.extend(bucket_pools(e, first, bucket).filter_map(|(key, _)| chosen?.get(&key)).map(String::as_str));
+                }
+            }
+            // Polled entries are evaluated every frame and nearly always give the same files.
             if files.is_empty() {
                 active.remove(&(a, first));
-            } else {
-                active.insert((a, first), files);
+            } else if active.get(&(a, first)).is_none_or(|had| *had != files) {
+                active.insert((a, first), files.into_iter().map(str::to_string).collect());
             }
-        }
-        if has_weighted {
-            self.anim_folders.picks.insert(a, CachedActorPicks { context, chosen });
         }
     }
 
@@ -974,8 +982,12 @@ impl NvseAnimFoldersOwn for Game<'_> {
         let forms = self.entry_forms_of(a, base, weapon);
         let mut non_polled_ids = Vec::new();
         let mut hold: Vec<&FolderEntry> = Vec::new();
+        let mut conditional = Vec::new();
         let mut evaluate = |idx: usize| {
             let e = &entries[idx];
+            if a == FormId::PLAYER_REF && e.condition.is_some() && folder_entry_names(e, &forms) {
+                conditional.push(idx);
+            }
             if !self.folder_entry_holds(e, a, &forms) {
                 return;
             }
@@ -995,14 +1007,32 @@ impl NvseAnimFoldersOwn for Game<'_> {
         }
         cached_non_polled.insert(a, non_polled_ids);
         self.write_active_for(a, weapon, weapon_mods, hold, active);
+        if a == FormId::PLAYER_REF {
+            self.note_conditional_files(entries, conditional, weapon_mods);
+        }
     }
 
-    /// Evaluate strictly `pollCondition: true` entries for one actor `a`, combining them
+    /// The player's entries with a condition (`conditional`, holding or not) changed: their
+    /// files, up to [`AHEAD_LIMIT`], are for the engine to read ahead (`AnimFolders::ahead`),
+    /// so that a set is played the moment its condition turns true. Read only then, the old
+    /// stance stayed until the last file of the set was in [observed: NVForever,
+    /// 0.2-1.4 s the first time a mod's crouched or prone set came on].
+    fn note_conditional_files(&mut self, entries: &[FolderEntry], conditional: Vec<usize>, weapon_mods: u8) {
+        let now = (conditional, weapon_mods);
+        if self.anim_folders.conditional == now {
+            return;
+        }
+        self.anim_folders.ahead = Some(now.0.iter().filter_map(|&i| entries.get(i)).flat_map(|e| e.files_with(weapon_mods)).take(AHEAD_LIMIT).cloned().collect());
+        self.anim_folders.conditional = now;
+    }
+
+    /// Evaluate strictly the `pollCondition: true` entries (`polled`) for one actor `a`, combining them
     /// with the cached non-polled matches from the last full refresh without re-evaluating
     /// any non-polled entry.
     fn eval_polled_folders_for(
         &mut self,
         entries: &[FolderEntry],
+        polled: &[usize],
         a: FormId,
         cached_non_polled: &HashMap<FormId, Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
@@ -1018,7 +1048,7 @@ impl NvseAnimFoldersOwn for Game<'_> {
             .filter(|e| !e.poll_condition)
             .collect();
         let forms = self.entry_forms_of(a, base, weapon);
-        for e in entries.iter().filter(|e| e.poll_condition) {
+        for e in polled.iter().map(|&idx| &entries[idx]) {
             if self.folder_entry_holds(e, a, &forms) {
                 hold.push(e);
             }
@@ -1044,13 +1074,12 @@ impl NvseAnimFoldersOwn for Game<'_> {
             cached_non_polled.retain(|a, _| drawn.contains(a));
             active.retain(|(a, _), _| drawn.contains(a));
         }
-        let polled = entries.iter().any(|e| e.poll_condition);
         let (authored, index) = entries.indexed();
         for a in actors {
             if refresh_slot(a) == slot {
                 self.eval_anim_folders_for(authored, Some(index), a, &mut cached_non_polled, &mut active);
-            } else if polled {
-                self.eval_polled_folders_for(authored, a, &cached_non_polled, &mut active);
+            } else if !index.polled.is_empty() {
+                self.eval_polled_folders_for(authored, &index.polled, a, &cached_non_polled, &mut active);
             }
         }
         self.anim_folders.entries = entries;
@@ -1195,6 +1224,163 @@ mod tests {
         assert!(!g.anim_folders.active.keys().any(|(a, _)| *a == drawn[7]));
         assert!(!g.anim_folders.cached_non_polled.contains_key(&drawn[7]));
         assert_eq!(g.anim_folders.cached_non_polled.len(), 40);
+    }
+
+    /// Every list built anew, with a copy of each file's name: what
+    /// [`NvseAnimFoldersOwn::write_active_for`] must come to.
+    fn write_anew(
+        state: &mut AnimFolders,
+        a: FormId,
+        weapon: Option<FormId>,
+        weapon_mods: u8,
+        mut hold: Vec<&FolderEntry>,
+        active: &mut HashMap<(FormId, bool), Vec<String>>,
+    ) {
+        hold.sort_by_key(|e| (e.priority, e.order));
+        let context = ActorPickContext { weapon, weapon_mods, entry_orders: hold.iter().map(|e| e.order).collect() };
+        let mut chosen = match state.picks.remove(&a) {
+            Some(cached) if cached.context == context => cached.chosen,
+            _ => HashMap::new(),
+        };
+        let mut weighted = false;
+        for first in [false, true] {
+            let mut files: Vec<String> = Vec::new();
+            for e in &hold {
+                let (base, base_weighted, buckets) = if first { (&e.first, &e.first_weighted, &e.first_mods) } else { (&e.third, &e.third_weighted, &e.third_mods) };
+                let bare = ModFilesBucket { mask: 0, files: base.clone(), weighted: base_weighted.clone() };
+                let worn = buckets.iter().filter(|b| b.mask != 0 && weapon_mods & b.mask == b.mask);
+                for bucket in std::iter::once(&bare).chain(worn) {
+                    files.extend(bucket.files.iter().cloned());
+                    for (pool_index, wg) in bucket.weighted.iter().enumerate() {
+                        weighted = true;
+                        let key = PoolKey { first, entry_order: e.order, mod_mask: bucket.mask, pool_index };
+                        let had = chosen.get(&key).cloned();
+                        let Some(pick) = had.or_else(|| select_weighted(&wg.candidates, rng_unit(&mut state.rng)).map(str::to_string)) else { continue };
+                        chosen.insert(key, pick.clone());
+                        files.push(pick);
+                    }
+                }
+            }
+            active.remove(&(a, first));
+            if !files.is_empty() {
+                active.insert((a, first), files);
+            }
+        }
+        if weighted {
+            state.picks.insert(a, CachedActorPicks { context, chosen });
+        }
+    }
+
+    /// Made-up files, pools and buckets, a few of each.
+    struct Dice {
+        rng: ChaCha8Rng,
+        named: u32,
+    }
+
+    impl Dice {
+        fn draw(&mut self, n: u64) -> u64 {
+            (self.rng.next_u64() >> 8) % n
+        }
+
+        fn names(&mut self) -> Vec<String> {
+            let n = self.draw(4);
+            (0..n)
+                .map(|_| {
+                    self.named += 1;
+                    format!("file{}.kf", self.named)
+                })
+                .collect()
+        }
+
+        /// A pool of weight 0 gives no file and is drawn for again at each call.
+        fn pools(&mut self) -> Vec<WeightedGroup> {
+            let mut pools = Vec::new();
+            for _ in 0..self.draw(3) {
+                let mut candidates = Vec::new();
+                for name in self.names() {
+                    candidates.push((name, self.draw(3) as f64));
+                }
+                pools.push(WeightedGroup { candidates });
+            }
+            pools
+        }
+
+        fn buckets(&mut self) -> Vec<ModFilesBucket> {
+            let mut buckets = Vec::new();
+            for mask in 1..8 {
+                if self.draw(3) == 0 {
+                    buckets.push(ModFilesBucket { mask, files: self.names(), weighted: self.pools() });
+                }
+            }
+            buckets
+        }
+    }
+
+    /// The files written for an actor, the picks kept and the numbers drawn are those of
+    /// lists built anew at each call, whatever entries hold and whatever the actor carries.
+    #[test]
+    fn written_files_are_those_of_lists_built_anew() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let load_order = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let forms = fnv_sim::FormStore::build(&load_order, &schema);
+        let refs = fnv_sim::RefTable::build(&load_order, &schema);
+        let path = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let data = fnv_game::data::GameData::build(&load_order, &schema, table, &catalog, &refs);
+        let mut g = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+
+        let mut dice = Dice { rng: ChaCha8Rng::seed_from_u64(11), named: 0 };
+        let mut entries: Vec<FolderEntry> = Vec::new();
+        for order in 0..24 {
+            let mut e = FolderEntry { order, priority: dice.draw(3) as i64, third: dice.names(), first: dice.names(), ..Default::default() };
+            if order % 3 != 0 {
+                e.third_weighted = dice.pools();
+                e.first_weighted = dice.pools();
+                e.third_mods = dice.buckets();
+                e.first_mods = dice.buckets();
+            }
+            entries.push(e);
+        }
+
+        let mut want_state = AnimFolders::with_seed(5);
+        g.anim_folders = AnimFolders::with_seed(5);
+        let (mut want, mut have) = (HashMap::new(), HashMap::new());
+        let (mut weapon, mut mods, mut held) = (None, 0u8, vec![0usize]);
+        let mut picked = 0;
+        for step in 0..600 {
+            // Most frames nothing changes.
+            match dice.draw(8) {
+                0 => weapon = [None, Some(FormId(0x10)), Some(FormId(0x11))][dice.draw(3) as usize],
+                1 => mods = dice.draw(8) as u8,
+                2 => held = (0..entries.len()).filter(|_| dice.draw(4) == 0).collect(),
+                3 => held = (0..entries.len()).filter(|i| i % 3 == 0 && dice.draw(2) == 0).collect(),
+                _ => {}
+            }
+            let a = FormId(0x20 + dice.draw(2) as u32);
+            let hold = || held.iter().map(|&i| &entries[i]).collect::<Vec<_>>();
+            write_anew(&mut want_state, a, weapon, mods, hold(), &mut want);
+            g.write_active_for(a, weapon, mods, hold(), &mut have);
+            assert_eq!(have, want, "step {step}");
+            assert_eq!(g.anim_folders.rng.get_word_pos(), want_state.rng.get_word_pos(), "step {step}");
+            let picks = |s: &AnimFolders| s.picks.iter().map(|(a, p)| (*a, (p.context.clone(), p.chosen.clone()))).collect::<HashMap<_, _>>();
+            assert_eq!(picks(&g.anim_folders), picks(&want_state), "step {step}");
+            picked = picked.max(g.anim_folders.picks.len());
+        }
+        assert_eq!(picked, 2, "both actors had picks");
+    }
+
+    /// The entries polled every frame are those of the index, in the files' order.
+    #[test]
+    fn the_index_lists_the_polled_entries() {
+        let mut entries = FolderEntries::default();
+        for poll_condition in [false, true, false, true, true] {
+            entries.push(FolderEntry { poll_condition, ..Default::default() });
+        }
+        assert_eq!(entries.indexed().1.polled, [1, 3, 4]);
+        entries[1].poll_condition = false;
+        assert_eq!(entries.indexed().1.polled, [3, 4]);
     }
 
     /// A folder left out by the listing is one the file walk finds nothing in: for every

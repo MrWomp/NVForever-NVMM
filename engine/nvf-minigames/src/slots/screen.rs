@@ -16,8 +16,6 @@
 //! - The status text right-aligned at the buttons' x, 10 down [documented: `SMM_StatusText`].
 //! - The three reels side by side in the middle, each a window three symbols high, the
 //!   payline across the middle row; the payout list in their place when asked for.
-//! - The help box the first time (`nvf_play::lockpick::help`), made smaller to keep clear of
-//!   the information box and the buttons (`casino_hud::help_clear`) [design].
 //! - While the reels turn on the placed machine in the world ([`super::SlotsReels3d`],
 //!   [design]) the flat reels and the black ground are left out: the world shows behind
 //!   the text and the buttons; the payout list still comes up over it.
@@ -48,7 +46,6 @@ const BUTTON_H: f32 = 52.0;
 const HINT_GAP: f32 = 16.0;
 const STATUS_TOP: f32 = 10.0;
 const DIM: f32 = 110.0;
-const UNDER_HELP: f32 = 0.47;
 /// A symbol on a reel (the pictures are 256 × 128), the gap between reels and the reels'
 /// top [design].
 const SYMBOL: Vec2 = Vec2::new(240.0, 120.0);
@@ -73,14 +70,13 @@ fn view_key(s: &Session, now: f32, view_w: f32, in_world: bool) -> String {
     // the machine in the world).
     let reels = if in_world { [0; 3] } else { s.positions(now).map(|p| (p * 6.0).round() as i64) };
     format!(
-        "{}:{}:{}:{:?}:{:?}:{:?}:{}:{}:{view_w:.0}:{:?}:{in_world}:{}",
+        "{}:{}:{}:{:?}:{:?}:{:?}:{}:{view_w:.0}:{:?}:{in_world}:{}",
         s.bet,
         s.chips,
         s.earnings,
         s.status,
         std::mem::discriminant(&s.phase),
         reels,
-        s.help.is_some(),
         s.payouts,
         nvf_play::pad::labels(),
         s.held(now),
@@ -108,8 +104,7 @@ pub fn draw(
     let view_w = view_width(window.single().ok());
     let now = time.elapsed_secs();
     let in_world = reels3d.is_some_and(|r| r.0);
-    // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
-    // for them (`nvf_play::lockpick::help`).
+    // The view's pixels too: the Sharp drawings are made for them.
     let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, now, view_w, in_world), nvf_play::interface::view_px()));
     if key == *shown {
         return;
@@ -136,7 +131,6 @@ fn picture(s: &Session, symbol: u8) -> &str {
 fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f32, in_world: bool) {
     let bright = amber(255.0);
     let dim = amber(DIM);
-    let light = if s.help.is_some() { UNDER_HELP } else { 1.0 };
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     let ground = if in_world { Color::NONE } else { Color::BLACK };
     // The menu at the UI scale, in the middle of the view (`nvf_play::interface::menu_frame`, #1631).
@@ -145,10 +139,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
         if s.payouts {
             payouts(r, c, s, view_w);
         } else if !in_world {
-            reels(r, c, s, now, view_w, light);
+            reels(r, c, s, now, view_w);
         }
-        // The widest button's label: the help box ends left of it.
-        let mut labels = 0.0;
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             let rows = [(tr("Your bet:").to_string(), s.bet.to_string()), (tr("Your chips:").into(), s.chips.to_string()), (trf("Won at {casino}:", &[("casino", &s.casino_name)]), s.earnings.to_string())];
@@ -189,7 +181,6 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
             let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
             m.spawn(column).with_children(|b| {
                 let (lw, hw) = buttons.iter().fold((0.0f32, 0.0f32), |(l, h), (label, hint, _, _)| (l.max(c.text_width(FontKind::Menu, label)), h.max(c.text_width(FontKind::Menu, hint))));
-                labels = lw;
                 if !buttons.is_empty() {
                     crate::casino_hud::glass(b, -lw, 4.0, lw + HINT_GAP + hw, buttons.len() as f32 * BUTTON_H - 8.0);
                 }
@@ -212,22 +203,17 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
                 });
             }
         });
-        if let Some(h) = &s.help {
-            let clear = crate::casino_hud::help_clear(960.0 - EDGE - INFO_IN - INFO.y, view_w - EDGE - BUTTONS_RIGHT - labels);
-            nvf_play::lockpick::help::spawn_clear(r, c, h, view_w, clear);
-        }
     }));
 }
 
 /// The three reels: each a window three symbols high, the symbols running down while it
 /// turns; the line's row framed, the others darker.
-fn reels(r: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, now: f32, view_w: f32, light: f32) {
+fn reels(r: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, now: f32, view_w: f32) {
     let width = REELS as f32 * SYMBOL.x + (REELS - 1) as f32 * REEL_GAP;
     let left = (view_w - width) / 2.0;
     let n = s.reel.len().max(1) as i64;
-    let tint = Color::srgb(light, light, light);
-    let ground = Color::srgb(GROUND.0 * light, GROUND.1 * light, GROUND.2 * light);
-    c.text_in(r, FontKind::Menu, &s.casino_name, left, REELS_TOP - 60.0, false, amber(255.0 * light));
+    let ground = Color::srgb(GROUND.0, GROUND.1, GROUND.2);
+    c.text_in(r, FontKind::Menu, &s.casino_name, left, REELS_TOP - 60.0, false, amber(255.0));
     for (i, pos) in s.positions(now).into_iter().enumerate() {
         let x = left + i as f32 * (SYMBOL.x + REEL_GAP);
         let window = Node { overflow: Overflow::clip(), ..at(x, REELS_TOP, SYMBOL.x, 3.0 * SYMBOL.y) };
@@ -238,14 +224,14 @@ fn reels(r: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, now: f32, view_
                 let stop = (p0 as i64 + k).rem_euclid(n) as usize;
                 let symbol = s.reel.get(stop).copied().unwrap_or(0);
                 let top = SYMBOL.y - (k as f32 - f) * SYMBOL.y;
-                c.image(w, picture(s, symbol), at(0.0, top, SYMBOL.x, SYMBOL.y), tint);
+                c.image(w, picture(s, symbol), at(0.0, top, SYMBOL.x, SYMBOL.y), Color::WHITE);
             }
             w.spawn((at(0.0, 0.0, SYMBOL.x, SYMBOL.y), BackgroundColor(OFF_LINE)));
             w.spawn((at(0.0, 2.0 * SYMBOL.y, SYMBOL.x, SYMBOL.y), BackgroundColor(OFF_LINE)));
         });
     }
     // The payline's frame.
-    let b = amber(255.0 * light);
+    let b = amber(255.0);
     if nvf_play::vector_menu::on() {
         // Sharp: its two lines in vector, square-ended with the dark glow, their outer edges
         // where the pictures' are ([`sharp_payline`]) [design:

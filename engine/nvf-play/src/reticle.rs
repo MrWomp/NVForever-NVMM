@@ -322,7 +322,7 @@ pub fn base_figures(sim: &SimState, base: fnv_sim::FormId, n: i32) -> Option<[St
     };
     Some([
         weight_text(item.weight.map(|w| w * n as f32)),
-        value_text(item.worth().map(|v| v.saturating_mul(n))),
+        value_text(sim.world.effective_worth(base).map(|v| v.saturating_mul(n))),
     ])
 }
 

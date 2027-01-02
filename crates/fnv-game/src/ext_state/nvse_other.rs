@@ -5,6 +5,10 @@ use crate::game::Game;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// A hotkey as scripts have it: its item and, when it names one, its unit's health (-1 for
+/// any) and mods.
+pub type HotkeyRow = (FormId, Option<(f32, u8)>);
+
 /// What these functions keep for the session (none of it is saved: DisablePlayerControlsAlt
 /// "changes are NOT savebaked" [documented]; the rest [hypothesis]).
 #[derive(Debug, Default)]
@@ -50,8 +54,16 @@ pub struct OtherState {
     /// RemoveScript's and SetScript's changes: a base form's script, `None` when taken
     /// away [observed: nvse-fifth, Doc's reference has no script after RemoveScript].
     pub scripts: HashMap<FormId, Option<FormId>>,
-    /// The hotkeys 1–8 (SetHotkeyItem).
+    /// The hotkeys 1–8 as scripts read and set them (GetHotkeyItem, SetHotkeyItem). The
+    /// engine keeps them and the player's own hotkeys one (`nvf_play::hotkeys::sync_scripts`);
+    /// their units' health and mods are `nvse_lu2`'s `hotkey_data`.
     pub hotkeys: [Option<FormId>; 8],
+    /// What the engine last saw in `hotkeys` and `hotkey_data`: a slot that differs was set
+    /// by a script since.
+    pub hotkeys_seen: [Option<HotkeyRow>; 8],
+    /// The hotkeys a script emptied since (bit 0 is key 1), an empty one too: the engine
+    /// also forgets the item it would have put back there.
+    pub hotkeys_cleared: u8,
     /// Keys SetIsControl made custom controls.
     pub custom_controls: HashSet<u16>,
     /// SetNthFactionRankNameEx's titles: (faction, rank, female).

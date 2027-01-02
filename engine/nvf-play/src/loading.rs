@@ -35,6 +35,10 @@
 //!   (`crate::loading_look`). The original's picture stage, objective, stats and level bar
 //!   are not built. A picture a script gave the record comes before the record's own
 //!   (`picture_path`).
+//! - As the original does it [observed: loading-screens.md §4b]: a travel into an interior
+//!   shows the emblem alone on black, and the world is there at once after it. Every other
+//!   load, a save made inside included, changes picture and tip once, early
+//!   ([`CHANGE_SECS`]), and the world fades up out of black after it ([`uncover`]).
 //! - A [`CoverRequest`] brings the same screen up with no trip: it holds the game as
 //!   above and stays until an [`Uncover`]. nvforever puts it up while loading a save or
 //!   going back to the main menu, which start the program again behind it
@@ -89,6 +93,43 @@ const _: () = assert!(SETTLE_FRAMES >= 2);
 /// [design: their nine casts take 0.15 s at 60 frames a second, inside the settle time, and fit
 /// the limit down to about nine frames a second; a screen must never hang on them].
 pub const CLOUDS_HOLD_SECS: f64 = 1.0;
+
+/// Real seconds a loading screen takes to come up out of black with the Loading screen
+/// fade-in row on ([`FadeIn`]) [design]. The original cuts to it at full light [observed
+/// 2027-01-01, 28 loads on Windows recorded at 60 pictures a second], so the row is off by
+/// default. A cut from a dark view straight to the full picture is blinding with HDR output [observed 2026-12-09, macOS,
+/// paper white 200: night views averaged 0.03-0.2 of SDR white, the screens' pictures
+/// 0.17-0.74 from their first frame, with up to a fifth of the picture above SDR white]; SDR
+/// has the same jump at a lower level. The travel does not wait for the fade.
+pub const SCREEN_FADE_IN: f32 = 0.6;
+
+/// The Loading screen fade-in row (`loading-screen-fade`), off by default, as the original.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FadeIn(pub bool);
+
+/// The Loading screen brightness row: the part of its light a loading screen keeps (picture,
+/// tip and emblem), as f32 bits; 1 (the default) as the original.
+static SCREEN_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// The lowest the row goes [design: the picture still readable].
+pub const SCREEN_LEVEL_MIN: f32 = 0.1;
+
+/// The Loading screen brightness row's value (0.1 to 1).
+pub fn screen_level() -> f32 {
+    f32::from_bits(SCREEN_LEVEL.load(std::sync::atomic::Ordering::Relaxed)).clamp(SCREEN_LEVEL_MIN, 1.0)
+}
+fn set_screen_level(v: f32) {
+    SCREEN_LEVEL.store(v.clamp(SCREEN_LEVEL_MIN, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Real seconds after which the screen of a loaded save or a travel outside changes to its second
+/// picture and tip, once [observed 2027-01-01: after 0.22-0.40 s on travels, 0.10 and 0.68 s on
+/// two saves, loading-screens.md §4b; the one number within that is ours].
+pub const CHANGE_SECS: f64 = 0.3;
+
+/// Names, for the run that takes over while a save loads (nvforever `handoff.rs`), the record
+/// of the screen the old run shows by then, as hex digits: it goes on with that one, and the
+/// picture changes once in the load, not once in each run [design].
+pub const HANDED_SCREEN_ENV: &str = "NVF_LOADING_SCREEN";
 
 /// Real seconds after which a loading screen comes down whatever is still missing
 /// (logged as a warning), so a cell that never loads cannot hold the game forever.
@@ -157,6 +198,20 @@ struct Screens(Vec<LoadScreen>);
 #[derive(Component)]
 struct LoadingRoot;
 
+/// On the root of a screen with a second picture to come: since when its first is shown.
+#[derive(Component)]
+struct ChangeDue {
+    since: Option<f64>,
+}
+
+/// A picture's or tip's node of a screen that changes: of the first, or of the second, which
+/// is there hidden from the start so that the change waits for nothing.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum Showing {
+    First,
+    Second,
+}
+
 /// The picture of a screen that is down ([`finish`]), kept over the game's first frames in
 /// the place: the scripts' OnLoad blocks run in the first, and what they do to the bodies
 /// there (KillActor's limbs, `crate::dismember`) is drawn in the next, so a room a script
@@ -166,6 +221,8 @@ struct LoadingRoot;
 struct ArrivalPicture {
     since: f64,
     frames: u32,
+    /// The world fades up after it ([`give_way`]).
+    fades: bool,
 }
 
 /// The game's frames the picture stays over: the OnLoad blocks' and the one that draws what
@@ -185,13 +242,31 @@ fn picture_stays(frames: u32, waited: f64, busy: bool) -> bool {
 
 /// Take the screen's nodes down as the game goes on: at once without scripts, else once
 /// the place's OnLoad blocks have had their frames ([`ArrivalPicture`]).
-fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64) {
+fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64, fades: bool) {
     for e in roots {
         if scripts.is_some_and(|s| s.rt.is_some()) {
-            commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0 });
+            commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0, fades });
         } else {
-            commands.entity(e).despawn();
+            give_way(commands, e, fades);
         }
+    }
+}
+
+/// A screen's root gives way to the world: in one frame after a travel into an interior; else
+/// (`fades`) the black it stands on stays and clears over `FADE_IN` ([`black_fade`]), the HUD under it too [observed 2027-01-01:
+/// 0.20-0.28 s, loading-screens.md §4b]. The root itself is kept for it: a node made here, in
+/// `Last`, would have no size before the next frame, and the world would flash up for one. The
+/// pointer goes through, and a next screen comes over it.
+fn give_way(commands: &mut Commands, root: Entity, fades: bool) {
+    if fades {
+        commands.entity(root).despawn_related::<Children>().remove::<(LoadingRoot, ArrivalPicture, ChangeDue)>().insert((
+            BlackTravel { down: None },
+            GlobalZIndex(199),
+            bevy::ui::FocusPolicy::Pass,
+            Pickable::IGNORE,
+        ));
+    } else {
+        commands.entity(root).despawn();
     }
 }
 
@@ -207,7 +282,7 @@ fn end_arrival(mut commands: Commands, real: Res<Time<Real>>, dressing: Option<R
         if p.frames > ARRIVAL_FRAMES {
             info!("loading screen: its picture stayed {waited:.2} s more while OnLoad scripts' limbs were laid{}", if busy { " (its cap: not all lie still)" } else { "" });
         }
-        commands.entity(e).despawn();
+        give_way(&mut commands, e, p.fades);
     }
 }
 
@@ -240,6 +315,7 @@ impl Plugin for LoadingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Loading>()
             .init_resource::<LocationLoadScreens>()
+            .init_resource::<FadeIn>()
             .init_resource::<Look>()
             .add_message::<TravelRequest>()
             .add_message::<CoverRequest>()
@@ -249,7 +325,7 @@ impl Plugin for LoadingPlugin {
                 PreUpdate,
                 hold_input.after(bevy::input::InputSystems).after(crate::pad::menu_keys).after(crate::test_aid::real_presses).before(bevy::ui::UiSystems::Focus),
             )
-            .add_systems(Update, (send.in_set(PlaySet::Input), (sync_location_load_screens, begin_start, begin, hold, black_fade, look::fit_tip, look::turn_emblem).chain().in_set(PlaySet::Sync)))
+            .add_systems(Update, (send.in_set(PlaySet::Input), (sync_location_load_screens, begin_start, begin, hold, change_picture, black_fade, screen_fade, look::fit_tip, look::turn_emblem).chain().in_set(PlaySet::Sync)))
             .add_systems(Last, (end_arrival, finish).chain().in_set(LoadingFinish));
         crate::settings::add_setting(
             app,
@@ -262,6 +338,32 @@ impl Plugin for LoadingPlugin {
                 get: |w| w.resource::<LocationLoadScreens>().0,
                 set: |w, on| w.resource_mut::<LocationLoadScreens>().0 = on,
                 slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "loading-screen-fade",
+                group: "Interface",
+                label: "Loading screen fade-in",
+                note: "On: loading screens come up out of black over 0.6 s, easier on the eyes after a dark place (most of all with HDR). Off: at once, as in the original.",
+                switches: "",
+                get: |w| w.resource::<FadeIn>().0,
+                set: |w, on| w.resource_mut::<FadeIn>().0 = on,
+                slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "loading-screen-brightness",
+                group: "Interface",
+                label: "Loading screen brightness",
+                note: "How bright loading screens are: 100% as the original. Lower dims them, for pictures much brighter than the dark place you came from (most of all with HDR).",
+                switches: "",
+                get: |_| false,
+                set: |_, _| {},
+                slider: Some(crate::settings::Slider { get: |_| screen_level(), set: |_, v| set_screen_level(v), min: SCREEN_LEVEL_MIN, step: 0.05, shown: None }),
             },
         );
     }
@@ -332,6 +434,7 @@ struct Art<'w> {
     images: Option<ResMut<'w, Assets<Image>>>,
     formats: Option<Res<'w, CompressedImageFormatSupport>>,
     prefer_location: Option<Res<'w, LocationLoadScreens>>,
+    fade_in: Option<Res<'w, FadeIn>>,
     /// Absent, or with no runtime yet, under the start's screen: the records' pictures then.
     script: Option<Res<'w, crate::script::ScriptState>>,
     look: ResMut<'w, Look>,
@@ -373,7 +476,8 @@ fn begin_start(
     let to = location.interior.map(|c| Destination { interior: Some(c), exterior: None });
     set_turn(&mut loading, false);
     info!("loading screen: the start is held until the world can be played");
-    spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref());
+    loading.handed_screen = std::env::var(HANDED_SCREEN_ENV).ok().and_then(|s| u32::from_str_radix(&s, 16).ok()).or(loading.handed_screen);
+    spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref(), Up::Save);
     clock.pause();
     next.set(PlayState::Loading);
     loading.start = Some(StartHold { started: real.elapsed_secs_f64(), ready: None });
@@ -423,9 +527,10 @@ fn begin(
         let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
         commands.spawn((BlackTravel { down: None }, full, BackgroundColor(Color::BLACK), GlobalZIndex(200), bevy::ui::FocusPolicy::Block));
     } else {
-        let to = (!std::mem::take(&mut loading.generic_next)).then(|| destination(&travel, *location));
+        let real_to = destination(&travel, *location);
+        let to = (!std::mem::take(&mut loading.generic_next)).then_some(real_to);
         loading.plain_once = loading.plain_going_out && location.interior.is_some() && travel.destination(*location).interior.is_none();
-        spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref());
+        spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref(), if real_to.interior.is_some() { Up::TravelInside } else { Up::TravelOutside });
     }
     clock.pause();
     next.set(PlayState::Loading);
@@ -442,8 +547,9 @@ fn destination_text(to: &Destination) -> String {
     }
 }
 
-/// The black a seamless door's travel goes on behind ([`Loading::black_next`]), and since
-/// when it clears (real seconds) once that travel is over.
+/// The black a seamless door's travel goes on behind ([`Loading::black_next`]), or a loading
+/// screen's black after a load that ends outside ([`give_way`]), and since when it clears (real
+/// seconds) once that load is over.
 #[derive(Component)]
 struct BlackTravel {
     down: Option<f64>,
@@ -508,7 +614,7 @@ fn hold(
         loading.cover = true;
         return;
     }
-    spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref());
+    spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref(), if to.is_some() { Up::Save } else { Up::Cover });
     clock.pause();
     loading.cover_from = Some((*state.get(), paused.is_some_and(|p| p.0)));
     next.set(PlayState::Loading);
@@ -521,31 +627,73 @@ fn picture_node() -> Node {
     Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }
 }
 
-/// The screen's nodes: a picture for `to` (for anywhere without it), its tip and the emblem.
-fn spawn_screen(commands: &mut Commands, loading: &mut Loading, art: &mut Art, to: Option<&Destination>) {
+/// What a screen comes up for.
+#[derive(Clone, Copy, PartialEq)]
+enum Up {
+    /// A travel into an interior.
+    TravelInside,
+    TravelOutside,
+    /// A save that loads, or a start in the world, in an interior or not.
+    Save,
+    /// The way back to the main menu and other waits for no place.
+    Cover,
+}
+
+impl Up {
+    /// The picture and tip change once ([`change_picture`]).
+    fn changes(self) -> bool {
+        matches!(self, Up::TravelOutside | Up::Save)
+    }
+}
+
+/// Whether the screen of a travel to `to` is the emblem alone on black, as the original's is
+/// through a door into an interior, one with a screen of its own included [observed
+/// 2027-01-01: 11 doors, loading-screens.md §4b]; not a save's made inside. With the player's
+/// Location-specific loading screens on, an interior that has screens of its own still shows
+/// them: that row asks for them by name [design].
+fn emblem_alone(screens: &[LoadScreen], to: &Destination, prefer_location: bool) -> bool {
+    to.interior.is_some() && !(prefer_location && screens.iter().any(|s| s.belongs_to(to)))
+}
+
+/// The second screen of a load that changes its picture: another record than `first`, with another
+/// picture, by further rolls; `None` if none comes up (too few records) [design].
+fn second_screen<'a>(screens: &'a [LoadScreen], first: &LoadScreen, to: &Destination, rolls: impl Iterator<Item = u64>, prefer_location: bool) -> Option<&'a LoadScreen> {
+    rolls.take(16).filter_map(|r| choose_with(screens, to, r, prefer_location)).find(|s| s.form_id != first.form_id && (s.texture.is_none() || s.texture != first.texture))
+}
+
+/// The screen's nodes: a picture for `to` (for anywhere without it), its tip and the emblem;
+/// the second picture and tip too, hidden, when they change ([`Up::changes`]).
+fn spawn_screen(commands: &mut Commands, loading: &mut Loading, art: &mut Art, to: Option<&Destination>, up: Up) {
     let anywhere = Destination { interior: None, exterior: None };
     let to = to.unwrap_or(&anywhere);
     loading.shown += 1;
     let plain = std::mem::take(&mut loading.plain_once);
+    let handed = loading.handed_screen.take();
     let prefer_location = loading.prefer_location || art.prefer_location.as_deref().is_some_and(|s| s.0);
-    let screen = art.screens.as_deref().filter(|_| !plain).and_then(|s| choose_with(&s.0, to, roll(loading.shown), prefer_location));
+    let screens = art.screens.as_deref().map_or(&[][..], |s| &s.0);
+    let bare = up == Up::TravelInside && emblem_alone(screens, to, prefer_location);
+    let shown = loading.shown;
+    let (first, second) = if plain || bare {
+        (None, None)
+    } else if let Some(s) = handed.and_then(|id| screens.iter().find(|s| s.form_id == id)) {
+        (Some(s), None)
+    } else {
+        let first = choose_with(screens, to, roll(shown), prefer_location);
+        let second = first.filter(|_| up.changes()).and_then(|f| second_screen(screens, f, to, (1..).map(|n| roll(shown.wrapping_add(n << 16))), prefer_location));
+        (first, second)
+    };
+    // (Cloned, so that their textures can be read from `art`.)
+    let (first, second) = (first.cloned(), second.cloned());
     if plain {
         info!("loading screen: out of an interior, no picture (tweak)");
     }
-    let script = art.script.as_deref();
-    let path = screen.and_then(|s| picture_path(s, script));
-    let picture = match (path, art.data.as_deref(), art.textures.as_mut(), art.images.as_mut()) {
-        (Some(path), Some(data), Some(textures), Some(images)) => textures.get(path, true, data, images, art.formats.as_deref()),
-        _ => None,
-    };
+    // What the run that takes over while a save loads goes on with.
+    loading.screen_shown = second.as_ref().or(first.as_ref()).filter(|_| up.changes()).map(|s| s.form_id);
+    let picture = first.as_ref().map(|s| read_picture(s, art));
     info!(
         "loading screen up: {} ({}) for {}",
-        screen.map_or("none".to_string(), |s| s.edid.clone().unwrap_or_else(|| format!("{:08X}", s.form_id))),
-        match (path, picture.is_some()) {
-            (Some(p), true) => p.to_string(),
-            (Some(p), false) => format!("{p}: not shown"),
-            (None, _) => "no picture".to_string(),
-        },
+        first.as_ref().map_or(if bare { "the emblem alone" } else { "none" }.to_string(), screen_name),
+        picture.as_ref().map_or("no picture", |(said, _)| said.as_str()),
         destination_text(to),
     );
     let root = commands
@@ -558,17 +706,131 @@ fn spawn_screen(commands: &mut Commands, loading: &mut Loading, art: &mut Art, t
             bevy::ui::FocusPolicy::Block,
         ))
         .id();
-    if let Some(image) = picture {
-        commands.spawn((ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, picture_node(), ChildOf(root)));
+    if let (Some(screen), Some((_, image))) = (&first, picture) {
+        spawn_face(commands, root, screen, image, loading.hide_tips, Showing::First);
     }
-    // Drawn by `look::fit_tip` (this frame too). No text, no band.
-    if let Some(text) = screen.map(|s| s.text.trim()).filter(|t| !t.is_empty() && !loading.hide_tips) {
-        let style = screen.and_then(|s| s.tip).unwrap_or(TipStyle::FALLBACK);
-        let node = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
-        commands.spawn((look::Tip { text: text.to_string(), style, drawn_for: None }, node, ChildOf(root)));
+    if let Some(screen) = &second {
+        let (said, image) = read_picture(screen, art);
+        debug!("loading screen: the second picture will be {} ({said})", screen_name(screen));
+        spawn_face(commands, root, screen, image, loading.hide_tips, Showing::Second);
+        commands.entity(root).insert(ChangeDue { since: None });
     }
     if let (Some(data), Some(images)) = (art.data.as_deref(), art.images.as_mut()) {
         look::spawn_emblem(commands, root, &mut art.look, data, images, bc_supported(art.formats.as_deref()));
+    }
+    // Over the picture, tip and emblem: black down to what the Loading screen brightness row
+    // leaves, with the fade-in row on clearing to it over `SCREEN_FADE_IN` (`screen_fade`).
+    // Under the loading shot test aid (a shot of the screen as it looks) it starts cleared.
+    let fade = art.fade_in.as_deref().is_some_and(|f| f.0) && std::env::var_os("NVF_PLAY_TEST_LOADING_SHOT").is_none();
+    if fade || screen_level() < 1.0 {
+        let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
+        let since = (!fade).then_some(f64::NEG_INFINITY);
+        commands.spawn((ScreenFade { since, done: !fade }, full, BackgroundColor(Color::BLACK.with_alpha(cover_alpha(if fade { 1.0 } else { 0.0 }, screen_level()))), ZIndex(1), ChildOf(root)));
+    }
+}
+
+/// The cover's alpha for `left` of the fade still to go and the row's `level`: the picture
+/// keeps `level` of its light once the fade is over.
+fn cover_alpha(left: f32, level: f32) -> f32 {
+    1.0 - level * (1.0 - left)
+}
+
+/// The black a loading screen comes up out of, and since when (real seconds).
+#[derive(Component)]
+struct ScreenFade {
+    since: Option<f64>,
+    /// The black has cleared (logged).
+    done: bool,
+}
+
+/// How much of the black is left `t` real seconds into a screen: none from
+/// [`SCREEN_FADE_IN`]. The picture's light rises with the square of the time (it is linear
+/// light under the black), so its brightness rises about evenly to the eye [design].
+fn fade_left(t: f32) -> f32 {
+    let x = (t / SCREEN_FADE_IN).clamp(0.0, 1.0);
+    1.0 - x * x
+}
+
+/// A loading screen's black clearing: from its first frame, in real time, so long frames
+/// under the screen step it on and never hold it; it stays at what the Loading screen
+/// brightness row leaves (gone at 100%). Behind a window still hidden ([`Loading::unseen`]: a
+/// run that takes over from another, whose screen is the one seen) it is cleared at once: the
+/// window would come up in the middle of the fade, a dip to dark in a screen that stays up.
+fn screen_fade(mut commands: Commands, loading: Res<Loading>, real: Res<Time<Real>>, mut fades: Query<(Entity, &mut BackgroundColor, &mut ScreenFade)>) {
+    let now = real.elapsed_secs_f64();
+    for (e, mut bg, mut fade) in &mut fades {
+        if loading.unseen && !fade.done {
+            (fade.since, fade.done) = (Some(f64::NEG_INFINITY), true);
+        }
+        let since = *fade.since.get_or_insert(now);
+        let left = fade_left((now - since) as f32);
+        let level = screen_level();
+        if left <= 0.0 && !fade.done {
+            fade.done = true;
+            info!("loading screen: up out of black after {:.2} s, {:.0}% of its light", now - since, level * 100.0);
+        }
+        if left <= 0.0 && level >= 1.0 {
+            commands.entity(e).despawn();
+            continue;
+        }
+        bg.0.set_alpha(cover_alpha(left, level));
+    }
+}
+
+/// A screen's record for the log.
+fn screen_name(s: &LoadScreen) -> String {
+    s.edid.clone().unwrap_or_else(|| format!("{:08X}", s.form_id))
+}
+
+/// The picture of `screen` and what the log says of it.
+fn read_picture(screen: &LoadScreen, art: &mut Art) -> (String, Option<Handle<Image>>) {
+    let Some(path) = picture_path(screen, art.script.as_deref()).map(str::to_string) else { return ("no picture".to_string(), None) };
+    let image = match (art.data.as_deref(), art.textures.as_mut(), art.images.as_mut()) {
+        (Some(data), Some(textures), Some(images)) => textures.get(&path, true, data, images, art.formats.as_deref()),
+        _ => None,
+    };
+    (if image.is_some() { path } else { format!("{path}: not shown") }, image)
+}
+
+/// A screen's picture and tip under `root`; the second's hidden until [`change_picture`].
+fn spawn_face(commands: &mut Commands, root: Entity, screen: &LoadScreen, image: Option<Handle<Image>>, hide_tips: bool, which: Showing) {
+    let seen = if which == Showing::First { Visibility::Inherited } else { Visibility::Hidden };
+    if let Some(image) = image {
+        commands.spawn((ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, picture_node(), which, seen, ChildOf(root)));
+    }
+    // Drawn by `look::fit_tip` (this frame too). No text, no band.
+    let text = screen.text.trim();
+    if !text.is_empty() && !hide_tips {
+        let style = screen.tip.unwrap_or(TipStyle::FALLBACK);
+        let node = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
+        commands.spawn((look::Tip { text: text.to_string(), style, drawn_for: None }, node, which, seen, ChildOf(root)));
+    }
+}
+
+/// [`CHANGE_SECS`] after the first picture of such a load ([`Up::changes`]) came up, the second and
+/// its tip take its place in one frame, as a hard cut [observed: loading-screens.md §4b]. Under
+/// the start's screen the count begins once the window shows it (`Loading::world_held`). A load
+/// over by then shows one picture: it is not held for the other. With the Loading screen fade-in
+/// row on the count begins once the black has cleared ([`ScreenFade`]) [design: 0.3 s in, the
+/// first picture has a quarter of its light and would hardly be seen].
+fn change_picture(mut commands: Commands, loading: Res<Loading>, real: Res<Time<Real>>, mut roots: Query<(Entity, &mut ChangeDue), With<LoadingRoot>>, fades: Query<(&ScreenFade, &ChildOf)>, mut faces: Query<(Entity, &Showing, &mut Visibility)>) {
+    let now = real.elapsed_secs_f64();
+    for (root, mut due) in &mut roots {
+        if loading.world_held() || fades.iter().any(|(f, of)| of.parent() == root && !f.done) {
+            continue;
+        }
+        let since = *due.since.get_or_insert(now);
+        if now - since < CHANGE_SECS {
+            continue;
+        }
+        for (e, which, mut seen) in &mut faces {
+            match which {
+                Showing::First => commands.entity(e).despawn(),
+                Showing::Second => *seen = Visibility::Inherited,
+            }
+        }
+        commands.entity(root).remove::<ChangeDue>();
+        info!("loading screen: its second picture after {:.2} s", now - since);
     }
 }
 
@@ -842,7 +1104,7 @@ fn finish(
     real: Res<Time<Real>>,
     mut clock: ResMut<Time<Virtual>>,
     mut next: ResMut<NextState<PlayState>>,
-    roots: Query<Entity, With<LoadingRoot>>,
+    (roots, location): (Query<Entity, With<LoadingRoot>>, Res<Location>),
     (keys, mouse): (Option<Res<ButtonInput<KeyCode>>>, Option<Res<ButtonInput<MouseButton>>>),
 ) {
     // The player's tweak: the screen waits for a press once all is in [design: docs/design/tweaks.md].
@@ -855,7 +1117,8 @@ fn finish(
         }
         loading.waiting_click = false;
         info!("loading screen: taken down on a press (tweak)");
-        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64());
+        let fades = !loading.clicked_after_travel || location.interior.is_none();
+        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64(), fades);
         clock.unpause();
         next.set(PlayState::Playing);
         return;
@@ -986,7 +1249,7 @@ fn finish(
         info!("loading screen: all is in, waiting for a press (tweak)");
         return;
     }
-    uncover(&mut commands, &roots, scripts.as_deref(), now);
+    uncover(&mut commands, &roots, scripts.as_deref(), now, starting || location.interior.is_none());
     clock.unpause();
     next.set(PlayState::Playing);
 }
@@ -1339,6 +1602,56 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_comes_up_out_of_black_and_the_black_goes() {
+        assert_eq!(fade_left(0.0), 1.0);
+        assert_eq!(fade_left(SCREEN_FADE_IN), 0.0);
+        assert_eq!(fade_left(10.0), 0.0, "a long frame ends it");
+        let mut last = 1.0;
+        for i in 1..=60 {
+            let left = fade_left(SCREEN_FADE_IN * i as f32 / 60.0);
+            assert!(left < last, "{i}: {left} not below {last}");
+            last = left;
+        }
+        // Half way through, a quarter of the picture's light.
+        assert!((fade_left(SCREEN_FADE_IN / 2.0) - 0.75).abs() < 1e-6);
+    }
+
+    /// The cover's alpha over a travel's screen in its first frames (`None`: no cover).
+    fn cover_in_first_frames(fade_in: bool, unseen: bool) -> Vec<Option<f32>> {
+        let mut app = app();
+        app.world_mut().resource_mut::<FadeIn>().0 = fade_in;
+        app.world_mut().resource_mut::<Loading>().unseen = unseen;
+        app.update();
+        let t = Travel { world: None, interior: Some(0x106185), feet: [1.0, 2.0, 3.0], heading_deg: 0.0, pitch_deg: None };
+        app.world_mut().write_message(TravelRequest(t));
+        (0..2)
+            .map(|_| {
+                app.update();
+                app.world_mut().query_filtered::<&BackgroundColor, With<ScreenFade>>().iter(app.world()).next().map(|c| c.0.alpha())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_screen_fades_in_only_with_the_row_on_and_never_in_a_run_that_takes_over() {
+        assert!(!FadeIn::default().0, "off by default, as the original");
+        assert_eq!(cover_in_first_frames(false, false), [None, None], "off: the full picture from the first frame");
+        let on = cover_in_first_frames(true, false);
+        assert!(on.iter().all(|a| a.is_some_and(|a| a > 0.9)), "on: still near black: {on:?}");
+        assert_eq!(cover_in_first_frames(true, true).last(), Some(&None), "window still hidden: no fade to come up in");
+    }
+
+    #[test]
+    fn the_row_leaves_its_part_of_the_light_once_the_fade_is_over() {
+        assert_eq!(cover_alpha(1.0, 0.4), 1.0, "black at the start whatever the row");
+        assert!((cover_alpha(0.0, 0.4) - 0.6).abs() < 1e-6, "40% of the light kept");
+        assert_eq!(cover_alpha(0.0, 1.0), 0.0, "at 100% the picture as the original");
+        set_screen_level(0.0);
+        assert_eq!(screen_level(), SCREEN_LEVEL_MIN);
+        set_screen_level(1.0);
+    }
+
+    #[test]
     fn the_picture_covers_the_window() {
         let picture = Vec2::new(1024.0, 512.0);
         // A window less wide than the picture: full height, cropped left and right.
@@ -1394,6 +1707,195 @@ mod tests {
             assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 1);
             assert_eq!(app.world_mut().query::<&look::Tip>().iter(app.world()).count(), tips, "{text:?}");
         }
+    }
+
+    /// Six made-up screens for anywhere and one of its own for interior 0x100.
+    fn some_screens() -> Screens {
+        let mut all: Vec<LoadScreen> = (1..=6)
+            .map(|n| LoadScreen { form_id: n, edid: None, texture: Some(format!("made\\up{n}.dds")), text: format!("Tip {n}."), locations: Vec::new(), main_menu: false, tip: None })
+            .collect();
+        all.push(LoadScreen { form_id: 7, locations: vec![fnv_world::loadscreen::ScreenLocation::Direct(0x100)], text: "Tip 7.".into(), texture: None, ..all[0].clone() });
+        Screens(all)
+    }
+
+    /// The tips there are: text and whether shown.
+    fn tips(app: &mut App) -> Vec<(String, bool)> {
+        app.world_mut().query::<(&look::Tip, &Visibility)>().iter(app.world()).map(|(t, v)| (t.text.clone(), *v != Visibility::Hidden)).collect()
+    }
+
+    const INSIDE: Travel = Travel { world: None, interior: Some(0x100), feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None };
+    const OUTSIDE: Travel = Travel { world: Some(0x1234), interior: None, feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None };
+
+    /// A travel into an interior shows no picture and no tip, though the interior has a screen of
+    /// its own; with Location-specific loading screens on, that screen. A save made inside, by
+    /// its cover or at the start, shows one and has another to change to.
+    #[test]
+    fn only_a_travel_into_an_interior_shows_the_emblem_alone() {
+        for by in ["travel", "cover", "start"] {
+            let mut app = app();
+            app.insert_resource(some_screens());
+            match by {
+                "travel" => drop(app.world_mut().write_message(TravelRequest(INSIDE))),
+                "cover" => drop(app.world_mut().write_message(CoverRequest { to: Some(Destination { interior: Some(0x100), exterior: None }) })),
+                _ => {
+                    app.insert_resource(Location { world: 0xDA726, interior: Some(0x100) }).insert_resource(StartCover);
+                }
+            }
+            app.update();
+            assert!(app.world().resource::<Loading>().active(), "{by}");
+            assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 1, "{by}: its black and emblem");
+            let save = by != "travel";
+            let shown: Vec<bool> = tips(&mut app).into_iter().map(|t| t.1).collect();
+            assert_eq!((shown.len(), shown.iter().filter(|s| **s).count()), if save { (2, 1) } else { (0, 0) }, "{by}");
+            assert_eq!(app.world().resource::<Loading>().screen_shown.is_some(), save, "{by}: for the new run");
+        }
+        let mut app = app();
+        app.insert_resource(some_screens()).insert_resource(LocationLoadScreens(true));
+        app.world_mut().write_message(TravelRequest(INSIDE));
+        app.update();
+        assert_eq!(tips(&mut app), [("Tip 7.".to_string(), true)], "the row on: its own, and no second");
+    }
+
+    /// A load that ends outside changes its tip once, after [`CHANGE_SECS`], in one frame.
+    #[test]
+    fn outside_the_picture_changes_once() {
+        for cover in [false, true] {
+            let mut app = app();
+            app.insert_resource(some_screens());
+            app.world_mut().resource_mut::<Loading>().render_busy = true;
+            if cover {
+                app.world_mut().write_message(CoverRequest { to: Some(Destination { interior: None, exterior: Some((0x1234, (0, 0))) }) });
+            } else {
+                app.world_mut().write_message(TravelRequest(OUTSIDE));
+            }
+            app.update();
+            let first = tips(&mut app);
+            assert_eq!(first.len(), 2);
+            assert_eq!(first.iter().filter(|t| t.1).count(), 1, "one shown: {first:?}");
+            assert_ne!(first[0].0, first[1].0);
+            let second = first.iter().find(|t| !t.1).unwrap().0.clone();
+            let t0 = std::time::Instant::now();
+            while tips(&mut app).len() == 2 {
+                assert!(t0.elapsed().as_secs_f64() < 10.0, "never changed");
+                app.update();
+            }
+            assert!(t0.elapsed().as_secs_f64() > CHANGE_SECS * 0.8, "not at once");
+            assert_eq!(tips(&mut app), [(second.clone(), true)]);
+            let id = app.world().resource::<Loading>().screen_shown.expect("for the new run");
+            assert_eq!(format!("Tip {id}."), second, "the new run goes on with the second");
+            std::thread::sleep(std::time::Duration::from_secs_f64(CHANGE_SECS * 1.2));
+            app.update();
+            app.update();
+            assert_eq!(tips(&mut app), [(second, true)], "once");
+        }
+    }
+
+    /// With the fade-in row on, [`CHANGE_SECS`] count from the black's end: the first picture is
+    /// seen at its full light for as long as without the fade.
+    #[test]
+    fn with_the_fade_in_on_the_picture_changes_only_once_the_black_has_cleared() {
+        let mut app = app();
+        app.insert_resource(some_screens());
+        app.world_mut().resource_mut::<FadeIn>().0 = true;
+        app.world_mut().resource_mut::<Loading>().render_busy = true;
+        app.world_mut().write_message(TravelRequest(OUTSIDE));
+        app.update();
+        let (t0, mut cleared) = (std::time::Instant::now(), None);
+        while tips(&mut app).len() == 2 {
+            assert!(t0.elapsed().as_secs_f64() < 10.0, "never changed");
+            app.update();
+            if cleared.is_none() && app.world_mut().query::<&ScreenFade>().iter(app.world()).all(|f| f.done) {
+                cleared = Some(t0.elapsed().as_secs_f64());
+                assert_eq!(tips(&mut app).len(), 2, "not while it clears");
+            }
+        }
+        let cleared = cleared.expect("the black cleared first");
+        assert!(cleared > f64::from(SCREEN_FADE_IN) * 0.8, "{cleared}");
+        assert!(t0.elapsed().as_secs_f64() - cleared > CHANGE_SECS * 0.8, "the whole time after it");
+    }
+
+    /// The run that takes over while a save loads goes on with the old one's screen, unchanged;
+    /// a start with none handed over changes once the window has shown its first.
+    #[test]
+    fn a_start_goes_on_with_the_screen_handed_over() {
+        let mut app = app();
+        app.insert_resource(some_screens()).insert_resource(StartCover);
+        app.world_mut().resource_mut::<Loading>().handed_screen = Some(4);
+        app.update();
+        assert_eq!(tips(&mut app), [("Tip 4.".to_string(), true)]);
+        assert_eq!(app.world_mut().query::<&ChangeDue>().iter(app.world()).count(), 0);
+
+        let mut app = self::app();
+        app.insert_resource(some_screens()).insert_resource(StartCover);
+        app.world_mut().resource_mut::<Loading>().render_busy = true;
+        app.update();
+        std::thread::sleep(std::time::Duration::from_secs_f64(CHANGE_SECS * 1.2));
+        app.update();
+        app.update();
+        assert_eq!(tips(&mut app).len(), 2, "not counted before the window shows the first");
+        app.world_mut().resource_mut::<Loading>().picture_hold = None;
+        app.update();
+        std::thread::sleep(std::time::Duration::from_secs_f64(CHANGE_SECS * 1.2));
+        app.update();
+        app.update();
+        assert_eq!(tips(&mut app).len(), 1);
+    }
+
+    /// The screen's black clears over the world, its picture gone at once; after a travel into an
+    /// interior, and only there, everything goes in one frame.
+    #[test]
+    fn the_world_fades_up_but_after_a_travel_inside() {
+        for (start, interior) in [(false, false), (false, true), (true, false), (true, true)] {
+            let inside = interior && !start;
+            let mut app = app();
+            app.insert_resource(some_screens());
+            // (Physics moves the player; here the test does.)
+            let there = Location { world: 0x1234, interior: interior.then_some(0x100) };
+            if start {
+                app.insert_resource(there).insert_resource(StartCover);
+                app.update();
+                app.world_mut().resource_mut::<Loading>().picture_hold = None;
+            } else {
+                app.world_mut().write_message(TravelRequest(if inside { INSIDE } else { OUTSIDE }));
+                app.update();
+                app.insert_resource(there);
+            }
+            let t0 = std::time::Instant::now();
+            while app.world().resource::<Loading>().active() {
+                assert!(t0.elapsed().as_secs_f64() < 10.0);
+                app.update();
+            }
+            let black = |app: &mut App| app.world_mut().query_filtered::<&BackgroundColor, With<BlackTravel>>().iter(app.world()).map(|b| b.0.alpha()).next();
+            assert_eq!(tips(&mut app), [], "the picture and tip gone at once");
+            assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 0);
+            assert_eq!(black(&mut app), (!inside).then_some(1.0), "the frame it comes down");
+            if inside {
+                continue;
+            }
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            app.update();
+            let a = black(&mut app).expect("clearing");
+            assert!(a > 0.0 && a < 1.0, "{a}");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            app.update();
+            app.update();
+            assert_eq!(black(&mut app), None, "cleared");
+        }
+    }
+
+    /// The second screen is another record with another picture; none when there is no other.
+    #[test]
+    fn the_second_screen_differs_from_the_first() {
+        let Screens(all) = some_screens();
+        let to = Destination { interior: None, exterior: Some((0x1234, (0, 0))) };
+        for n in 0..200u64 {
+            let second = second_screen(&all, &all[0], &to, (n..).map(|k| k * 2), false).expect("five others");
+            assert_ne!(second.form_id, 1);
+        }
+        let mut twin = all[0].clone();
+        twin.form_id = 9;
+        assert_eq!(second_screen(&[all[0].clone(), twin], &all[0], &to, 0.., false), None, "the same picture is no change");
     }
 
     /// SetLoadScreenTexture: a screen shows the picture a script gave its record, the last one
@@ -1832,6 +2334,7 @@ mod tests {
             loading
         };
         let mut world = World::new();
+        world.insert_resource(Location { world: 0xDA726, interior: None });
         world.insert_resource(ready_cover());
         let mut real = Time::<Real>::default();
         real.advance_by(std::time::Duration::from_secs_f64(SETTLE_SECS * 2.0));
@@ -2128,15 +2631,16 @@ mod tests {
     fn location_load_screens_consumer_prefers_matching_screen_when_enabled_and_preserves_vanilla_when_off() {
         use fnv_world::loadscreen::ScreenLocation;
 
-        const CELL: u32 = 0x106FE5;
+        // A place outside: inside, without the row, no screen is picked at all.
+        const TOWN: u32 = 0x106FE5;
         let screens = vec![
             LoadScreen { form_id: 1, edid: Some("GenericA".into()), texture: None, text: "Generic tip".into(), locations: vec![], main_menu: false, tip: None },
             LoadScreen {
                 form_id: 2,
-                edid: Some("SaloonOwn".into()),
+                edid: Some("TownOwn".into()),
                 texture: None,
-                text: "Saloon tip".into(),
-                locations: vec![ScreenLocation::Direct(CELL)],
+                text: "Town tip".into(),
+                locations: vec![ScreenLocation::Direct(TOWN)],
                 main_menu: false,
                 tip: None,
             },
@@ -2149,10 +2653,10 @@ mod tests {
             app.update();
             let mut tips = Vec::new();
             for _ in 0..8 {
-                let t = Travel { world: None, interior: Some(CELL), feet: [1.0, 2.0, 3.0], heading_deg: 0.0, pitch_deg: None };
+                let t = Travel { world: Some(TOWN), interior: None, feet: [1.0, 2.0, 3.0], heading_deg: 0.0, pitch_deg: None };
                 app.world_mut().write_message(TravelRequest(t));
                 app.update();
-                let tip = app.world_mut().query::<&look::Tip>().iter(app.world()).next().expect("tip spawned").text.clone();
+                let tip = app.world_mut().query::<(&look::Tip, &Visibility)>().iter(app.world()).find(|(_, v)| **v != Visibility::Hidden).expect("tip spawned").0.text.clone();
                 tips.push(tip);
                 until_down(&mut app);
             }
@@ -2164,14 +2668,14 @@ mod tests {
         // the mix is checked over fixed rolls (8 clock rolls all fell on one screen about 1
         // run in 128, #5641).
         let vanilla = run_trips(false);
-        assert!(vanilla.iter().all(|t| t == "Generic tip" || t == "Saloon tip"), "off picks among the screens: {vanilla:?}");
-        let to = Destination { interior: Some(CELL), exterior: None };
+        assert!(vanilla.iter().all(|t| t == "Generic tip" || t == "Town tip"), "off picks among the screens: {vanilla:?}");
+        let to = Destination { interior: None, exterior: Some((TOWN, (0, 0))) };
         let fixed: Vec<&str> = (0..64u64).filter_map(|r| choose_with(&screens, &to, r, false)).map(|s| s.text.as_str()).collect();
         assert!(fixed.contains(&"Generic tip"), "off must still pick generic screens: {fixed:?}");
-        assert!(fixed.contains(&"Saloon tip"), "off must also pick location screens: {fixed:?}");
+        assert!(fixed.contains(&"Town tip"), "off must also pick location screens: {fixed:?}");
 
-        // Enabled: every trip to CELL chooses the matching location-specific screen.
+        // Enabled: every trip to TOWN chooses the matching location-specific screen.
         let preferred = run_trips(true);
-        assert!(preferred.iter().all(|t| t == "Saloon tip"), "on must prefer matching location screens: {preferred:?}");
+        assert!(preferred.iter().all(|t| t == "Town tip"), "on must prefer matching location screens: {preferred:?}");
     }
 }

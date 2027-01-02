@@ -1239,7 +1239,8 @@ the file while the globals' `_Has360Controller` says a controller is connected, 
 key or the controller's button to `_PCButtonText` by the device in use, whatever is connected, and
 does not draw that picture, so `tiles/key_hints.rs` reads 0 in place of that global on both tiles;
 the rest of the file's condition (a key is given at all) stays [design]. The same is done to every
-button whose `_PCButtonText` the code writes: General's switch, the limb hint, the ITEMS buttons
+button whose `_PCButtonText` the code writes (outside the Pip-Boy the Wait, quantity and tutorial
+menus' too, #11277; the message menu's rows have no key label [documented: list_box_template.xml]): General's switch, the limb hint, the ITEMS buttons
 (§5.2), the DATA hints (§5.3), the repair, repair services, weapon mod, container, barter and
 recipe menus, and VATS. `NVF_PLAY_TEST_TILE_KEYS=<seconds>,…` says which keys show at those times.
 

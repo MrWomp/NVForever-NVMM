@@ -678,10 +678,18 @@ pub fn lock(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn unlock(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if is_terminal(g, r) {
+        let locked = crate::terminal::locked(g, r) != 0;
         crate::terminal::unlock(g, r);
+        if locked {
+            g.note_script_unlock(ctx, r, true);
+        }
         return none();
     }
+    let locked = g.world.lock_of(r).is_some_and(|l| l.locked);
     g.world.unlock(r).map_err(|e| e.to_string())?;
+    if locked {
+        g.note_script_unlock(ctx, r, false);
+    }
     none()
 }
 
@@ -741,7 +749,9 @@ pub fn activate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return none();
     }
     let mode = if a.num_or(1, 0.0) != 0.0 { ActMode::Block } else { ActMode::Default };
+    let lock = g.world.lock_of(target);
     g.activate(actor, target, mode)?;
+    g.note_script_use(ctx, actor, target, lock);
     none()
 }
 

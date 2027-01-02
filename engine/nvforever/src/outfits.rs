@@ -1059,6 +1059,7 @@ pub(crate) mod tests {
             use fnv_actor::records::{Hair, HeadPart};
             world.actors.hairs.insert(HAIR, Hair { model: Some("hair.nif".into()), texture: None, edid: None, name: None, choosable: Default::default() });
             world.actors.head_parts.insert(HEAD_PART, HeadPart { model: Some("headpart.nif".into()), extra: vec![], edid: None, name: None, playable: false });
+            world.actors.races.get_mut(&OTHER).unwrap().hairs.push(HAIR);
             let npc = world.actors.npcs.get_mut(&OTHER).unwrap();
             npc.hair = Some(HAIR);
             npc.head_parts = vec![HEAD_PART];

@@ -99,7 +99,6 @@ pub struct RoomBeamCamera {
     pub beams: Vec<GpuBeam>,
     /// Peak display addition, phase asymmetry, phase cap, and near fade in world units.
     pub tune: Vec4,
-    pub physical: bool,
     /// Each card owns a contiguous range of shafts in `beams`.
     pub cards: Vec<(Entity, Range<usize>)>,
 }
@@ -167,6 +166,14 @@ fn cooled(colour: Vec3, ambient: Vec3, cool: f32) -> Vec3 {
         return colour;
     }
     colour.lerp(ambient / a * luma(colour), cool.clamp(0.0, 1.0))
+}
+
+/// The colour of a card's shafts, display values under either lighting: the card's, cooled
+/// toward the cell's ambient. `None` when it is so faint that a shaft adds less than one
+/// display step at `peak`.
+fn shaft_colour(card: Vec3, ambient: Option<Vec3>, peak: f32) -> Option<Vec3> {
+    let colour = ambient.map_or(card, |a| cooled(card, a, AMBIENT_SHARE));
+    (colour.max_element() * peak * PHASE_CAP >= 1.0 / 255.0).then_some(colour)
 }
 
 /// One model's ray-card fit (`nvf_assets::room_rays::ray_shapes`): read and fitted on a
@@ -338,7 +345,6 @@ fn sync(
 
     let eye = transform.translation();
     let ambient = sky.interior.map(|l| Vec3::from_array(l.ambient.map(|b| b as f32 / 255.0)));
-    let physical = nvf_assets::authored::physical_pbr();
     state.fits.follow_mount(&data.vfs);
     let look = state.look;
     let mut colours = HashMap::new();
@@ -349,12 +355,7 @@ fn sync(
         }
         let Some(xemi) = source.xemi else { continue };
         let Some(colour) = *colours.entry(xemi).or_insert_with(|| emittance.room_ray_colour(&sky, xemi)) else { continue };
-        let colour = ambient.map_or(colour, |a| cooled(colour, a, AMBIENT_SHARE));
-        if colour.max_element() * look.peak * PHASE_CAP < 1.0 / 255.0 {
-            continue;
-        }
-        // The physical-lighting camera composites in linear light.
-        let colour = if physical { colour.max(Vec3::ZERO).powf(2.2) } else { colour };
+        let Some(colour) = shaft_colour(colour, ambient, look.peak) else { continue };
         // A card whose model is still being fitted stays the original card this frame (it is
         // not requested, so the renderer neither removes it nor draws a shaft for it).
         let Some(fits) = state.fits.get(&source.path, || spawn_fit(&data, &source.path)) else { continue };
@@ -395,7 +396,7 @@ fn sync(
     if beams.is_empty() {
         commands.entity(camera).try_remove::<RoomBeamCamera>();
     } else {
-        commands.entity(camera).insert(RoomBeamCamera { beams, tune: look.tuning(), physical, cards: requested });
+        commands.entity(camera).insert(RoomBeamCamera { beams, tune: look.tuning(), cards: requested });
     }
 }
 
@@ -578,6 +579,18 @@ mod tests {
             ["f32", rest @ ..] => rest.iter().map(number).collect(),
             _ => panic!("{name}: not an f32 constant: {tokens:?}"),
         }
+    }
+
+    #[test]
+    fn a_shafts_colour_stays_a_display_value() {
+        let sun = Vec3::new(0.9, 0.7, 0.5);
+        assert_eq!(shaft_colour(sun, None, PEAK), Some(sun), "the card's own");
+        let blue = Vec3::new(0.1, 0.2, 0.4);
+        assert_eq!(shaft_colour(sun, Some(blue), PEAK), Some(cooled(sun, blue, AMBIENT_SHARE)));
+        // The faintest card that gets shafts: one display step at the peak.
+        let step = 1.0 / 255.0 / (PEAK * PHASE_CAP);
+        assert!(shaft_colour(Vec3::splat(step * 1.01), None, PEAK).is_some());
+        assert_eq!(shaft_colour(Vec3::splat(step * 0.99), None, PEAK), None);
     }
 
     /// The compose pass's union bound: its norm is 1 - e^-1 (room_beam_compose.wesl

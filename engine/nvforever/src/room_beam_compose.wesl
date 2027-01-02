@@ -30,6 +30,7 @@ fn beam_add_display(added: vec3<f32>, under: vec3<f32>) -> vec3<f32> {
     return pow(sum, vec3<f32>(2.2));
 }
 
+// Under either lighting the shafts are added as display values: their colour and PEAK are.
 @fragment
 fn beam_compose(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(floor(position.xy));
@@ -41,8 +42,5 @@ fn beam_compose(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     }
     let colour = sum.rgb / sum.a;
     let added = colour * (beam_view.tune.x * beam_union(sum.a));
-    if beam_view.flags.x > 0.5 {
-        return vec4<f32>(src.rgb + added, src.a);
-    }
     return vec4<f32>(beam_add_display(added, src.rgb), src.a);
 }

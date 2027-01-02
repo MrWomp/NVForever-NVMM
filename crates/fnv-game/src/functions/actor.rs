@@ -264,7 +264,7 @@ pub fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     }
     let Ok(formula) = g.world.formula_capacity(actor) else { return };
     let Ok(capacity) = actor_value(g, actor, CARRY_WEIGHT) else { return };
-    let capacity = if actor == FormId::PLAYER_REF { g.entry_point(actor, crate::perks::GET_MAX_CARRY_WEIGHT, capacity).0 } else { capacity };
+    let capacity = if actor == FormId::PLAYER_REF { g.player_weight_entry(crate::perks::GET_MAX_CARRY_WEIGHT, capacity) } else { capacity };
     g.world.set_carry_bonus(actor, capacity - formula as f64);
 }
 
@@ -296,12 +296,12 @@ pub(crate) fn change_effect_modifier(
 /// before the write, not after it (aid-endurance-release.md).
 pub(crate) fn endurance_before_aid_release(g: &Game, actor: FormId) -> Option<f64> {
     use crate::actor_values::{ENDURANCE, HEALTH};
-    let stats = g.stats_def(actor)?;
+    let (stats_id, stats) = g.stats_source(actor)?;
     if g.coop_guest
         || g.world_logic_off
         || g.as_player(actor) == FormId::PLAYER_REF
         || &stats.sig != b"NPC_"
-        || stats.base_health <= 0
+        || g.base_health_of(stats_id, stats) <= 0.0
         || stats.attributes.is_none()
         || !g.present(actor)
         || g.is_dead(actor)

@@ -1683,6 +1683,8 @@ rules hold for every player:
   unarmed blows as the host's own player does: from within 90 degrees of where it
   faces, 60 % is stopped; a power attack breaks through, is dealt whole, and keeps that
   guest's block down for `guard_break` seconds;
+- the host's own player's melee and unarmed blows meet that stand-in's block by the same
+  rule, and the host's player recoils from a stopped one as from an NPC's block;
 - the host's player blocks a guest's frontal melee or unarmed blow with the same
   ready stance and recovery time as against an NPC. Only the host decides the block.
   Damage sent back to a guest is not reduced again on receipt;
@@ -1787,9 +1789,10 @@ animation combos". The player's swings already follow the attack clips' `a:` tex
   of the group named (right → left → right…; fists alternate hands), cut in at once, as
   the player's swing is. The combo ends on a hold, a block, a recoil (its blow was
   blocked), or the target out of reach until the clip ends; the next blow starts again
-  from the weapon's own attack group. So the style's attack chance sets how long combos
-  run: at FalloutNV.esm's default 55 % about one blow in two goes on [hypothesis: the
-  original's rule for when an NPC chains is not documented].
+  from the weapon's own attack group. So the style's attack chance sets how long a
+  person's combos run: with FalloutNV.esm's default style about one blow in two goes on
+  [hypothesis: the original's rule for when an NPC chains is not documented]. A creature's
+  blow first has to be one that chains, about one in seven (§15.1, #9452).
 - **The original's pace** [observed: campaign `creature_blows`, 2026-12-24, #9452; table in
   combat-rules.md §10.2]: against a player standing still, medians of 1.6 s (cazador,
   deathclaw) to 3.4 s (mole rat) between a creature's blows, a sledgehammer mutant 2.2 s,
@@ -1848,6 +1851,50 @@ fails the most often [observed: the records, as above]. The original's pause aft
 attack (observer check 244: 0.1-2.1 s after its follow-through) fits a Hold-Timer pause
 [hypothesis].
 
+**Creatures seldom chain (#9452).** A creature's blow goes on a combo by a chance of its
+own, `CREATURE_COMBO_CHANCE` (0.14), rolled as the blow begins; otherwise its next decision
+waits for the clip's end, as without an `a:` key, and the recovery follows. The value is
+fitted to fights in the open [design]: in the original, of 204 blows by eight creatures, power
+attacks included, that found the standing player still within reach at the key (within the
+distance nine in ten of that fight's swings began from), 28 were followed by one there
+[observed: combat-rules.md §10.2]. **Known gap (#9452):** it is too low where the player can't
+be pushed away. With a fence behind the player the original's creatures went on after 81 of
+123 left and right attacks (same section), so ours strike more slowly there. Ours went on whenever
+the attack roll allowed: for six of the eight a third to over half of the gaps were under
+1.2 s [observed in NVForever, 2026-12-29], against 0 to 18 % in the original. One chance for every creature is a simplification
+[design]: the counts differ by creature, and what decides it there is not known. People are unchanged.
+**A creature walks up to a target a little out of its reach** (`fnv_ai::alert::creature_pace`):
+at its walk while the target is no more than `CREATURE_RUN_BEYOND` (100 units) beyond where
+it stops, at its run farther off, then all the way there. In the original this told 569 of
+630 choices to walk or run after a blow [observed: combat-rules.md §10.2's recordings of
+2026-12-28]; one distance for all creatures is fitted, and the night stalker there runs from
+nearer too. A target that keeps moving away for over `LEAVING_SECONDS` (1.25 s, longer than a
+blow's push lasts), at half the creature's walk or more, it runs after at any distance
+(`fnv_ai::alert::Leaving`) [design]: those recordings are of a player who stood still, and
+behind one who walked backwards a creature that walked trailed for up to 6 s between its
+blows [observed in NVForever, 2026-12-30]. People run as before.
+
+Median gaps between blows, and blows a minute, with both changes; three fights of 65 s each
+against a standing player not in god mode, and the original's [observed in NVForever,
+2026-12-29; combat-rules.md §10.2's recordings of 2026-12-28]. A minute's blows are counted
+from a fight's first to its last: the pushes take the player off the ground creatures walk
+on, on main before the end in some. "Before", combos and pauses were about even for the
+gecko and the radscorpion, which leaves their median unsteady (1.32 and 2.14 s in another
+three fights):
+
+| Creature | Gap before, s | Now | Original | A minute before | Now | Original |
+|---|---|---|---|---|---|---|
+| Deathclaw | 1.33 | 1.60 | 1.63 | 45 | 37 | 36 |
+| Cazador | 1.01 | 1.79 | 1.56 | 47 | 36 | 35 |
+| Fire gecko | 1.34 | 1.68 | 1.76 | 52 | 37 | 34 |
+| Radscorpion | 1.32 | 2.44 | 2.50 | 32 | 25 | 20 |
+| Mole rat | 2.02 | 2.90 | 3.48 | 27 | 18 | 15 |
+| Gecko | 0.55 | 2.28 | 2.48 | 61 | 26 | 23 |
+| Giant rat | 2.00 | 2.64 | 2.20 | 24 | 16 | 21 |
+| Night stalker | 2.36 | 2.73 | 2.22 | 24 | 22 | 25 |
+
+The giant rat and the night stalker are now slower than there: their own recovery is long.
+
 Against the original (the owner's ruling of 2026-12-11: match it): a super mutant with a
 super sledge struck every 2.24 s in the median, 1.64 to 6.81, over three fights of 60 s
 [observed: campaign `creature_blows`, 2026-12-24, combat-rules.md §10.2]; the smoke
@@ -1855,8 +1902,9 @@ scenario's mutant is the same base. An earlier single fight of 8 blows with a sl
 gave 1.87 s [observed: campaign `o38_melee_pace`, 2026-12-11, observer check
 6083-melee-attack-pace]; the 1.9 s of the ruling is that one. **Ruled by the owner on
 2026-12-27: the pace stays as built, 2.2 to 2.4 s, as the longer measurement.** Whether the
-weapon or the short run makes the difference is not known. The original's long pauses, and the mole rat's
-and the gecko's slow pace, are not reproduced: what sets them was not found.
+weapon or the short run makes the difference is not known. The original's long
+pauses, and the mole rat's and the gecko's slow pace, are not reproduced in full: there each hit also pushes the player
+out of reach and the creature has to walk up again (combat-rules.md §10.2).
 
 Log: `npc combat: … recovers from its blows for … s after its swing's last … s`, the swing line's `…; N s
 after its last blow`, and the summary `npc melee pace: N blows began a new run (median …,
@@ -2993,6 +3041,15 @@ fighter or a creature had no answer at all.
   MoveTo'd beside a player still falling into a fight (smoke `ncr-fiends` and the combat
   scenarios on its save) kept theirs about 190 units above the rock they stood on, and
   a fiend counted them out of its reach on open ground (#7316).
+- **No way through a load door** counts: a chase in a fight, and the look for a way, stay in
+  the fighter's own space, as the combat posts do (#3224). Before, a guard at NCRCF whose
+  yard is cut off from the troopers outside planned 5,400 units through the visitors' centre
+  to one 2,000 units away. Past the door he was out of the loaded area, which ended the
+  chase, his package led him out again, and so on two or three times (#11227). Following the
+  player through a door is a rule of its own (docs/spec-notes/combat-door-pursuit.md). The
+  looser limits a body of its own size falls back to (`PathParams::fallback`, #5547) have no
+  load door either: until they did, both rules let one back in where the strict limits found
+  no way.
 - **While out of reach** the AI closes in no more: it goes to the post the combat AI gives
   it, or stands facing its target. Every `REACH_PROBE_SECONDS` (2) it looks for a way that
   reaches (the chase's own aim, `chase_goal`, searched with `NavGraph::can_reach`, not

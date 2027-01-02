@@ -9,8 +9,8 @@
 //! casino and its winnings level (`fnv_game::casino::add_earnings`). At the casino's max
 //! winnings the player is banned: the menu closes after the spin.
 //!
-//! The first time the menu opens the help message `HelpRoulette` comes up over it, as
-//! lockpicking's (`nvf_play::lockpick::help`).
+//! No help comes up over it, the first time either (#11272, roulette.md) [observed: 1.4.0.525
+//! with its add-ons, 2027-01-01, the Atomic Wrangler].
 //!
 //! It is a `PlayState::Menu`: the world and the game clock stand still. To scripts it is
 //! menu [`fnv_game::roulette::MENU_CODE`]. What is on the screen besides the table
@@ -28,7 +28,7 @@
 //! hex>]` as if the table's script asked (min 1, max 200), `seed:<n>` (before `open`),
 //! `bet:<n>` sets the current bet, `at:<point>` moves the marker to a bet point (`D12`,
 //! `S08` …, roulette.md §3), `place`, `remove`, `pocket:<n>` makes the next spin's pocket
-//! (37 for 00), `spin`, `help` closes the help message, `exit` leaves. At exit, when the
+//! (37 for 00), `spin`, `exit` leaves. At exit, when the
 //! menu was asked for: "roulette summary: …".
 
 pub mod screen;
@@ -36,7 +36,6 @@ pub mod screen;
 use nvf_play::casino_speed::CasinoSpeed;
 use crate::coop_tables::roulette::{self as shared, Intent, RouletteNet, Why};
 use crate::coop_tables::Tables;
-use nvf_play::lockpick::Help;
 use nvf_play::pause::{AidTime, Paused};
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, RatedSound};
@@ -130,7 +129,6 @@ pub struct Session {
     pub earnings: i64,
     /// The status lines at the top left (roulette.md §5).
     pub status: Option<[String; 2]>,
-    pub help: Option<Help>,
     /// The last spin's pocket, for the wheel's resting place.
     pub last: Option<u8>,
     /// Banned by the last spin: the menu closes when its result has shown.
@@ -251,7 +249,6 @@ pub enum RouletteInput {
     Bet(u32),
     /// Test aid: the next spin's pocket.
     Pocket(u8),
-    CloseHelp,
     Exit,
 }
 
@@ -319,9 +316,8 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "place" => AidStep::Input(RouletteInput::Place),
                 "remove" => AidStep::Input(RouletteInput::Remove),
                 "spin" => AidStep::Input(RouletteInput::Spin),
-                "help" => AidStep::Input(RouletteInput::CloseHelp),
                 "exit" => AidStep::Input(RouletteInput::Exit),
-                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, at:, place, remove, pocket:, spin, help or exit")),
+                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, at:, place, remove, pocket:, spin or exit")),
             };
             Ok((t, step))
         })
@@ -418,7 +414,7 @@ fn seed(aid: &RouletteAid, casino: FormId, now: f32) -> u64 {
 }
 
 /// Menu resources, shared wheel and local settings read when opening roulette.
-type RouletteExtras<'w> = (ResMut<'w, RouletteStats>, Option<ResMut<'w, nvf_play::corner_messages::CornerMessages>>, Res<'w, nvf_play::bindings::Bindings>, Option<Res<'w, nvf_play::PlayWorld>>, Option<Res<'w, Tables>>, ResMut<'w, RouletteNet>, Option<Res<'w, nvf_play::tweaks::TweakSettings>>);
+type RouletteExtras<'w> = (ResMut<'w, RouletteStats>, Option<ResMut<'w, nvf_play::corner_messages::CornerMessages>>, Option<Res<'w, nvf_play::PlayWorld>>, Option<Res<'w, Tables>>, ResMut<'w, RouletteNet>, Option<Res<'w, nvf_play::tweaks::TweakSettings>>);
 
 #[allow(clippy::too_many_arguments)]
 fn open(
@@ -430,7 +426,7 @@ fn open(
     script: Option<ResMut<ScriptState>>,
     aid: Res<RouletteAid>,
     time: AidTime,
-    (mut stats, mut corner, bindings, play, tables, mut net, tweaks): RouletteExtras,
+    (mut stats, mut corner, play, tables, mut net, tweaks): RouletteExtras,
     mut waiting: Local<Option<(rules::RouletteRequest, f32)>>,
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
@@ -472,16 +468,14 @@ fn open(
     let table = Table::new(asked.min_bet, asked.max_bet);
     let earnings = rt.game.player.casino_earnings.get(&asked.casino).copied().unwrap_or(0);
     rt.game.open_menu(MENU_ROULETTE);
-    let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
     let casino_speed = tweaks.as_deref().map_or_else(CasinoSpeed::default, |t| t.casino_speed);
     info!(
-        "roulette: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, table {}{}, casino speed {}",
+        "roulette: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, table {}, casino speed {}",
         def.name,
         asked.casino,
         table.min_bet,
         table.max_bet,
         def.roulette_model.as_deref().unwrap_or("(none)"),
-        if help.is_some() { "; help message shown (first use)" } else { "" },
         casino_speed.name()
     );
     let bet = table.clamp_bet(5);
@@ -512,7 +506,6 @@ fn open(
         chips,
         earnings,
         status: None,
-        help,
         last: None,
         banned: false,
         forced: None,
@@ -628,11 +621,7 @@ pub fn table_staff(sim: &SimState, table: FormId) -> Vec<FormId> {
 fn keys(keys: nvf_play::pad::ActionButtons<KeyCode>, mouse: nvf_play::pad::ActionButtons<MouseButton>, screen: Res<RouletteScreen>, pointer: Res<RoulettePointer>, over_button: Query<&PointerState, With<Button>>, mut out: MessageWriter<RouletteInput>) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
-    let Some(s) = screen.0.as_ref() else { return };
-    if s.help.is_some() {
-        if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab, KeyCode::Enter]) {
-            out.write(RouletteInput::CloseHelp);
-        }
+    if screen.0.is_none() {
         return;
     }
     if keys.any_just_pressed([KeyCode::KeyR, KeyCode::Escape, KeyCode::Tab]) {
@@ -668,7 +657,6 @@ fn keys(keys: nvf_play::pad::ActionButtons<KeyCode>, mouse: nvf_play::pad::Actio
 fn buttons(
     screen: Res<RouletteScreen>,
     pressed: Query<(&PointerState, &screen::RouletteButton), Changed<PointerState>>,
-    help_close: Query<(&PointerState, &nvf_play::lockpick::screen::LockButton), Changed<PointerState>>,
     mut out: MessageWriter<RouletteInput>,
 ) {
     if screen.0.is_none() {
@@ -678,10 +666,6 @@ fn buttons(
         if *i == PointerState::Pressed {
             out.write(b.0.clone());
         }
-    }
-    // The help box's Close (lockpicking's box, `nvf_play::lockpick::help`).
-    if help_close.iter().any(|(i, _)| *i == PointerState::Pressed) {
-        out.write(RouletteInput::CloseHelp);
     }
 }
 
@@ -727,12 +711,6 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
     for cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         match cmd.clone() {
-            RouletteInput::CloseHelp => {
-                if s.help.take().is_some() {
-                    info!("roulette: help message closed");
-                }
-            }
-            _ if s.help.is_some() => {}
             RouletteInput::Exit => {
                 if s.phase == Phase::Betting {
                     if s.coop.is_some() {
@@ -1134,7 +1112,6 @@ pub fn report_progress_fixture(step: usize) -> RouletteScreen {
         chips: 100,
         earnings: 0,
         status: None,
-        help: None,
         last: None,
         banned: false,
         forced: None,
@@ -1212,7 +1189,6 @@ mod tests {
                 chips: 100,
                 earnings: 0,
                 status: None,
-                help: None,
                 last: None,
                 banned: false,
                 forced: None,
@@ -1690,7 +1666,6 @@ mod tests {
                 chips: 100,
                 earnings: 0,
                 status: None,
-                help: None,
                 last: None,
                 banned: false,
                 forced: None,

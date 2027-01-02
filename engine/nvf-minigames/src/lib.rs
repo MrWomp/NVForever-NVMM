@@ -135,18 +135,6 @@ fn sync_minigame_state(screens: ScreenSnapshot, mut out: ResMut<MinigameState>) 
             .as_deref()
             .and_then(|c| c.0.as_ref())
             .map(caravan::Session::hint_at),
-        casino_help_open: screens
-            .blackjack
-            .as_deref()
-            .is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
-            || screens
-                .roulette
-                .as_deref()
-                .is_some_and(|r| r.0.as_ref().is_some_and(|s| s.help.is_some()))
-            || screens
-                .slots
-                .as_deref()
-                .is_some_and(|s| s.0.as_ref().is_some_and(|s| s.help.is_some())),
         armwrestle_open: screens.arm.as_deref().is_some_and(|a| a.0.is_some()),
         armwrestle_hud: screens.arm_seat.as_deref().is_some_and(|a| a.hud),
         drink_contest_active: screens.drink.as_deref().is_some_and(|d| d.0.is_some())

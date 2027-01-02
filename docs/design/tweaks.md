@@ -257,7 +257,7 @@ saves load, and the frame's sync sets them from the settings again.
 
 | Row | INI key | Where |
 |---|---|---|
-| No Minigame Help | `bDisableTutorialMessages` | each minigame's `first_help` |
+| No Minigame Help | `bDisableTutorialMessages` | lockpicking's `first_help` (the casino games show none, #11272) |
 | No Knockdowns in God Mode | `bNoKnockdownInGodmode` | `Game::can_knock_down` |
 | Say My Skill | `bLockpickHackingMessageShowsCurrentSkill` | `lockpick::open`, `terminal` refusal lines |
 | Blood Only on Big Hits (0–50) | `bMinBloodSplatterHealthDamage` | `screen_splatter::take_hurts` |
@@ -286,6 +286,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Row | INI key | Where |
 |---|---|---|
 | Keep Acting Notes | `bDialogueKeepVoiceActingNotes` | `dialogue` spoken line text |
+| Show Who Is Speaking (NVForever's own) | none | `Game::shown_speaker` (`fnv-game/src/line_speaker.rs`): a conversation's line said for somebody else in the room shows that one's name, view, voice and mouth; off by default (docs/spec-notes/dialogue.md §4.1) |
 | Hide Finished Quests | `bHideCompletedQuests` | `pipboy::data::lists` |
 | No Reputation on Map Markers | `bHideMapMarkerFactionReputation` | `pipboy::data::world_map` |
 | No Show Location | `bDisableShowQuestLocation` | `pipboy::data::build` |
@@ -962,7 +963,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bDisableHitShader` | done |  | 1 | already so: NVForever draws no hit shader on the player |
 | `bDisableHolsteredWeaponFOVZoom` | done |  |  | already so: a holstered weapon gives no zoom |
 | `bDisableInteriorFog` | done |  | 1 | No Interior Fog (from the next interior; the threshold option not built) |
-| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick, blackjack, roulette, slots; Caravan not yet) |
+| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick; Caravan not yet) |
 | `bDisableWeaponFOV` | done |  | 1 | No Iron Sight Zoom (the non-sighted option not built) |
 | `bDontSetQuestWhenCompletingObjectives` | done |  |  | No Active Quest After Completing One |
 | `bDontSetQuestWhenObjectivesAdded` | done |  |  | No Active Quest From New Objectives (both quest tweaks keep the Pip-Boy from picking one) |

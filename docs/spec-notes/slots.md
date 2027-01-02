@@ -170,11 +170,13 @@ observed: the five casinos]:
   screen sets it out (the symbols, "= BET x" and the number); F again or Spin hides it
   [hypothesis: the model's `Payout_In`/`Payout_Out` sequences bring the screen in and
   out].
-- The help message `HelpSlots` (0x00172096, Message Box, Auto Display) comes up the first
-  time the menu opens, as roulette's [observed: the flags; hypothesis: once per game].
-  Its box is made smaller about its middle, so that its lines end 40 above the information
-  box and 40 left of the buttons' labels (`casino_hud::help_clear`), as on Caravan's betting
-  screen (caravan.md) [design: the original's placement over this menu is not recorded].
+- No help comes up over the menu, the first time it opens either, though the data has `HelpSlots`
+  (0x00172096, Message Box, Auto Display) [observed: 1.4.0.525 with its add-ons, 2027-01-01, the
+  Atomic Wrangler: opened twice in each of three starts, one of them a new game, and left
+  alone for 12 to 30 s; the help box's menu, code 1059, never became active and its tiles did
+  not exist, while the first lockpicking a minute earlier in the new game did bring up its
+  own] (#11272). The flags alone do not show a message. Not covered: other casinos, a
+  controller, the machine opened by the player's own key instead of a script.
 - Keys besides the file's: Esc and Tab leave, Enter spins [design].
 - Sounds [observed: SOUN records named for them; design: which event each is for]:
   `GAMESlotsActivate` 0x0014D3EB as the menu opens, `GAMESlotsPullLever` 0x001489D3 at a
@@ -270,9 +272,9 @@ observed: the five casinos]:
   shared machine, the payout list's numbers, steps and limits.
 - Smoke `slots` (tools/smoke/scenarios/): a slot machine at The Tops (0x0016546A in
   `TOPSCasino`) activated with 200 chips: its script opens the menu (bets 1 to 75) with
-  the help the first time, a spin of 5 made to stop on three oranges wins 500 on top of the
+  no help, a spin of 5 made to stop on three oranges wins 500 on top of the
   bet, a spin made to stop on one cherry wins 10, a losing spin; screenshots of the
-  help, the reels turning, a result and the payout list.
+  menu just opened, the reels turning, a result and the payout list.
 - Smoke `slots-seated`, `slots-standing`, and the holster variants: The Tops' machine on its stool, Gomorrah's standing.
 - Smoke `slots-3d` and `slots-3d-static`: the reels turning on The Tops' machine
   (its own reel nodes) and on the Atomic Wrangler's static machine, the camera's shots.

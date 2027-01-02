@@ -56,6 +56,18 @@ class Output(unittest.TestCase):
         self.assertEqual(lost, {"load": False, "restart": True, "menu": False})
 
 
+class Hardcore(unittest.TestCase):
+    def test_the_mode_lasts_until_the_game_is_closed(self):
+        got = {(j, m): lines[0].split(">> ")[1][0] for j, markers in output("hardcore_carry_over").items() for m, lines in markers.items()}
+        self.assertEqual(got, {
+            ("saves", "test save"): "0", ("saves", "after SetHardcore 1"): "1",
+            ("fresh", "new game"): "0",
+            ("same-session", "Hardcore save loaded"): "1", ("same-session", "new game"): "1",
+            ("restart-1", "Hardcore save loaded"): "1", ("restart-2", "new game"): "0",
+            ("load-over-load", "Hardcore save"): "1", ("load-over-load", "other save"): "0", ("load-over-load", "Hardcore save again"): "1",
+        })
+
+
 class Jobs(unittest.TestCase):
     def test_each_toggle_is_typed_under_its_marker(self):
         lines = toggles.jobs("test")["load"]

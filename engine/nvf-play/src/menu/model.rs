@@ -573,7 +573,7 @@ fn listing_from(world: &mut World<'_>, holder: FormId, remote: Option<&fnv_sim::
             name: if extra.live { live_name(name) } else { name },
             count,
             weight: it.as_ref().and_then(|i| i.weight),
-            value: it.as_ref().and_then(|i| i.worth()),
+            value: None, // below, as `quest`
             kind,
             equipped: extra.equipped,
             quest: false, // below, once the inventory is no longer borrowed
@@ -593,6 +593,7 @@ fn listing_from(world: &mut World<'_>, holder: FormId, remote: Option<&fnv_sim::
     for r in &mut rows {
         r.quest = world.is_quest_item(r.item);
         r.icon = world.item_icon(r.item);
+        r.value = world.effective_worth(r.item);
     }
     sort_rows(&mut rows);
     let value = rows.iter().map(|r| (r.value.unwrap_or(0) + r.mods_value) as i64 * r.count as i64).sum();
@@ -620,7 +621,7 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
             name: modded_name(display_name(world, s.base), s.extra.mods),
             count: s.count.max(1),
             weight: it.as_ref().and_then(|i| i.weight),
-            value: it.as_ref().and_then(|i| i.worth()),
+            value: world.effective_worth(s.base),
             kind,
             equipped: false,
             quest: world.is_quest_item(s.base),
@@ -1249,6 +1250,10 @@ pub struct MenuModel {
     pub guest: bool,
     /// NPC barter only. The other side is supplied by the peer (#6396).
     counter: Option<vendor::Counter>,
+    /// A vendor shared in co-op: the prices scripts set in the host's game, as both sides
+    /// of the trade have them. An item that is not there has its record's price. `None`
+    /// prices by this game's own ([`World::effective_worth`]): the player's own barter.
+    vendor_prices: Option<BTreeMap<FormId, i32>>,
     /// Inventory: the folder open, if any ([`Folder`]).
     pub folder: Option<Folder>,
     /// Inventory: active Pip-Boy ySI category & subfolder definitions (empty in vanilla or
@@ -1518,7 +1523,7 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
         }
         let it = forms.item(item);
         l.weight += f64::from(it.as_ref().and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
-        l.value += it.as_ref().and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
+        l.value += world.effective_worth(item).unwrap_or(0) as i64 * count as i64;
         if let Some(row) = l.rows.iter_mut().find(|row| row.item == item && row.at.is_none() && row.mods == 0) {
             row.count += count;
             continue;
@@ -1529,7 +1534,7 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             name: display_name(world, item),
             count,
             weight: it.as_ref().and_then(|i| i.weight),
-            value: it.as_ref().and_then(|i| i.worth()),
+            value: world.effective_worth(item),
             kind: it.as_ref().map(|i| i.kind),
             equipped: false,
             quest: world.is_quest_item(item),
@@ -1857,6 +1862,7 @@ impl MenuModel {
             steal: None,
             guest: false,
             counter: None,
+            vendor_prices: None,
             folder: None,
             ysi_categories: fnv_game::yui_ini::YsiCategoryIndex::default(),
             ysi_folder_stack: Vec::new(),
@@ -2369,6 +2375,11 @@ impl MenuModel {
                     add_listing(world, c, &mut l)?;
                 }
                 add_owned_loose(world, t.merchant, &mut l);
+            }
+            if let Some(prices) = &self.vendor_prices {
+                for r in &mut l.rows {
+                    r.value = prices.get(&r.item).copied().or_else(|| world.resolve_item(r.item)?.worth());
+                }
             }
             weights[i] = l.weight;
             t.purse[i] = match counter {

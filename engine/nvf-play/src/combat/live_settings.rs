@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 use fnv_combat::tuning::settings_read;
-use fnv_combat::CombatForms;
+use fnv_combat::{CombatForms, CombatTuning};
 use fnv_sim::world::World as SimWorld;
 
 use super::Combat;
@@ -44,6 +44,7 @@ fn reread(world: &SimWorld, c: &mut Combat) -> Vec<(&'static str, f32)> {
     let changed = apply(world, &mut c.forms);
     if !changed.is_empty() {
         c.rules = c.rules.reread(&c.forms);
+        c.tuning.dt_floor = CombatTuning::floor_of(&c.forms);
         if let Some(v) = c.forms.setting(GRENADE_RESTITUTION) {
             c.tuning.grenade_restitution = v;
         }

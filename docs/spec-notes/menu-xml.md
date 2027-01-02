@@ -430,7 +430,13 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   while leaving standard `layout()` (`Locus::Additive`) and `layout_by_locus()`
   (`Locus::Full`) menus unchanged pending separate verification. With the whole
   `HUDMainMenu` drawn from its tiles, the mods' tiles in it are laid out by
-  `layout_hud_overlay` too, the file's own tiles by `layout()` as before [design]: a mod
+  `layout_hud_overlay` too, the file's own tiles by `layout_hud_file`: the `<rect>` alpha
+  rule, every place added to its parent's as in `layout()` [design]. The one vanilla rect of
+  the HUD with an alpha below 255 is the crosshair prompt's box
+  (`Info/justify_center_hotrect`, a `<rect>` that includes the text button's prefab
+  `text_box.xml`, `alpha` 0) and the box inside it, hidden [observed: the archived
+  `hud_main_menu.xml` built with `fnvtool ui tree`]; until #11194 its 0 hid the prompt's key
+  and word, which the original shows (`screen-strings-observed.md`). A mod
   prompt (Dynamic Interaction Prompts, Nexus `#91449`, version 1.6,
   `menus\prefabs\Naughtilus\DIP_Prompt.xml`, its `DIP_P` rect) whose `<rect>` sets
   `<locus> &false;` and whose children copy that rect's `x` and
@@ -1124,6 +1130,20 @@ Stock XML trait omissions were verified with `fnvtool bsa extract` on
   [design: `<systemcolor>` inheritance (#6742)].
 - `screen`, `strings`, `globals`: all absent (`-999` -> `0`) [observed:
   `wave4_ui_trait_defaults.json`].
+
+**Named but not written.** A name of the file's own (`_x`) that a tile's operators read from
+the tile itself (`me()`, or no `src`) and no file gives is there at 0 for a script, not
+missing at -999 (`input::init_named_traits`, #11230) [hypothesis, from two facts:
+- [observed: observer check 90(f), §3.2] the stock scroll bar's marker names `dragy` and
+  `dragoffsety` in its `y` and writes neither, and both read 0 before any drag, while
+  `mousedown`, which the marker does not name, read -999;
+- [documented: The HUD Editor 2.7.3, `hudtemplates.xml` and its script
+  `FunctionElementPosition`] the bars' pictures add `_x` and `_y` of their own to their place
+  and no file writes them; the script moves a bar by reading them with GetUIFloat, adding
+  the move and writing the sum back, with no test for -999, where its other scripts test
+  for it. At -999 every bar a player moved would leave the screen].
+A trailing `_` (§4.4) makes no trait, the interface's own names (`zoom`) stay missing, and so
+does a name only another tile reads: what those give is not known.
 
 When `sibling(name)` names the tile's own case-insensitive name, NVForever searches only
 preceding siblings in reverse child order (so the first tile of that name resolves to

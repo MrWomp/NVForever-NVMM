@@ -934,6 +934,74 @@ fn shared_vendor_trades_at_the_hosts_prices_whoever_has_the_tweak() {
     }
 }
 
+/// #11187. A price a script set in one game only. The host's goes to the guest, whose menu
+/// shows it for both sides' items; the guest's own counts for nothing there. With an older
+/// game on either side the host's is not told and both keep the records' prices. The host
+/// settles a sale and a purchase at the price shown in every case.
+#[test]
+fn shared_vendor_trades_at_the_hosts_script_prices_whoever_set_them() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    // By the records the pistol sells for 90 and a lid costs 2.2.
+    for (on_host, told, sale, lid) in [(true, true, "45", "33"), (true, false, "90", "2"), (false, true, "90", "2")] {
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let scripted = if on_host { &mut host } else { &mut guest };
+        scripted.mutate_item_override(FormId(PISTOL), |o| o.value = Some(50));
+        scripted.mutate_item_override(FormId(CAN), |o| o.value = Some(30));
+        let sent = if told { vendor::script_prices(&host) } else { Vec::new() };
+        let mut screen = barter(&mut guest);
+        screen.wait_for_vendor();
+        for (side, name, price) in [(Side::Player, "Pistol", sale), (Side::Container, "tin lid", lid)] {
+            let (caps, rows) = barter(&mut host).vendor_stock();
+            screen.set_vendor_prices(&sent);
+            screen.show_vendor(caps, &rows, None);
+            screen.refresh(&mut guest).unwrap();
+            let shown = prices(screen.list(side)).into_iter().find(|r| r.0 == name).unwrap().2;
+            assert_eq!(shown, price, "{name}, on host: {on_host}, told: {told}");
+            select(&mut screen, side, name);
+            screen.apply(&mut guest, Command::One);
+            screen.apply(&mut guest, Command::Accept);
+            let order = screen.vendor_request().unwrap().clone();
+            let Body::Trade { paid, .. } = &order.body else { panic!("no order") };
+            assert_eq!(paid.abs().to_string(), price);
+            let mut shop = barter(&mut host);
+            shop.set_vendor_prices(&sent);
+            let (goods, _) = shop.settle_vendor(&mut host, &order, None).expect("the host agrees to the price shown");
+            screen.vendor_answer(&mut guest, &Vendor { body: Body::Granted(goods), ..order }).unwrap();
+        }
+        assert_eq!((count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAN)), (0, 1));
+        assert_eq!(count(&mut guest, 0x14, CAPS) + count(&mut host, BOX_REF, CAPS), 205, "no caps are made or lost");
+    }
+}
+
+/// #11187. What the guest is told: the prices that are not the record's, of items both games
+/// know by one number, or none when there are too many.
+#[test]
+fn shared_vendor_script_prices_are_bounded_and_name_no_clone() {
+    use nvf_coop::vendor::PRICES_MAX;
+    let mut f = fixture();
+    let lid = f.forms.bases[&FormId(CAN)].clone();
+    let many: Vec<_> = (0..PRICES_MAX as u32).map(|i| FormId(0x10_0000 + i)).collect();
+    for &id in &many {
+        f.forms.bases.insert(id, fnv_sim::forms::BaseForm { id, ..lid.clone() });
+    }
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let clone = FormId(fnv_game::ext_state::nvse_data::CLONE_LOCAL + 1);
+    assert!(w.add_clone_item(clone, FormId(PISTOL)));
+    w.mutate_item_override(clone, |o| o.value = Some(7));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(100));
+    w.mutate_item_override(FormId(RIFLE), |o| o.weight = Some(1.0));
+    w.mutate_item_override(FormId(BOX), |o| o.value = Some(9));
+    assert!(vendor::script_prices(&w).is_empty(), "a clone's, the record's own, none, and no item's");
+    for &id in &many {
+        w.mutate_item_override(id, |o| o.value = Some(50));
+    }
+    assert_eq!(vendor::script_prices(&w).len(), PRICES_MAX);
+    w.mutate_item_override(FormId(CAN), |o| o.value = Some(0));
+    assert!(vendor::script_prices(&w).is_empty());
+}
+
 /// #10692. What the guest may sell is the host's to say, by either tweak: its menu offers
 /// no sale the host refuses, and its own tweak forbids none the host allows.
 #[test]
@@ -1186,6 +1254,28 @@ fn shared_vendor_refuses_a_stale_payout_without_taking_the_sale() {
     assert!(screen.vendor_answer(&mut guest, &refusal).is_none());
     assert_eq!((count(&mut host, BOX_REF, CAPS), count(&mut host, BOX_REF, PISTOL)), (25, 0));
     assert_eq!((count(&mut guest, 0x14, CAPS), count(&mut guest, 0x14, PISTOL)), (5, 1));
+}
+
+/// A price a script set is the one the lists show and the trade asks.
+#[test]
+fn a_script_set_price_is_listed_and_asked() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let price = |w: &mut World<'_>| {
+        let m = barter(w);
+        let row = m.list(Side::Player).rows.iter().find(|r| r.item == FormId(PISTOL)).unwrap();
+        (row.value, row.price.unwrap())
+    };
+    let (value, asked) = price(&mut w);
+    assert_eq!(value, Some(100));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(300));
+    let (value, now) = price(&mut w);
+    assert_eq!(value, Some(300));
+    assert!((now - 3.0 * asked).abs() < 0.01, "{asked} -> {now}");
+    // The column's total too.
+    w.mutate_item_override(FormId(RIFLE), |o| o.value = Some(40));
+    let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    assert_eq!(m.list(Side::Container).value, 200 + 4 + 40 + 1);
 }
 
 #[test]

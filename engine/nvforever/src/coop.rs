@@ -259,6 +259,8 @@ pub const JOIN_PASSWORD_ENV: &str = "NVF_COOP_JOIN_PASSWORD";
 /// with (`nvf_coop::stack::Resume::to_text`): it goes straight back there before it asks
 /// by the lobby's code again ([`carry_join`], [`GoBack`]).
 pub const RESUME_ENV: &str = "NVF_COOP_RESUME";
+/// Last Party request of the character a guest load replaces.
+const PARTY_RESTORE_ENV: &str = "NVF_COOP_PARTY_RESTORE";
 /// A guest's run that a load started asks at the host's address for this long (seconds)
 /// before it joins by the lobby's code again [design: a host that is there answers within
 /// a second; an address that no longer leads to it (a router that forgot the path) never
@@ -865,6 +867,11 @@ impl Plugin for CoopPlugin {
         std::env::remove_var(leave::NO_LOBBY_ENV);
         let join = carried_join();
         let resume = carried_resume();
+        let restore = std::env::var(PARTY_RESTORE_ENV).ok().and_then(|s| s.parse::<u32>().ok());
+        std::env::remove_var(PARTY_RESTORE_ENV);
+        if !ended && join.is_some() && restore.is_some() {
+            app.insert_resource(nvf_play::coop_party::PartyHandoff { restore, last: None });
+        }
         if ended {
             info!("co-op: the lobby ended in the run before: not hosting or joining");
         } else if let Some(port) = c.host {
@@ -921,7 +928,7 @@ impl Plugin for CoopPlugin {
                         // (`checks::unlock`), so nothing comes of them. `share_npcs`,
                         // `share_doors` and the replication readers likewise.
                         take_events,
-                        (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
+                        (social::pump.before(nvf_play::coop_chat::ChatUpdate), voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
                         social_mates,
                         areas::coop_areas,
@@ -1011,9 +1018,6 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
             .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave::<crate::coop::HoldLeave>).run_if(coop_runs), leave::tell_ended))
-            // Skipped before a lobby, their readers may see the last frame's main menu or quit
-            // request on the frame one opens: the game is leaving then anyway.
-            .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
@@ -1028,6 +1032,7 @@ impl Plugin for CoopPlugin {
             // the code mods' local events in single player too.
             .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), opening_kit::give.run_if(coop_runs), codemod_sync::pump, codemod_revive::pump).chain().after(take_events));
         add_story_offer(app);
+        leave::add_quit_systems(app);
         error_dialog::add(app);
     }
 }
@@ -2343,7 +2348,7 @@ fn tell_failed_join(mut coop: ResMut<Coop>, screen: Option<Res<nvf_play::lobby::
     }
 }
 
-fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>) {
+fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>, party: Option<Res<nvf_play::coop_party::PartyHandoff>>) {
     let Some(h) = handoff else { return };
     let coop = &mut *coop;
     // Split screen's lobby, for this PC only, is not handed over: the new run opens it
@@ -2368,9 +2373,13 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         connect::hand_over(coop);
     } else if h.leaving() && h.loading() && coop.is_guest() && !coop.handed_off {
         hand_over_join(coop);
+        if let Some(seq) = party.filter(|_| coop.handed_off).and_then(|p| p.last.or(p.restore)) {
+            std::env::set_var(PARTY_RESTORE_ENV, seq.to_string());
+        }
     } else if !h.leaving() && coop.handed_off && coop.joined_code.is_some() {
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
+        std::env::remove_var(PARTY_RESTORE_ENV);
         let _ = carried_join();
         let code = coop.joined_code.clone().unwrap_or_default();
         if let Some(resume) = carried_resume() {
@@ -2438,6 +2447,8 @@ struct Peer {
     name: String,
     /// States as they came (seconds of `Time`, state), oldest first.
     samples: VecDeque<(f32, PlayerState)>,
+    /// A missed departure left samples from another chat address.
+    stale_chat_position: bool,
     /// Its last state before it changed place or began to load, and when it did
     /// ([`judged_lately`]).
     left_from: Option<(f32, PlayerState)>,
@@ -2590,6 +2601,7 @@ impl Peer {
     /// Its state number `seq` heard at `now`, stamped by its own clock rather than when it
     /// came (`player_clock`, #6391). `speed`: how fast this game's clock runs (0: stopped).
     fn heard(&mut self, now: f32, speed: f32, seq: u32, state: PlayerState) {
+        self.stale_chat_position = false;
         self.heard_at = now;
         // A loading pose is not a step towards the arrival point, even in one worldspace.
         if let Some(was) = self.newest().filter(|s| s.loading() != state.loading() || s.place != state.place) {
@@ -3466,6 +3478,79 @@ fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAu
     inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
 }
 
+fn reconcile_chat(coop: &mut Coop, t: &mut nvf_play::coop_tables::Tables, chat_roster: net::ChatRoster) {
+    // A full event queue can lose the departure and join. Keep the old samples
+    // out of both sides of the hearing check until the next state.
+    let stale: Vec<_> = t.whisper_keys.iter()
+        .filter_map(|(&id, old)| (chat_roster.get(&id) != Some(old)).then_some(id))
+        .collect();
+    for id in stale {
+        if chat_roster.get(&id).map(|p| p.0) != Some(t.whisper_keys[&id].0) {
+            if let Some(peer) = coop.peers.get_mut(&id) {
+                peer.stale_chat_position = true;
+            }
+        }
+        forget_chat(id, true, None, t, &mut coop.actions_in);
+    }
+    // A restarted guest's Hello can change its name without another Joined.
+    // Only replace the name after retiring any public tail under the old one.
+    for (&id, (_, name)) in &chat_roster {
+        if let Some(peer) = coop.peers.get_mut(&id) {
+            peer.name.clone_from(name);
+        }
+    }
+    t.whisper_keys = chat_roster;
+    t.whisper_sync = true;
+}
+
+fn forget_chat(id: u8, host: bool, name: Option<&str>, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_chat::{Kind, Part, NO_ONE}, coop_tables::game};
+    tables.chat_resets.insert(id);
+    tables.whisper_keys.remove(&id);
+    if host {
+        tables.whisper_sync = true;
+    }
+    // A guest addresses a whisper by table. The host also queues separate copies
+    // for each listener, with both participants named inside the part.
+    let old = |from, table, kind, blob: &[u8]| {
+        kind == game::CHAT && Part::decode(social::request_body(blob).1).is_some_and(|part| {
+            part.kind != Kind::Public && (from == id || table == u32::from(id) || (!host || from == NO_ONE) && part.sender == id || part.other == id)
+        })
+    };
+    tables.actions_out.retain(|(table, kind, blob)| {
+        !(host && *kind == game::CHAT && *table == u32::from(id) || old(NO_ONE, *table, *kind, blob))
+    });
+    tables.actions_in.retain(|(from, table, kind, blob)| !old(*from, *table, *kind, blob));
+    inbox.retain(|(from, item)| {
+        let Some(a) = nvf_coop::action::Action::decode(item) else { return true };
+        // Session checked CHAT_FEATURE when the item arrived, before slot reuse.
+        if host && *from == id && a.game == game::CHAT && a.table == game::EVERYONE
+            && Part::decode(&a.blob).is_some_and(|p| p.kind == Kind::Public)
+        {
+            tables.actions_in.push((id, a.table, a.game, a.blob));
+            return false;
+        }
+        if host && *from == id && a.game == game::CHAT {
+            return false; // Never recheck a departed sender under the next player's agreement.
+        }
+        !old(if host { *from } else { a.from }, a.table, a.game, &a.blob)
+    });
+    if host {
+        let mut parts = Vec::new();
+        tables.actions_in.retain_mut(|(from, _, kind, blob)| {
+            if *from == id && *kind == game::CHAT && Part::decode(blob).is_some_and(|p| p.kind == Kind::Public) {
+                parts.push(std::mem::take(blob));
+                return false;
+            }
+            true
+        });
+        // Even an empty boundary ends the previous assembler and budget. Another
+        // occupant can join, speak and leave in this same batch.
+        let name = name.map_or_else(|| tables.name(id), |s| label(id, s));
+        tables.chat_departures.push(nvf_play::coop_chat::Departure { id, name, parts });
+    }
+}
+
 // [design] Drop both directions before the social pump can address the replacement.
 fn forget_party(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_play::coop_tables::game::PARTY;
@@ -3549,7 +3634,7 @@ fn take_events(
     let is_host = link.is_host();
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
-    let mut events = link.events();
+    let (mut events, chat_roster) = link.events_with_chat();
     if is_host {
         coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
     }
@@ -3576,6 +3661,9 @@ fn take_events(
             if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
                 forget_station(*id, is_host, a, t, &mut coop.actions_in);
             }
+            if let Some(t) = tables.as_deref_mut() {
+                forget_chat(*id, is_host, coop.peers.get(id).map(|p| p.name.as_str()), t, &mut coop.actions_in);
+            }
         }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             if let (Some(s), Some(t)) = (social.as_deref_mut(), tables.as_deref_mut()) {
@@ -3584,6 +3672,9 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            if let Some(t) = tables.as_deref_mut() {
+                t.party_downed.retain(|&guest| guest != id);
+            }
             // Only actions after this event belong to the new occupant of the slot.
             coop.actions_in.retain(|(from, item)| {
                 *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
@@ -3681,6 +3772,9 @@ fn take_events(
                 }
             }
             Event::State { id, seq, state } => {
+                if let Some(t) = tables.as_deref_mut().filter(|_| is_host) {
+                    nvf_play::coop_party::note_pose(t, id, &state);
+                }
                 if coop.state_logged.get(&id).is_none_or(|&t| now - t >= STATE_LOG_EVERY) {
                     coop.state_logged.insert(id, now);
                     info!("co-op: {}", state_line(id, &state));
@@ -4208,6 +4302,19 @@ fn take_events(
                 if let Event::RelReset { id } = &e {
                     if let Some(t) = tables.as_deref_mut() {
                         refresh_slots(is_host, t, &mut coop.actions_in);
+                        if is_host {
+                            t.whisper_sync = true;
+                        } else {
+                            t.chat_resets.extend(t.whisper_keys.keys().copied());
+                            t.whisper_keys.clear();
+                            t.chat_stream_reset = true;
+                            // The prior stream's roster must not repopulate new addresses.
+                            coop.actions_in.retain(|(_, item)| !item.starts_with(&[nvf_coop::action::ACTION, nvf_coop::action::CHAT]));
+                            t.actions_in.retain(|a| a.2 != nvf_play::coop_tables::game::CHAT);
+                        }
+                    }
+                    if let Some(t) = tables.as_deref_mut().filter(|_| coop.link.as_ref().is_some_and(|l| l.supports_peer(*id, nvf_coop::net::PARTY_USE_FEATURE))) {
+                        nvf_play::coop_party::stream_reset(t, &mut coop.actions_in, *id, is_host);
                     }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
@@ -4222,6 +4329,9 @@ fn take_events(
                 coop.repl.inbox.push(e)
             }
         }
+    }
+    if let Some(mut tables) = tables.filter(|t| is_host && t.whisper_keys != chat_roster) {
+        reconcile_chat(coop, &mut tables, chat_roster);
     }
     note_bad(coop);
     // The doors whose unlock never came are refused after all.
@@ -4394,7 +4504,7 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: in_air, jumped: false, at_once: false, lying: false, tilt: [0.0, 0.0] };
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: in_air, jumped: false, at_once: false, lying: false, tilt: [0.0, 0.0], rides: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
@@ -6174,9 +6284,13 @@ fn share_doors(
     doors: Option<Res<nvf_play::doors::Doors>>,
     sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut used: MessageReader<nvf_play::world_sounds::Activated>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
+    // What this player's mods unlocked or used for them (`fnv_game::coop_script_acts`),
+    // taken whether or not there is a host to tell, so that nothing old is told later.
+    let acts = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| rt.game.take_coop_script_acts()).unwrap_or_default();
     let (Some(link), Some(mut sim)) = (coop.link.as_ref(), sim) else {
         used.clear();
         if coop.link.is_none() && !coop.doors_seen.is_empty() {
@@ -6193,6 +6307,34 @@ fn share_doors(
     let is_host = link.is_host();
     for u in used.read() {
         coop.door_used.insert(u.reference, now);
+    }
+    // Told here, not with the player's own unlocks (`take_events`), so that a door a script
+    // opened is known as this player's before its flag is looked at below.
+    // No more unlocks than the host's guard takes (`loot::UNLOCK_SEND`): the others wait.
+    let mut room = coop.repl.unlock_pace.room(loot::UNLOCK_SEND, now);
+    let mut waiting = Vec::new();
+    for act in acts {
+        match act {
+            fnv_game::coop_script_acts::ScriptAct::Unlocked { .. } if room < 1.0 => waiting.push(act),
+            fnv_game::coop_script_acts::ScriptAct::Unlocked { reference, terminal } => {
+                room -= 1.0;
+                coop.repl.unlock_pace.spend(1);
+                info!("co-op: a script of this player's unlocked {:#010X}: everyone's is unlocked", reference.0);
+                link.send_unlock(reference.0, terminal);
+            }
+            fnv_game::coop_script_acts::ScriptAct::Used { reference, key } => {
+                if let Some(key) = key {
+                    room -= 1.0;
+                    coop.repl.unlock_pace.spend(1);
+                    info!("co-op: a script of this player's opened the lock of {:#010X} with the key {:08X}: everyone's is unlocked", reference.0, key.0);
+                    link.send_key_unlock(reference.0, key.0);
+                }
+                coop.door_used.insert(reference.0, now);
+            }
+        }
+    }
+    if let (false, Some(rt)) = (waiting.is_empty(), script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
+        rt.game.keep_coop_script_acts(waiting);
     }
     coop.door_used.retain(|_, at| now - *at < DOOR_HELD);
     for (id, r, open) in coop.doors_in.drain(..) {
@@ -9587,6 +9729,114 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_slot_change_cannot_lend_either_player_a_chat_position() {
+        use nvf_play::{coop_chat::{split, HostChat, Kind, Room, NO_ONE}, coop_tables::Tables};
+        let session = Session::host_on(Box::new(NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new("Host".into());
+        coop.link = Some(Link::new(session).unwrap());
+        let state = PlayerState::at(Place::Exterior(7), [0.0; 3], 0.0);
+        for id in [1, 2] {
+            coop.peers.entry(id).or_default().heard(0.0, 1.0, 1, state);
+        }
+        let mut t = Tables::default();
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        // The full queue lost both Left and Joined. Only the address changed.
+        let roster = [(0, (10, "Host".into())), (1, (11, "Ann".into())), (2, (13, "Bo".into()))].into();
+        reconcile_chat(&mut coop, &mut t, roster);
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(t).add_systems(Update, social::pump);
+        let overhears = |app: &App, target, listener| {
+            let t = app.world().resource::<Tables>();
+            let room = Room { players: t.chat_peers.clone(), spots: t.chat_spots.clone() };
+            let whisper = split("hello", Kind::Whisper, target, NO_ONE, 1).remove(0);
+            let sent = HostChat::default().take(0, &whisper, 0.0, 256, &room);
+            assert!(sent.iter().any(|d| d.to == target && d.kind == Kind::Whisper));
+            sent.iter().any(|d| d.to == listener && d.kind == Kind::Overheard)
+        };
+        app.update();
+        assert!(!overhears(&app, 1, 2));
+        assert!(!overhears(&app, 2, 1));
+        assert!(app.world().resource::<Tables>().spots.contains_key(&2), "other systems keep their samples");
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&2).unwrap().heard(1.0, 1.0, 1, state);
+        app.update();
+        assert!(overhears(&app, 1, 2));
+        assert!(overhears(&app, 2, 1));
+    }
+
+    #[test]
+    fn a_changed_hello_name_reaches_the_hosts_social_row_after_restart() {
+        use nvf_play::coop_tables::Tables;
+        let session = Session::host_on(Box::new(NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new("Host".into());
+        coop.link = Some(Link::new(session).unwrap());
+        coop.peers.entry(1).or_default().name = "Ann".into();
+        let mut t = Tables::default();
+        t.whisper_keys.insert(1, (11, "Ann".into()));
+        forget_chat(1, true, Some("Ann"), &mut t, &mut coop.actions_in);
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
+        reconcile_chat(&mut coop, &mut t, [(0, (10, "Host".into())), (1, (12, "Cy".into()))].into());
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(t).add_systems(Update, social::pump);
+        app.update();
+        let t = app.world().resource::<Tables>();
+        assert_eq!(t.chat_departures[0].name, "Ann");
+        assert_eq!(t.name(1), "Cy");
+        assert!(t.can_whisper(1));
+    }
+
+    #[test]
+    fn leaving_keeps_queued_public_chat_for_the_remaining_players() {
+        use nvf_play::{coop_chat::{split, Kind, NO_ONE}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        tables.chat_peers.push(1);
+        let public = split("bye", Kind::Public, NO_ONE, 1, 1).remove(0);
+        tables.actions_out.push((2, game::CHAT, public.clone()));
+        tables.actions_in.push((1, game::EVERYONE, game::CHAT, public.clone()));
+        let action = nvf_coop::action::Action { game: game::CHAT, from: NO_ONE, table: game::EVERYONE, blob: split("bye", Kind::Public, NO_ONE, NO_ONE, 2).remove(0) };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(1, true, Some("Ann"), &mut tables, &mut inbox);
+        assert!(inbox.is_empty());
+        assert!(tables.actions_in.is_empty());
+        assert_eq!(tables.chat_departures.len(), 1);
+        assert_eq!(tables.chat_departures[0].id, 1);
+        assert_eq!(tables.chat_departures[0].name, "Ann");
+        assert_eq!(tables.chat_departures[0].parts, [public.clone(), action.blob]);
+        assert_eq!(tables.actions_out, [(2, game::CHAT, public)]);
+    }
+
+    #[test]
+    fn a_guests_untrusted_sender_byte_cannot_cancel_an_unrelated_whisper() {
+        use nvf_play::{coop_chat::{split, Kind}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        let blob = split("still here", Kind::Whisper, 2, 3, 1).remove(0);
+        let action = nvf_coop::action::Action { game: game::CHAT, from: 3, table: 2, blob };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(3, true, None, &mut tables, &mut inbox);
+        assert_eq!(inbox.len(), 1);
+        forget_chat(2, true, None, &mut tables, &mut inbox);
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn leaving_clears_queued_whispers_even_when_the_new_name_matches() {
+        use nvf_play::{coop_chat::{split, Kind}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        let whisper = split("x", Kind::Whisper, 2, 1, 1).remove(0);
+        let overheard = split("x", Kind::Overheard, 2, 1, 2).remove(0);
+        tables.actions_out.push((3, game::CHAT, overheard));
+        tables.actions_out.push((2, game::CHAT, whisper.clone()));
+        tables.actions_out.push((2, game::PARTY, vec![]));
+        tables.actions_in.push((1, 2, game::CHAT, whisper.clone()));
+        let action = nvf_coop::action::Action { game: game::CHAT, from: 1, table: 2, blob: whisper };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(2, true, None, &mut tables, &mut inbox);
+        assert!(inbox.is_empty() && tables.actions_in.is_empty());
+        assert_eq!(tables.actions_out, [(2, game::PARTY, vec![])]);
+        assert!(tables.chat_resets.contains(&2));
+        assert_eq!(tables.chat_departures.len(), 1, "even without a public tail, retire the old run");
+    }
+
+    #[test]
     fn a_restarted_guest_gets_no_old_cards_bets_or_stack() {
         use nvf_minigames::coop_tables::{blackjack as bj, game, poker, roulette, Tables};
         let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
@@ -11118,12 +11368,43 @@ mod tests {
         assert!(!sneaks(state, true, false));
     }
 
+    /// The cell of [`far_fight_app`].
+    const FAR_CELL: FormId = FormId(0x720);
+
+    /// What an OnLoad block does in a place a guest reaches before the host is done in the
+    /// played world (`SimState::world`), once, and not in the stand-in the game holds between
+    /// script runs.
+    #[test]
+    fn a_place_a_guest_reaches_first_is_loaded_in_the_played_world() {
+        use nvf_play::sim::SimState;
+
+        let (mut app, actor, _) = far_fight_app(false);
+        app.insert_resource(Location { world: 0xA001, interior: None }).add_systems(Update, areas::coop_areas);
+        with_game(&mut app, |g| {
+            // The host is somewhere else.
+            g.player_entered(Some(FormId(0x730)));
+            g.run_source(r#"SetEventHandler "OnLoad" (Begin Function {ref loaded, ref same}
+loaded.SetScale 2
+End)"#, default()).unwrap();
+        });
+        let scale = |app: &App| app.world().resource::<SimState>().world.peek(actor).and_then(|s| s.scale);
+        app.update();
+        assert!(with_game(&mut app, |g| g.loaded_cells.contains(&FAR_CELL)));
+        assert_eq!(scale(&app), Some(2.0), "the block's change is in the played world");
+        assert!(with_game(&mut app, |g| g.world.peek(actor).is_none_or(|s| s.scale.is_none())), "the worlds are back in their places");
+        // The guest stays: nothing loads again.
+        app.world_mut().resource_mut::<SimState>().world.get(actor).unwrap().scale = Some(1.5);
+        app.update();
+        assert_eq!(scale(&app), Some(1.5));
+    }
+
     /// A walker beside a guest away from the host; `disabled`: the plugins place it disabled.
     fn far_fight_app(disabled: bool) -> (App, FormId, FormId) {
         use nvf_play::{script::ScriptState, sim::SimState};
 
-        let (actor, target, cell) = (FormId(0x721), FormId(0xFF00_0042), FormId(0x720));
+        let (actor, target, cell) = (FormId(0x721), FormId(0xFF00_0042), FAR_CELL);
         let mut table = fnv_sim::RefTable::default();
+        table.by_cell.insert(cell, vec![actor]);
         let mut p = placed(actor.0, disabled);
         p.sig = *b"ACHR";
         p.cell = Some(cell);

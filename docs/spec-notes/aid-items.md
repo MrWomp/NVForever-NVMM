@@ -724,7 +724,13 @@ Rules (`crates/fnv-game/src/needs.rs`):
   their stages' effects go with them and the needs start from nothing if it is turned
   on again [design: owner 2026-10-25]. The switch follows the game when a script, the
   console or a loaded save sets Hardcore, and a new game that never set it plays by the
-  switch (`nvf_play::hardcore`).
+  switch (`nvf_play::hardcore`). Followed that way, the switch's state is not written to
+  the INI with another row's change: it is that game's, and only the player's own change on
+  the page is kept [design]. A new game begun before the program is closed starts in the
+  loaded game's Hardcore mode [observed: console-toggles.md]. In the New Vegas opening either
+  lasts only until the game asks: either answer to VCG01CasualHardcoreMessageREF
+  (0011F293) sets the mode, so it replaces what was there [observed: FalloutNV.esm, script
+  0011F291 read with fnvtool, 2026-12-30].
 - Only the player has needs [design].
 - The HUD's words H20, FOD and SLP show each need's stage (hud.md §13; words
   [observed: hud.md §14.2]).

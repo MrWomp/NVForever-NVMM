@@ -554,12 +554,22 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Drop windows while event loop is still active, before TLS destruction.
-        // Prevents panic on macOS when exiting from exclusive fullscreen.
-        WINIT_WINDOWS.with(|ww| ww.borrow_mut().windows.clear());
+        // NVForever: hold the windows until the render world is gone. `clear_all` waits for the
+        // render thread, and a window whose last reference goes there waits for this thread
+        // (winit drops it on the main queue on macOS): neither would end.
+        let windows = WINIT_WINDOWS.with_borrow_mut(|ww| {
+            (
+                core::mem::take(&mut ww.windows),
+                core::mem::take(&mut ww.nvf_to_drop),
+            )
+        });
 
         let world = self.world_mut();
         world.clear_all();
+
+        // Drop windows while event loop is still active, before TLS destruction.
+        // Prevents panic on macOS when exiting from exclusive fullscreen.
+        drop(windows);
     }
 }
 

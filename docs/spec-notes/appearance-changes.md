@@ -53,7 +53,8 @@ So the NPC cases below are built for mods and the console; the quests need the p
   values [documented: AgeRace notes "the actor takes the default face textures of the new
   race"]; an NPC's hair that the new race does not list (RACE HNAM) or that is not for the
   new sex (HAIR Not Male / Not Female) gives way to the race's default hair for the sex
-  [documented: "invalid hair falls back to default"; hypothesis: what makes it invalid].
+  [documented: "invalid hair falls back to default"; observed: what makes it invalid,
+  actors.md §4.4].
   The player's hair is kept [hypothesis; the wiki: "restored on return for the player
   only"].
 - **Kept**: on an NPC's reference (saves keep it); on the player in the creator's look,

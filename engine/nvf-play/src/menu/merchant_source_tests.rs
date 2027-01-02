@@ -81,10 +81,10 @@ fn shared_vendor_tells_the_hosts_barter_tweaks_and_checks_orders_with_them() {
 
     // The till is empty, so the sale of the one item pays nothing and only the tweak decides it.
     let sale = Vendor { merchant: shop.0, id: 1, body: Body::Trade { skill: 50.0, discount: 0, paid: 0, lines: vec![Line { base: 0x902, count: -1, data: Default::default() }] } };
-    assert!(model::vendor::host_trade(&mut script, &mut sim, &sale, Some(&tweaks)).is_none());
+    assert!(model::vendor::host_trade(&mut script, &mut sim, &sale, &[], Some(&tweaks)).is_none());
     tweaks.no_selling = false;
     tweaks.game.vendor_lists_both = false;
-    assert!(model::vendor::host_trade(&mut script, &mut sim, &sale, Some(&tweaks)).is_some());
+    assert!(model::vendor::host_trade(&mut script, &mut sim, &sale, &[], Some(&tweaks)).is_some());
 }
 
 fn source(app: &mut App, text: &str) {

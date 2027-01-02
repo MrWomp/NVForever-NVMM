@@ -135,6 +135,27 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   character (at most 12 s), wrapped and at most 6 lines, ending in "..."; the name tag
   stands above it while it shows. The sender has no stand-in on their own screen, so
   their copy appears above the crosshair once the host returns the accepted text [design].
+- [design] **Whisper** (X) on the Social tab addresses the selected player. The host sends
+  the whisper to both participants. Other chat peers overhear it once if the host places them
+  within 210 units (about 3 m) of either participant in the same cell or worldspace.
+- [design] Optional feature 6648 adds addresses for whispers over chat actions. The host
+  reliably sends a roster (tag 255, one-byte count, then a slot byte, nonzero random
+  little-endian u64 address and byte-length-prefixed wire name per chat player).
+  Rotate the address on slot reuse or a new game run and resend on stream reset.
+  A guest prefixes every whisper part with 254 and the selected address. The host
+  checks both slot and address. Public deliveries to updated guests carry 253, the
+  author's address (zero for a retired sender), and the same name format before
+  the part. A delayed goodbye keeps its author. Links with 8124 alone retain public
+  chat and host deliveries in their original format. Guest requests for whispers
+  require both features. On Social, X and left click belong to the page even when
+  rebound to Chat. The public Chat button remains clickable.
+- [design] Each game logs every message its player receives, including whispers and overheard
+  lines, under `logs/chat-YYYY-MM-DD.txt` in its own home, by local date. Controls and line
+  separators cannot start another entry. Append each line with its newline, without a file
+  size limit or a lock. Keep earlier days. Only the in-memory history stops at 1,000 lines.
+- [design] The reliable stream delivers parts once and in order. A sender can reuse a number
+  after a message is complete. When a player leaves, keep queued public lines and discard
+  unfinished or queued whispers and overheard copies involving that slot.
 - Negotiated per link as optional feature `8124` (`engine/nvf-coop/features/coop-chat.wire`):
   unpatched peers still join and play normally; `game::CHAT` is gated per peer on agreement.
 
@@ -398,6 +419,14 @@ ends. Issue #7762 (superseding #6567).
   `Loot::Request`; any excess of a legitimate larger stack is returned to the guest's pockets via
   `Loot::Result` (`Fix::Player`), so nothing is silently lost. What the host's own player or a script
   takes goes to the guests looking at it too.
+- **A take a guest's mod makes by script** (`RemoveItemTarget` into the player, near the player) is
+  asked of the host in the same way: the container is opened as it was before the take, the take is
+  read as the player's, and it is closed again. Refused, the items go back. What the guest's own
+  scripts had put there is not asked for. Which scripts count, and how fast the takes go out:
+  coop-quest-sync.md §6.2.
+- **What a refused take takes back** is counted, not marked: never more than was taken, the unworn
+  units with the fewest mods first, then those in the worst condition [design]. So a guest keeps a
+  better one it carried before; it can be left with the one it took if that is the better one.
 - **Two players taking the last item**: the host decides in the order the requests reach it. The
   loser's take is applied for nothing and its own game gives the item back, so nothing is doubled or
   lost. A take for more than is there is applied for what is there.

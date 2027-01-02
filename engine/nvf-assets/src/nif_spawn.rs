@@ -221,6 +221,12 @@ pub(crate) struct Props {
     has_properties: bool,
     /// One of them derives from BSShaderProperty.
     shader: bool,
+    /// The last of those derives from BSShaderPPLightingProperty: a lit shape.
+    lit: bool,
+    /// The shape is not drawn, by its stored alpha ([`Props::stored_unseen`]; set by the
+    /// loaders, which know the file and its clips): its material draws nothing until a script
+    /// raises the alpha.
+    pub(crate) unseen: bool,
     /// The shape is a shadow patch baked into its model ([`baked_shadow_patch`]).
     pub(crate) shadow_patch: bool,
 }
@@ -295,6 +301,22 @@ impl Props {
         !self.shader && self.textures.is_empty() && (self.has_properties || shaded_model)
     }
 
+    /// Whether the shape is stored so that the game does not draw it: a lit shader, a material
+    /// with alpha 0 and no controller, and no NiAlphaProperty [observed in the original,
+    /// 2027-01-02, one model, #8838; docs/spec-notes/nif.md §6 "Lit shapes stored with
+    /// alpha 0"]. Left drawn as before, because nobody measured them: a shape whose alpha a
+    /// clip of the model drives (`animated_alpha`), body skin (one mod stores the bare arms of
+    /// a shirt this way) and distant models ([`is_distant_model`]).
+    pub(crate) fn stored_unseen(&self, dec: &Decoded, path: &str) -> bool {
+        self.lit
+            && self.alpha.is_none()
+            && self.material_alpha.is_some_and(|a| a <= 0.0)
+            && !self.skin
+            && !self.animated_alpha
+            && !self.material_block.and_then(|m| dec.get(m)).and_then(|m| m.block_ref("controller")).is_some_and(|c| c >= 0)
+            && !is_distant_model(path)
+    }
+
     /// No property at all on the shape or an ancestor.
     pub(crate) fn is_bare(&self) -> bool {
         !self.has_properties
@@ -314,6 +336,21 @@ impl Props {
     pub(crate) fn vertex_alpha_part(&self) -> bool {
         self.vertex_alpha
     }
+}
+
+/// Whether a model is a distant stand-in: landscape LOD, or a `<name>_lod.nif` or
+/// `<name>_lod_<n>.nif` beside a full model (docs/spec-notes/world.md §7).
+fn is_distant_model(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let stem = path.strip_suffix(".nif").unwrap_or(&path);
+    let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_');
+    stem.ends_with("_lod") || crate::model::is_lod_model(&path)
+}
+
+/// Whether the shape object `o` is stored so that it is not drawn ([`Props::stored_unseen`]),
+/// for readers of a model's drawn geometry outside the loaders (nvf-play's drawn floors).
+pub fn shape_stored_unseen(file: &NifFile, dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize, &SceneObject>, path: &str) -> bool {
+    shape_props(file, dec, o, by_block).stored_unseen(dec, path)
 }
 
 /// Some block of the model derives from BSShaderProperty, so its shapes without any
@@ -516,6 +553,7 @@ fn apply_property(file: &NifFile, dec: &Decoded, r: i32, p: &mut Props) {
         p.falloff = None;
         p.parallax = false;
         let lit = dec.is_a(r as usize, "BSShaderPPLightingProperty");
+        p.lit = lit;
         p.env = (lit && env_flags(flags)).then(|| crate::env_map::EnvFlags {
             scale: s.float("environment_map_scale").unwrap_or(1.0),
             window: window_env_flags(flags),
@@ -2127,7 +2165,7 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
         };
         material.extension.soft = Vec4::new(crate::nif_material::soft_distance(extent), side, 0.0, 0.0);
     }
-    if let Some(strength) = props.refraction {
+    if let Some(strength) = props.refraction.filter(|_| !props.unseen) {
         refraction_material(&mut material, strength, props.fire_period);
         // The models' refracting shells bend all of their area, as before the cut was
         // read for refraction (docs/spec-notes/refraction.md §4).
@@ -2182,7 +2220,22 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
         }
         material.extension.legacy = Some(legacy);
     }
+    if props.unseen {
+        hide_stored_unseen(&mut material);
+    }
     (material, missing)
+}
+
+/// The material of a shape the game does not draw ([`Props::stored_unseen`]): blended at its
+/// stored alpha of 0, so it adds nothing to the picture, writes no depth and casts no shadow
+/// (`nif_material::see_through_casts_no_shadow`). The shape itself stays, so a script that
+/// raises the alpha later (`SetMaterialPropertyValue`, nvforever `nif_mirror.rs`) shows it
+/// [design].
+fn hide_stored_unseen(material: &mut NifMaterial) {
+    material.base.alpha_mode = AlphaMode::Blend;
+    material.extension.unseen = true;
+    // A blended shape draws no height map.
+    crate::authored::recheck_height(material);
 }
 
 /// The alpha from which a blended hair-shader shape (hair, beards, brows) writes depth;
@@ -2735,6 +2788,7 @@ impl SpawnCtx<'_, '_> {
             let mut props = shape_props(&file, &dec, o, &by_block);
             // Landscape LOD takes no authored set (#2981), as in the model loader.
             props.no_authored = crate::model::is_lod_model(path);
+            props.unseen = props.stored_unseen(&dec, path);
             let (material, missing) = shape_material(
                 &props,
                 &mut mesh,
@@ -4369,6 +4423,83 @@ mod tests {
         assert!(!shaded);
         assert_eq!(shapes["Shape01:0"], (false, true));
         assert_eq!(shapes["Capsule01:0"], (false, true));
+    }
+
+    /// NiMaterialProperty: black, with this alpha and this controller block.
+    fn alpha_material(alpha: f32, controller: u32) -> Vec<u8> {
+        let mut out = vec![];
+        words(&mut out, &[u32::MAX, 0, controller]);
+        floats(&mut out, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, alpha, 1.0]);
+        out
+    }
+
+    /// The one shape of a made-up model with this shader, material and, if `property`, a
+    /// NiAlphaProperty: its properties, and whether it is stored unseen at `path`.
+    fn stored_unseen(shader: (&str, Vec<u8>), material: Vec<u8>, property: bool, path: &str) -> (Props, bool) {
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let bytes = nif(
+            &[
+                ("BSFadeNode", node(0, &[1])),
+                ("NiTriStrips", strips(1, if property { &[2, 3, 4] } else { &[2, 3] }, 5)),
+                shader,
+                ("NiMaterialProperty", material),
+                ("NiAlphaProperty", alpha_block(0x10ED)),
+                ("NiTriStripsData", square(0.0)),
+            ],
+            &["Box", "Box:0"],
+        );
+        let file = NifFile::parse(&bytes, Some(&schema)).unwrap();
+        let dec = Decoded::new(&file, &bytes, &schema);
+        let objects = scene_objects(&file, &dec);
+        let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+        let shape = objects.iter().find(|o| !o.is_node).unwrap();
+        let mut props = shape_props(&file, &dec, shape, &by_block);
+        props.unseen = props.stored_unseen(&dec, path);
+        assert_eq!(shape_stored_unseen(&file, &dec, shape, &by_block, path), props.unseen);
+        let unseen = props.unseen;
+        (props, unseen)
+    }
+
+    /// #8838: a lit shape with a material alpha of 0, no controller on the material and no
+    /// NiAlphaProperty is not drawn; each of those missing leaves it as it was.
+    #[test]
+    fn a_lit_shape_stored_with_alpha_0_is_not_drawn() {
+        const PATH: &str = "meshes\\clutter\\box.nif";
+        const NONE: u32 = u32::MAX;
+        let lit = || ("BSShaderPPLightingProperty", lit_shader());
+        let (mut props, unseen) = stored_unseen(lit(), alpha_material(0.0, NONE), false, PATH);
+        assert!(unseen);
+        assert!(!stored_unseen(lit(), alpha_material(0.01, NONE), false, PATH).1, "some alpha");
+        assert!(!stored_unseen(lit(), alpha_material(0.0, NONE), true, PATH).1, "an alpha property");
+        assert!(!stored_unseen(lit(), alpha_material(0.0, 4), false, PATH).1, "a controller on the material");
+        assert!(!stored_unseen(("BSShaderNoLightingProperty", unlit_shader(0, "a.dds")), alpha_material(0.0, NONE), false, PATH).1, "unlit");
+        // Not measured, so left as they were: distant models, body skin, a clip's alpha.
+        for lod in ["meshes\\a\\box_lod.nif", "Meshes\\A\\Box_LOD_0.NIF", "meshes\\landscape\\lod\\w\\w.level4.x0.y0.nif"] {
+            assert!(!stored_unseen(lit(), alpha_material(0.0, NONE), false, lod).1, "{lod}");
+        }
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let bytes = chair(true);
+        let file = NifFile::parse(&bytes, Some(&schema)).unwrap();
+        let dec = Decoded::new(&file, &bytes, &schema);
+        let like = |skin, animated_alpha| Props { lit: true, material_alpha: Some(0.0), skin, animated_alpha, ..default() }.stored_unseen(&dec, PATH);
+        assert!(like(false, false) && !like(true, false) && !like(false, true));
+
+        // What it is drawn with: nothing of it, and no shadow, whatever else the shape has.
+        props.textures = texture_set(&["w.dds", "w_n.dds", "", "", "textures\\effects\\shinydull_e.dds", ""]);
+        props.env = Some(crate::env_map::EnvFlags { scale: 1.0, window: true, light_fade: false });
+        props.refraction = Some(0.5);
+        let mut tri = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        tri.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        tri.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        let mut made = |props: &Props| shape_material_inner(props, &mut tri, &mut AllTextures, Tangents::Generate, &crate::env_map::EnvAids::default()).0;
+        let m = made(&props);
+        assert!(m.extension.unseen && !m.extension.refract && !m.extension.depth_write);
+        assert_eq!((m.base.alpha_mode, m.base.base_color.alpha()), (AlphaMode::Blend, 0.0));
+        assert!(crate::nif_material::see_through(&m), "casts no shadow");
+        props.refraction = None;
+        props.unseen = false;
+        let m = made(&props);
+        assert!(!m.extension.unseen && m.base.alpha_mode == AlphaMode::Opaque);
     }
 
     /// BSShaderNoLightingProperty: SHADER_NOLIGHTING, these shader flags, this file name,

@@ -678,7 +678,8 @@ pub(crate) fn turn_speaker(
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     // An actor talking through an activator is not there to turn (`fnv_game::talking_activators`).
-    let own = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0);
+    // Whoever the conversation shows speaking (`fnv_game::Game::shown_speaker`).
+    let own = game.filter(|g| g.dialogue.as_ref().is_some_and(|c| c.through.is_none())).and_then(|g| g.shown_speaker()).map(|a| a.0);
     // Co-op, listening in on another player's conversation (`nvf_play::coop_listen`): the
     // actor here faces that player (the listening camera's eye, at their face), as it does
     // in their own game; never while this player has a conversation of its own.

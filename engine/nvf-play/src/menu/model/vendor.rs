@@ -135,7 +135,15 @@ impl Counter {
 impl MenuModel {
     pub(crate) fn wait_for_vendor(&mut self) {
         self.counter = Some(Counter { side: Side::Container, items: Inventory::new(), caps: 0, id: next_id(), ready: false, pending: None, terms: None });
+        self.set_vendor_prices(&[]);
         self.status = Some("Waiting for the vendor's stock".into());
+    }
+
+    /// Price both sides of a shared vendor by the host's script-set `prices`
+    /// ([`script_prices`]) and, for any other item, its record. The list shows them at its
+    /// next refresh.
+    pub fn set_vendor_prices(&mut self, prices: &[(u32, i32)]) {
+        self.vendor_prices = Some(prices.iter().map(|&(item, price)| (FormId(item), price)).collect());
     }
 
     /// The shop and the pending order belong to the previous host's world.
@@ -306,6 +314,8 @@ impl MenuModel {
             if *n > nvf_coop::loot::COUNT_MAX { return None; }
         }
         t.offered = offered.clone();
+        // Never this game's own prices, which the guest was not told.
+        self.vendor_prices.get_or_insert_default();
         self.counter = Some(Counter { side: Side::Player, items: sales, caps: 0, id: 0, ready: false, pending: None, terms: None });
         self.refresh_trade(world, quote).ok()?;
         let t = self.trade.as_ref()?;
@@ -411,8 +421,27 @@ pub fn host_menu(script: &mut ScriptState, sim: &mut SimState, merchant: FormId,
     Some(m)
 }
 
-pub fn host_trade(script: &mut ScriptState, sim: &mut SimState, v: &Vendor, tweaks: Option<&crate::tweaks::TweakSettings>) -> Option<(Vec<Line>, Vec<FormId>)> {
+/// The prices scripts set in this game (`World::effective_worth`) that are not the record's,
+/// for the guest's side of a shared vendor: every item's, as the guest may sell any. Left out
+/// are temporary clones, which another game numbers its own way and no order may name. With
+/// more than [`wire::PRICES_MAX`] there are none, and both sides go by the records.
+pub fn script_prices(world: &World<'_>) -> Vec<(u32, i32)> {
+    let prices: Vec<_> = world.item_overrides().filter(|(item, _)| !fnv_game::ext_state::nvse_data::is_clone_alias(*item)).filter_map(|(item, o)| {
+        let price = o.value?.max(0);
+        (world.forms.item(item)?.worth() != Some(price)).then_some((item.0, price))
+    }).collect();
+    if prices.len() > wire::PRICES_MAX {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| bevy::log::warn!("barter: scripts set {} prices, too many to send: guests trade at the records' prices", prices.len()));
+        return Vec::new();
+    }
+    prices
+}
+
+/// Settle a guest's order at `prices`, the script-set ones that guest was last sent.
+pub fn host_trade(script: &mut ScriptState, sim: &mut SimState, v: &Vendor, prices: &[(u32, i32)], tweaks: Option<&crate::tweaks::TweakSettings>) -> Option<(Vec<Line>, Vec<FormId>)> {
     let mut m = host_menu(script, sim, FormId(v.merchant), tweaks)?;
+    m.set_vendor_prices(prices);
     let rt = script.rt.as_mut()?;
     let mut quote = |world: &mut World<'static>, vendor, item, buying, caps: f32| {
         std::mem::swap(&mut rt.game.world, world);

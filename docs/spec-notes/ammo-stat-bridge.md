@@ -26,10 +26,11 @@ live shots or spent-item outcomes after these edits in the original game.
 when projecting into combat to bound work per shot. Script getters retain
 the full count.
 
-[design] Base AMMO effect lists and SetAmmoName field overrides survive a
-load. SetName and LNSetName overrides clear like those on other forms
+[design] Base AMMO effect lists and the AMMO field overrides (SetAmmoName,
+SetAmmoTraitNumeric, SetAmmoConsumedPercent) survive a load, within a process
+and during play (ext-save.md §5, #11202). SetName and LNSetName overrides clear like those on other forms
 (see item-fields.md "Loads" and ext-save.md section 7).
-Temporary clones and cloned effect references also clear. Starting a fresh
+Temporary clones and cloned effect references also clear. Closing the
 game removes the previous script layer.
 
 [design] Apply only fields with active script edits over runtime patches.

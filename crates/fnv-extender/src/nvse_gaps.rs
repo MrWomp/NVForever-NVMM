@@ -931,8 +931,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // weap(750:750->888:888)|armo(160:160->444:444)|misc(1:1)|stim(0:75->0:123)].
         "setvaluealt" => {
             if let Some(f) = form(args, 0) {
-                let key = if g.data.sig(g.unclone(f)) == Some(*b"ALCH") { "ENIT/value" } else { "DATA/value" };
-                g.field_overrides.insert((f, key.into()), XVal::Num(num(args, 1, 0.0)));
+                let sub = if g.data.sig(g.unclone(f)) == Some(*b"ALCH") { "ENIT" } else { "DATA" };
+                let v = XVal::Num(num(args, 1, 0.0));
+                g.field_overrides.insert((f, format!("{sub}/value")), v.clone());
+                g.sync_item_field_override(f, sub, "value", &v);
             }
             zero
         }

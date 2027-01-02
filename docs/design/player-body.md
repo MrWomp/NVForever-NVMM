@@ -651,7 +651,7 @@ settings-page.md) [design]:
 | | `sprint` | Sprint | Off by default (`--sprint`, `MovementInertia::sprint_on`): the Sprint control held runs faster for AP, a stop low on AP leaves the player winded; it has no key until the player binds one (Controls › Movement) and Run keeps Left Shift [design, #3000: the maintainer's decision on #3002]; the shared state and input are `nvf_play::stance`'s (#3000) |
 | *(an empty line)* | | | |
 | Visual Only | `weapon-inertia` | Weapon Inertia | The arms' lag, steps, bob, jump and landing dip, the muzzle tip in the air, the breathing drift, the gun's recoil springs, the weapon's weight in all of it (§1.4a); `--no-weapon-sway`, a saved `weapon-sway` read as it |
-| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams, the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
+| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams (from round to round of a reload that loads them one by one nothing eases, at the first round the arms only: animation.md §9.8), the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
 | | `camera-motion` | Camera Motion | The head bob and the head's lag from the body's acceleration (§1.4a.1), the breathing camera, out of breath (the view's and the gun's breath faster and deeper after running), a blow's jolt of the view and the gun; `--no-head-bob`, a saved `head-bob` read as it |
 | | `third-person-motion` | Third-person body motion | Off by default (`--third-person-motion`, owner 2026-12-07, #6536): in third person the body leans, trails, turns into a diagonal run and sways on quick turns, and the camera trails, bobs and sits lower indoors; the rows under it tune each part (§1.4a.5) |
 
@@ -814,7 +814,8 @@ summary: weapon sway on`). Until 2026-11-16 all were on by default. Third-person
 
 ### 1.4a.4 Advanced Movement: Sprint (#3000)
 
-[design] These are the defaults. `sprint-speed` and `sprint-agility-bonus` tune speed.
+[design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
 `sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
 With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
 Guests use the host's fighting or searching state. `sprint-while-reloading` and

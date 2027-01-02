@@ -8,6 +8,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::combat::HitInfo;
 use fnv_game::game::{Game, GameConfig, RunCtx};
 use fnv_game::nif_blocks::{SceneEdit, SceneNode};
 use fnv_game::GameData;
@@ -298,6 +299,77 @@ fn kill_actor_alt_kills_with_the_killer() {
     let mut g = game(&f);
     assert_eq!(n(&mut g, "NpcRef.KillActorAlt PlayerREF"), 0.0);
     assert_eq!(n(&mut g, "NpcRef.GetDead"), 1.0);
+}
+
+/// A second person beside NpcRef.
+fn other_npc(g: &mut Game) -> FormId {
+    FormId(n(g, "BoxRef.PlaceAtMe TestNpc 1") as u32)
+}
+
+fn hit_by(g: &mut Game, target: FormId, attacker: FormId, damage: f64) {
+    g.hit(target, damage, HitInfo { attacker: Some(attacker), ..HitInfo::default() });
+}
+
+/// How many of two hits on NpcRef, one by the player and one by somebody else, and one by
+/// the player on the other, the handler hears with these filters. `rItem` is never filled.
+fn hits_heard(f: &Fixture, function: &str, filters: &str) -> [f64; 3] {
+    let mut g = game(f);
+    let other = other_npc(&mut g);
+    let set = format!("{function} \"OnHit\" (begin Function {{ref rHit, ref rBy}}\n  BoxRef.AddItem TestGun 1\nend) {filters}");
+    assert_eq!(n(&mut g, &set), 1.0, "{set}: registered");
+    let mut heard = 0.0;
+    [(FormId(NPC_REF), FormId::PLAYER_REF), (FormId(NPC_REF), other), (other, FormId::PLAYER_REF)].map(|(target, by)| {
+        hit_by(&mut g, target, by, 1.0);
+        let now = n(&mut g, "BoxRef.GetItemCount TestGun");
+        let new = now - heard;
+        heard = now;
+        new
+    })
+}
+
+#[test]
+fn an_empty_filter_is_none_for_seteventhandler_and_blocks_the_alt_one() {
+    // [observed: #11308, docs/spec-notes/ext-events.md §3]
+    let f = fixture();
+    let set = |filters: &str| hits_heard(&f, "SetEventHandler", filters);
+    assert_eq!(set(""), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"first\"::rItem"), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"second\"::rItem"), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"first\"::rItem \"second\"::PlayerREF"), [1.0, 0.0, 1.0]);
+    assert_eq!(set("\"first\"::NpcRef \"second\"::rItem"), [1.0, 1.0, 0.0]);
+    let alt = |filters: &str| hits_heard(&f, "SetEventHandlerAlt", filters);
+    assert_eq!(alt("2::PlayerREF"), [1.0, 0.0, 1.0]);
+    assert_eq!(alt("1::rItem"), [0.0; 3]);
+    assert_eq!(alt("2::rItem"), [0.0; 3]);
+    assert_eq!(alt("1::rItem 2::PlayerREF"), [0.0; 3]);
+}
+
+#[test]
+fn kill_actor_alt_counts_from_the_hit_handler_and_not_on_the_dead() {
+    // [observed: #11308, docs/spec-notes/ext-unlisted-commands.md §2.4]
+    use fnv_game::misc_stats::PEOPLE_KILLED;
+    let f = fixture();
+    let npc = FormId(NPC_REF);
+    // In the handler, before a killing hit's damage: the player's kill, once.
+    let mut g = game(&f);
+    let other = other_npc(&mut g);
+    let set = "SetEventHandler \"OnHit\" (begin Function {ref rHit, ref rBy}\n  rHit.KillActorAlt PlayerREF\nend) \"first\"::rItem";
+    assert_eq!(n(&mut g, set), 1.0);
+    let karma = n(&mut g, "PlayerREF.GetAV Karma");
+    hit_by(&mut g, npc, other, 10_000.0);
+    assert_eq!(n(&mut g, "NpcRef.GetKiller"), f64::from(FormId::PLAYER_REF.0));
+    assert_eq!(g.misc_stat(PEOPLE_KILLED), 1.0);
+    assert!(n(&mut g, "PlayerREF.GetAV Karma") < karma);
+    // On somebody another one has killed: nothing.
+    let mut g = game(&f);
+    let other = other_npc(&mut g);
+    let karma = n(&mut g, "PlayerREF.GetAV Karma");
+    hit_by(&mut g, npc, other, 10_000.0);
+    assert_eq!(n(&mut g, "NpcRef.GetDead"), 1.0);
+    n(&mut g, "NpcRef.KillActorAlt PlayerREF");
+    assert_eq!(n(&mut g, "NpcRef.GetKiller"), f64::from(other.0));
+    assert_eq!(g.misc_stat(PEOPLE_KILLED), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetAV Karma"), karma);
 }
 
 #[test]

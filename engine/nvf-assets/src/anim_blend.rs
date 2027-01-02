@@ -320,6 +320,9 @@ pub struct Animator {
     wrapped: bool,
     /// The pose jumps at the next [`Self::advance`] for another reason ([`Self::smooth_jump`]).
     jumped: bool,
+    /// The nodes from this index on step to the clips' pose at the next [`Self::pose`], with
+    /// no easing ([`Self::cut_parts`], [`Self::cut_pose`]).
+    cut_from: Option<usize>,
     /// The last [`Self::advance`]'s seam was such a jump (`wrapped` is set too).
     jump_seam: bool,
     /// The last [`Self::advance`]'s seconds.
@@ -402,10 +405,11 @@ fn rot_diff(a: Quat, b: Quat) -> Vec3 {
 
 impl Seams {
     /// Take the clips' pose `raw` after `dt` seconds (`wrapped`: a loop wrapped round in
-    /// them) and give the pose to show in its place.
+    /// them) and give the pose to show in its place. The nodes from `cut_from` on take `raw`
+    /// as it is, with no offset left and no rate from the step.
     // The loops walk the node index through several arrays of the same length at once.
     #[allow(clippy::needless_range_loop)]
-    fn smooth(&mut self, raw: &mut [Transform], wrapped: bool, jump: bool, dt: f32) {
+    fn smooth(&mut self, raw: &mut [Transform], wrapped: bool, jump: bool, cut_from: Option<usize>, dt: f32) {
         let n = raw.len();
         if self.shown.len() != n {
             // The first pose, or the skeleton changed: start from the clips'.
@@ -446,6 +450,17 @@ impl Seams {
             }
             self.pending = false;
         }
+        let cut = cut_from.unwrap_or(n).min(n);
+        for i in cut..n {
+            self.off_t[i] = (Vec3::ZERO, Vec3::ZERO);
+            self.off_r[i] = (Vec3::ZERO, Vec3::ZERO);
+            // The step is no motion to carry on from.
+            self.shown[i] = raw[i];
+        }
+        if cut == 0 {
+            // Nor is a loop's wrap in this same frame (the aim under the reload) to be eased.
+            (self.pending, self.active) = (false, false);
+        }
         let clips = raw.to_vec();
         if self.active {
             let mut most = 0.0f32;
@@ -485,7 +500,7 @@ impl Animator {
     pub fn new(skel: Arc<PreparedSkeleton>, nodes: Vec<Entity>, accum_root: Option<&str>) -> Animator {
         let held = accum_root.and_then(|r| clip_target(&skel, r)).into_iter().collect();
         let locals = skel.locals.clone();
-        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new(), given: Vec::new() }
+        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, cut_from: None, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new(), given: Vec::new() }
     }
 
     /// Smooth the seams of looping clips: at a wrap the pose carries on and eases onto the
@@ -503,6 +518,20 @@ impl Animator {
     /// across a loop's seam, the new clip's own motion on top; otherwise nothing.
     pub fn smooth_jump(&mut self) {
         self.jumped = self.seams.is_some();
+    }
+
+    /// The nodes beside the skeleton (the weapon's parts, [`Self::set_extra`]) take the clips'
+    /// next pose at once, whatever [`Self::smooth_seams`] still eases or is about to: a clip
+    /// that puts a shell back out of sight as it starts must not be seen carrying it there.
+    pub fn cut_parts(&mut self) {
+        self.cut_from = self.seams.is_some().then_some(self.skel.locals.len());
+    }
+
+    /// Every node takes the clips' next pose at once, as [`Self::cut_parts`] the parts: for a
+    /// clip made to run on into the next.
+    pub fn cut_pose(&mut self) {
+        self.cut_from = self.seams.is_some().then_some(0);
+        self.jumped = false;
     }
 
     /// Replace the nodes outside the skeleton that clips drive by name (none: an empty
@@ -932,9 +961,13 @@ impl Animator {
         self.blend_layers();
         self.seamed = self.wrapped && self.seams.is_some();
         if let Some(s) = self.seams.as_mut() {
-            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.last_dt);
+            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.cut_from, self.last_dt);
             // A pose asked for again without time passing is not a second seam.
             (self.wrapped, self.jump_seam) = (false, false);
+            // Held with the pose while no time passes (`Seams::smooth` shows the last one).
+            if self.last_dt > 0.0 {
+                self.cut_from = None;
+            }
         }
     }
 
@@ -1616,6 +1649,79 @@ mod tests {
         assert!(fire(true) < 0.15, "eased across: {}", fire(true));
     }
 
+    /// #11174: a round's reload clip carries a shell in from where it is out of sight and is
+    /// started again for the next round. The arm meets the clip's start; the shell must be back
+    /// out of sight in that frame, not seen sliding there.
+    #[test]
+    fn a_reload_started_again_for_a_round_steps_its_parts_back_at_once() {
+        use fnv_nif::anim::{Key, KeyKind, Keys};
+        let key = |time: f32, x: f32| Key { time, value: [x, 0.0, 0.0], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] };
+        let track = |keys: Vec<Key<3>>| Arc::new(TransformTrack { translation: Channel::Keys(Keys { kind: KeyKind::Linear, keys }), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None });
+        let base = clip(&[("A", [0.0, 0.0, 0.0], 30), ("##Shell", [0.0, 0.0, 0.0], 30)], 0.5);
+        // The arm goes out and comes back; the shell goes from -30 to its chamber at 0.
+        let round = Arc::new(Clip {
+            tracks: vec![("A".to_string(), track(vec![key(0.0, 1.0), key(0.25, 3.0), key(0.5, 1.0)])), ("##Shell".to_string(), track(vec![key(0.0, -30.0), key(0.5, 0.0)]))],
+            ..(*base).clone()
+        });
+        // The arm and the shell at each frame, against the clip's own; `from`: the arm where
+        // the opening clip leaves it.
+        let run = |smooth: bool, round_after_round: bool| {
+            let mut a = animator();
+            a.smooth_seams(smooth.then_some(0.3));
+            a.set_extra(vec![ExtraNode { name: "##Shell".into(), entity: Entity::from_raw_u32(9).unwrap(), bind: Transform::IDENTITY }]);
+            let shell = a.locals.len();
+            let mut out = Vec::new();
+            for frame in 0..90 {
+                if frame % 30 == 0 {
+                    a.restart(&round, 70, 1.0, Mode::Once, 0.0);
+                    if round_after_round {
+                        a.cut_pose();
+                    } else {
+                        a.smooth_jump();
+                        a.cut_parts();
+                    }
+                }
+                a.advance(1.0 / 60.0, 1.0);
+                a.pose();
+                out.push((a.locals[2].translation.x, a.locals[shell].translation.x));
+            }
+            out
+        };
+        let off = run(false, true);
+        assert!(off[30].1 < -28.0 && off[29].1 > -1.1, "the clip puts the shell back in one frame: {:?}", &off[29..31]);
+        for (frame, (on, off)) in run(true, true).into_iter().zip(&off).enumerate() {
+            assert!((on.0 - off.0).abs() < 1e-3 && (on.1 - off.1).abs() < 1e-3, "frame {frame}: {on:?}, without smoothing {off:?}");
+        }
+        for (frame, (on, off)) in run(true, false).into_iter().zip(&off).enumerate() {
+            assert!((on.1 - off.1).abs() < 1e-3, "frame {frame}: the shell at {}, without smoothing {}", on.1, off.1);
+        }
+    }
+
+    /// The arms ease where the opening clip does not end where the round starts, the parts
+    /// not (#11174); a loop wrapping round in that same frame gives a cut part no offset.
+    #[test]
+    fn a_cut_part_keeps_no_offset_while_the_arms_ease() {
+        let dt = 1.0 / 60.0;
+        let at = |a: f32, b: f32| [Transform::from_xyz(a, 0.0, 0.0), Transform::from_xyz(b, 0.0, 0.0)];
+        let mut s = Seams { omega: 15.0, ..Seams::default() };
+        for _ in 0..3 {
+            s.smooth(&mut at(5.0, 5.0), false, false, None, dt);
+        }
+        for frame in 0..10 {
+            let mut raw = at(0.0, 0.0);
+            s.smooth(&mut raw, frame == 0, true, (frame == 0).then_some(1), dt);
+            assert!(raw[0].translation.x > 1.0, "frame {frame}: the arm eases: {}", raw[0].translation.x);
+            assert_eq!(raw[1].translation.x, 0.0, "frame {frame}: the part is at the clip's place");
+        }
+        // Everything cut in the frame a loop wraps: the clips' pose, then and after.
+        for frame in 0..10 {
+            let x = 7.0 + frame as f32;
+            let mut raw = at(x, -x);
+            s.smooth(&mut raw, frame == 0, false, (frame == 0).then_some(0), dt);
+            assert_eq!((raw[0].translation.x, raw[1].translation.x), (x, -x), "frame {frame}");
+        }
+    }
+
     #[test]
     fn a_clip_started_with_a_sharp_move_is_never_flung_past_it() {
         // A lever-action shot: from the held pose at 0 the clip kicks to 1 in 0.03 s and
@@ -1667,18 +1773,18 @@ mod tests {
         let (mut a, mut b) = (1.3, -0.7);
         for _ in 0..10 {
             (a, b) = (a - 2.0 * dt, b - 1.0 * dt);
-            s.smooth(&mut at(a, b), false, false, dt);
+            s.smooth(&mut at(a, b), false, false, None, dt);
         }
         // The jump: the clips' pose goes to 0, then A moves on at +0.5/s and B stands still.
         let mut raw = at(0.0, 0.0);
-        s.smooth(&mut raw, true, true, dt);
+        s.smooth(&mut raw, true, true, None, dt);
         let (a0, b0) = (raw[0].translation.x, raw[1].translation.x);
         assert!(a0 > 0.5 && b0 < -0.5, "offsets at the jump: {a0}, {b0}");
         for frame in 1..40 {
             let t = frame as f32 * dt;
             let clip_a = 0.5 * t;
             let mut raw = at(clip_a, 0.0);
-            s.smooth(&mut raw, false, false, dt);
+            s.smooth(&mut raw, false, false, None, dt);
             let (share_a, share_b) = ((raw[0].translation.x - clip_a) / a0, raw[1].translation.x / b0);
             assert!((share_a - share_b).abs() < 1e-4, "frame {frame}: A {share_a} of its offset left, B {share_b}");
             // The shared curve of a spring let go from rest.

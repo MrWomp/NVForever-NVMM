@@ -20,9 +20,10 @@ use nvf_assets::model::{ModelCtx, PreparedModel, ReadyKey};
 use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::pause::left_out_notice::{LeftOut, Why};
+use nvf_play::script_draw::EditedModels;
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
@@ -70,11 +71,11 @@ pub fn open_plugins(names: &[String], file_of: impl Fn(&str) -> PathBuf) -> Open
     let mut dropped = Vec::new();
     let mut left_out = Vec::new();
     let mut plugins = Vec::with_capacity(names.len());
-    for n in names {
-        // The file whatever its case on disk (a case-sensitive copy may hold
-        // `deadmoney.esm`; #995); the plugin keeps the name the load order gives it.
-        let path = file_of(n);
-        match EsmPlugin::open(path) {
+    // The file whatever its case on disk (a case-sensitive copy may hold `deadmoney.esm`;
+    // #995); the plugin keeps the name the load order gives it.
+    let paths: Vec<PathBuf> = names.iter().map(|n| file_of(n)).collect();
+    for (n, opened) in names.iter().zip(EsmPlugin::open_all(&paths)) {
+        match opened {
             Ok(mut p) => {
                 p.name = n.clone();
                 plugins.push(p)
@@ -305,6 +306,9 @@ pub struct Streamer {
     /// Destroyed references drawn with their destruction stage's replacement model
     /// (`destroyed.rs`): kept here so a cell drawn again draws them so.
     pub model_overrides: HashMap<u32, String>,
+    /// The models scripts gave base forms (`destroyed::sync_base_models`): what a cell
+    /// drawn from now on shows of their references without an override of their own.
+    pub base_models: EditedModels,
     /// Co-op replication, the host's: its guests' surroundings, away from the host's own
     /// (`coop::replication`). Not drawn here; their residents run in the high process as
     /// those drawn do (`residents::simulated`).
@@ -388,6 +392,7 @@ impl Streamer {
             centre: None,
             waiting: Vec::new(),
             model_overrides: self.model_overrides.clone(),
+            base_models: self.base_models.clone(),
             coop_areas: Vec::new(),
             travels: self.travels,
         }
@@ -556,7 +561,7 @@ pub fn stream(
                 spawn.frames += 1;
                 spawn
             } else {
-                if !interior_ready(&world, &mut s.ahead, id, &s.hide, &mut models) {
+                if !interior_ready(&world, &mut s.ahead, id, &s.hide, &s.base_models, &mut models) {
                     return;
                 }
                 let tile = terrain.settings.tile;
@@ -892,7 +897,7 @@ fn stream_staged_interior(
     let mut sp = match s.spawning.remove(&INTERIOR_KEY) {
         Some(sp) => sp,
         None => {
-            let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, models);
+            let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, &s.base_models, models);
             let since = *s.ahead.waiting.entry(INTERIOR_KEY).or_insert(now);
             let forced = !ready && wait_over(true, now - since, None);
             if !ready && !forced {
@@ -1229,8 +1234,9 @@ fn despawn_all_dying(commands: &mut Commands, dying: &mut Vec<Entity>) {
 pub struct CellAhead {
     /// (model path, alternate textures) of the references drawn as static models, with
     /// their cache keys made once on the read pool ([`ahead_keys`]): a cell waiting for its
-    /// models asks for them every frame ([`cell_ready`]). The list is fixed when the
-    /// listing is made, so the keys never go stale [design].
+    /// models asks for them every frame ([`cell_ready`]). The list is made with the
+    /// listing; a base form that takes another model later adds it ([`ReadAhead::remodel`])
+    /// [design].
     models: Vec<ReadyKey>,
     terrain: Option<TerrainPrep>,
     /// Its models were found all prepared.
@@ -1372,6 +1378,21 @@ impl ReadAhead {
         !self.listing.is_empty()
     }
 
+    /// Base forms took other models (`instead`: by the model drawn until now, the ones drawn
+    /// in its place): a cell listed with such a model waits for the others too.
+    pub(crate) fn remodel(&mut self, instead: &HashMap<String, BTreeSet<String>>) {
+        for a in self.listed.values_mut() {
+            let more: Vec<ReadyKey> = a
+                .models
+                .iter()
+                .flat_map(|k| instead.get(k.path()).into_iter().flatten().map(move |to| k.with_path(to)))
+                .filter(|k| !a.models.contains(k))
+                .collect();
+            a.ready &= more.is_empty();
+            a.models.extend(more);
+        }
+    }
+
     /// The landscape read ahead for cell `c`, taken (the cell's reading is done with).
     pub(crate) fn take_terrain(&mut self, c: (i32, i32)) -> Option<TerrainPrep> {
         self.waiting.remove(&c);
@@ -1393,14 +1414,14 @@ fn interior_settled(cell: Option<Entity>, mut waiting_cells: impl Iterator<Item 
 }
 
 /// Prepare the interior's models on the same workers as exterior read-ahead.
-fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], models: &mut ModelCtx) -> bool {
+fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], edits: &EditedModels, models: &mut ModelCtx) -> bool {
     let Some(cell) = world.index.cells.get(&id) else { return true };
     let ahead = ahead.interior.get_or_insert_with(|| {
-        let (lo, schema, index, hide, refs) = (world.lo, world.schema, world.index, hide.to_vec(), cell.refs.clone());
+        let (lo, schema, index, hide, refs, edits) = (world.lo, world.schema, world.index, hide.to_vec(), cell.refs.clone(), edits.clone());
         InteriorAhead {
             started: std::time::Instant::now(),
             listing: Some(nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
-                ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, loaded_models).0)
+                ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, &edits, loaded_models).0)
             }).0),
             pending: Vec::new(),
             reserved: Vec::new(),
@@ -1423,25 +1444,25 @@ fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[Str
 /// cells far beyond the ring, giving up what they still wait for. `near`: the loaded
 /// radius, the cells read in the near class ([`cell_priority`]).
 fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), (near, ring): (i32, i32), tile: f32, models: &mut ModelCtx) {
-    let Streamer { ahead, loaded, spawning, hide, model_overrides, .. } = streamer;
+    let Streamer { ahead, loaded, spawning, hide, model_overrides, base_models, .. } = streamer;
     let area = AheadArea { centre, inner: 0, ring, near, give_up: true, start: true, deadline: None };
-    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models);
+    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), base_models, loaded_models, tile, models);
 }
 
 /// [design, #5771] [`read_ahead`] for interior `id`, whose one cell a staged place spawns
 /// over frames: its references' models and water textures listed on the read pool under
 /// [`INTERIOR_KEY`], then asked of the worker threads; whether they are all prepared
 /// ([`cell_ready`]). A cell missing from the index has nothing to read.
-pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], models: &mut ModelCtx) -> bool {
+pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], edits: &EditedModels, models: &mut ModelCtx) -> bool {
     if !ahead.listing.contains_key(&INTERIOR_KEY) && !ahead.listed.contains_key(&INTERIOR_KEY) {
         let Some(cell) = world.index.cells.get(&id) else { return true };
         let refs = cell.refs.clone();
-        let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
+        let (lo, schema, index, hide, edits) = (world.lo, world.schema, world.index, hide.to_vec(), edits.clone());
         let cell_water = cell.has_water().then_some(cell.water_type).flatten();
         let warmer = models.texture_warmer();
         // The place being entered: needed now.
         let listing = nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
-            let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
+            let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, &edits, loaded_models);
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
             }
@@ -1511,8 +1532,8 @@ fn read_ahead_order(centre: (i32, i32), inner: i32, ring: i32) -> Vec<(i32, i32)
 /// `filter` chooses them; take in the readings done and send their models to be
 /// prepared; forget cells far beyond the ring.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
-    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models);
+pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], edits: &EditedModels, filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
+    read_ahead_cells_with(world, ahead, area, skip, hide, None, edits, filter, tile, models);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1523,6 +1544,7 @@ fn read_ahead_cells_with(
     skip: impl Fn(&(i32, i32)) -> bool,
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
+    edits: &EditedModels,
     filter: ModelFilter,
     tile: f32,
     models: &mut ModelCtx,
@@ -1572,7 +1594,7 @@ fn read_ahead_cells_with(
             let land = cell.land;
             let around = world.land_ids(c);
             let (spec, draw) = (nvf_play::smooth_terrain::spec(), crate::terrain_lod::first_draw());
-            let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
+            let (lo, schema, index, hide, edits) = (world.lo, world.schema, world.index, hide.to_vec(), edits.clone());
             // The water type its surface is drawn with (`spawn_water`), before any remap.
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
@@ -1581,7 +1603,7 @@ fn read_ahead_cells_with(
             // Its ticket kept with it: a cell the streamer comes to wait on moves its listing up
             // (`cell_ready`).
             let listing = nvf_assets::read_pool::spawn_at(priority, async move {
-                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
+                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), &edits, filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
                 }
@@ -1688,8 +1710,9 @@ fn warm_cell_textures(
 
 /// The distinct models (path, alternate textures) and placed-water (`PWAT`) water types the
 /// references `refs` draw as `filter` chooses them: what a cell's read-ahead prepares.
-/// Respects destroyed-reference `overrides` so replacement models are prepared instead of
-/// unused base models. Runs on a worker thread.
+/// Respects destroyed-reference `overrides` and the base models scripts set (`edits`), so
+/// replacement models are prepared instead of unused base models. Runs on a worker thread.
+#[allow(clippy::too_many_arguments)]
 fn cell_plan(
     lo: &LoadOrder,
     schema: &EsmSchema,
@@ -1697,6 +1720,7 @@ fn cell_plan(
     refs: &[u32],
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
+    edits: &EditedModels,
     filter: ModelFilter,
 ) -> (Vec<(String, Vec<AltTexture>)>, Vec<u32>) {
     let mut seen = HashSet::new();
@@ -1707,7 +1731,7 @@ fn cell_plan(
         if !drawn_with_cell(&p) || !enabled(lo, schema, &p, 0) {
             continue;
         }
-        let Some(base) = p.base.and_then(|b| base_object(lo, schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| base_object(lo, schema, b)).map(|b| edits.apply(b)) else { continue };
         if !filter(lo, &p, &base) {
             continue;
         }
@@ -2163,7 +2187,7 @@ pub fn read_ahead_under_hold(
     }
     let streamer = &mut *streamer;
     if let Some(id) = streamer.interior {
-        interior_ready(&world, &mut streamer.ahead, id, &streamer.hide, &mut models);
+        interior_ready(&world, &mut streamer.ahead, id, &streamer.hide, &streamer.base_models, &mut models);
         return;
     }
     let (Some(terrain), Ok(cam)) = (terrain, camera.single()) else { return };
@@ -3195,14 +3219,14 @@ fn spawn_ref(
     streamer.stats.reference_attempts += 1;
     let waits = streamer.settled || streamer.ahead.interior_deadline.is_some();
     let override_model = streamer.model_overrides.get(&r).cloned();
-    let (hide, light_scale, managed, stats, waiting) = (&streamer.hide, streamer.light_scale, &streamer.managed, &mut streamer.stats, &mut streamer.waiting);
+    let (hide, light_scale, managed, base_models, stats, waiting) = (&streamer.hide, streamer.light_scale, &streamer.managed, &streamer.base_models, &mut streamer.stats, &mut streamer.waiting);
     let manage_actors = streamer.manage_actors;
     let to_cell = Affine3A::from_translation(-origin);
     if managed.contains(&r) {
         return;
     }
     let Some(p) = world.index.placement(world.lo, world.schema, r) else { return };
-    let base: Option<BaseObject> = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base: Option<BaseObject> = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| base_models.apply(b));
     let skip_type = |stats: &mut StreamStats| {
         stats.refs_skipped_type += 1;
         *stats.skipped_types.entry(base_type_name(base.as_ref())).or_default() += 1;
@@ -3227,7 +3251,7 @@ fn spawn_ref(
             // Enable can show them (actors.rs `SpawnedDisabled`); other models are
             // nvf-play's (`script_draw.rs`).
             if !p.deleted() {
-                spawn_dormant(commands, cell_e, world, &p, r, to_cell, models, actors, light_scale, emittance, stats, waits.then_some(&mut *waiting));
+                spawn_dormant(commands, cell_e, world, &p, r, to_cell, models, actors, light_scale, emittance, base_models, stats, waits.then_some(&mut *waiting));
             }
             stats.refs_skipped_disabled += 1;
             return;
@@ -3296,6 +3320,29 @@ fn spawn_ref(
     };
     // The reference transform replaces the model root's own (world.md §4).
     spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
+}
+
+/// [`spawn_ref`] of a reference that is no actor, for tests of what a cell draws.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_in_cell(
+    commands: &mut Commands,
+    world: &WorldData,
+    cell: Entity,
+    r: u32,
+    models: &mut ModelCtx,
+    water: &mut WaterCtx,
+    trees: &mut crate::tree::TreeCtx,
+    emittance: &mut crate::emittance::EmittanceState,
+    streamer: &mut Streamer,
+) {
+    spawn_ref(commands, world, cell, Vec3::ZERO, r, models, water, trees, emittance, &mut None, streamer, false);
+}
+
+/// The model paths (with their textures) the read-ahead lists for `refs`, for tests.
+#[cfg(test)]
+pub(crate) fn listed_models(world: &WorldData, refs: &[u32], edits: &EditedModels) -> Vec<String> {
+    cell_plan(world.lo, world.schema, world.index, refs, &[], None, edits, loaded_models).0.into_iter().map(|m| m.0).collect()
 }
 
 /// A placeable water reference (PWAT): the shapes of its model (a flat square, e.g.
@@ -3523,8 +3570,8 @@ pub fn spawn_model(
         // A light whose model's sequences drive it: the reference's light hangs from the
         // node holding it and takes its keys (lights.rs, docs/spec-notes/model-lights.md).
         if let Some(l) = model.light.as_ref().filter(|_| &base.sig == b"LIGH") {
-            let anchor = l.parent.as_ref().and_then(|n| nodes.get(n)).copied().unwrap_or(root);
-            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor });
+            let anchor = crate::lights::light_anchor(l, &nodes, root);
+            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor, run_time: false });
         }
         if jointed {
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
@@ -3779,7 +3826,7 @@ pub(crate) fn blend_backfill(
     let (mut tracked, mut convertible) = (0, 0);
     for (r, drawn) in by_ref {
         let Some(p) = world.index.placement(world.lo, world.schema, r) else { continue };
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| streamer.base_models.apply(b)) else { continue };
         if crate::mesh_terrain_blend::BaseType::of(&base.sig).is_none() {
             continue;
         }
@@ -3860,10 +3907,11 @@ pub(crate) fn spawn_dormant(
     actors: &mut Option<ActorDraw<'_, '_>>,
     light_scale: f32,
     emittance: &mut crate::emittance::EmittanceState,
+    base_models: &EditedModels,
     stats: &mut StreamStats,
     waiting: Option<&mut Vec<WaitingActor>>,
 ) {
-    let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { return };
+    let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| base_models.apply(b)) else { return };
     let rt = to_cell * ref_affine(p);
     match (&base.sig, actors.as_mut()) {
         (b"NPC_" | b"CREA", Some((aw, parts, sim, ahead))) => {
@@ -4226,6 +4274,31 @@ pub(crate) mod tests {
         assert!(!interior_settled(None, std::iter::empty()));
         assert!(!interior_settled(Some(current), [previous, current].into_iter()));
         assert!(interior_settled(Some(current), std::iter::once(previous)));
+    }
+
+    /// The read-ahead lists the model a script gave a base, and a cell listed before the
+    /// script waits for the new model too; a cell without it does not.
+    #[test]
+    fn the_read_ahead_follows_the_models_scripts_set() {
+        use crate::destroyed::tests::{lamp_app, LAMP, LAMP_REF, OTHER_REF};
+        let (app, _files) = lamp_app();
+        let world = app.world().resource::<WorldData>();
+        let listed = |edits: &EditedModels| listed_models(world, &[LAMP_REF, OTHER_REF], edits);
+        assert_eq!(listed(&EditedModels::default()), ["meshes\\bare.nif"]);
+        assert_eq!(listed(&EditedModels::new(HashMap::from([(LAMP, "Pack.nif".to_string())]))), ["meshes\\pack.nif"]);
+
+        let key = |name: &str| ReadyKey::new(&format!("meshes\\{name}.nif"), Vec::new());
+        let cell = |names: &[&str]| CellAhead { models: names.iter().map(|n| key(n)).collect(), terrain: None, ready: true, warm: None };
+        let mut ahead = ReadAhead::default();
+        ahead.listed.insert((0, 0), cell(&["rock", "bare"]));
+        ahead.listed.insert((1, 0), cell(&["rock"]));
+        let instead = HashMap::from([(key("bare").path().to_string(), BTreeSet::from(["meshes\\pack.nif".to_string()]))]);
+        for _ in 0..2 {
+            ahead.remodel(&instead);
+            assert_eq!(ahead.listed[&(0, 0)].models, [key("rock"), key("bare"), key("pack")]);
+            assert_eq!(ahead.listed[&(1, 0)].models, [key("rock")]);
+            assert_eq!((ahead.listed[&(0, 0)].ready, ahead.listed[&(1, 0)].ready), (false, true));
+        }
     }
 
     #[test]
@@ -4844,12 +4917,14 @@ pub(crate) mod tests {
             centre: Some((1, 2)),
             waiting: Vec::new(),
             model_overrides: HashMap::from([(8, "meshes\\wreck.nif".to_string())]),
+            base_models: EditedModels::new(HashMap::from([(9, "lit.nif".to_string())])),
             coop_areas: Vec::new(),
             travels: 4,
         };
         let mut staged = here.staged_copy();
         assert_eq!((staged.radius, staged.fade_secs, staged.per_frame, staged.light_scale, staged.manage_actors, staged.travels), (3, 0.5, 2, 1.5, true, 4));
         assert_eq!((&staged.hide, &staged.managed, &staged.model_overrides), (&here.hide, &here.managed, &here.model_overrides));
+        assert!(staged.base_models.same(&here.base_models));
         assert!(staged.loaded.is_empty() && staged.fades.is_empty() && staged.dying.is_empty() && staged.waiting.is_empty(), "no place yet");
         assert_eq!((staged.settled, staged.arrival, staged.centre, staged.interior, staged.stats.cells_loaded), (false, None, None, None, 0));
         // The staged place: an interior, drawn; its streamer's own setting changed.
@@ -5294,6 +5369,7 @@ mod late_mesh_tests {
             centre: None,
             waiting: Vec::new(),
             model_overrides: HashMap::new(),
+            base_models: EditedModels::default(),
             coop_areas: Vec::new(),
             travels: 0,
         }

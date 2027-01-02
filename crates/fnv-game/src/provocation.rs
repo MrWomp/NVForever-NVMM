@@ -180,12 +180,17 @@ pub struct Grudge {
     pub since: f64,
 }
 
+/// A cell and a position in it.
+pub type At = (Option<FormId>, [f32; 3]);
+
 /// Why an actor fought a player who is down ([`Provocations::downed`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Waiting {
     pub grudge: Option<Grudge>,
     /// A script ordered it (`StartCombat`).
     pub ordered: bool,
+    /// Where the player was in the last round: its space and its feet.
+    pub at: Option<At>,
 }
 
 /// The game settings of friendly fire and yielding [documented: GECK wiki Friendly Fire
@@ -312,6 +317,11 @@ pub struct Provocations {
     /// (actor, downed player) → why it fought: the fight waits while the player is down and
     /// is on again once it is up (`Game::settle_awareness`) [design]. Not saved.
     pub downed: BTreeMap<(FormId, FormId), Waiting>,
+    /// (actor, player) → an order that is on again since the player got up, with where the
+    /// player was in the last round and the `Game::time` until which it is looked after: a
+    /// player put somewhere else in that time respawned there, and the order ends
+    /// (`Game::settle_awareness`, #11299) [design]. Not saved.
+    pub resumed: BTreeMap<(FormId, FormId), (Option<At>, f64)>,
 }
 
 impl Provocations {
@@ -637,6 +647,11 @@ impl Game<'_> {
                     continue;
                 }
                 self.provocations.grudges.insert((m, FormId::PLAYER_REF), Grudge { why: Why::Assist { victim }, since: now });
+                // One that lies in ambush is their enemy from now on, but waits on while they are
+                // far off.
+                if self.ambush_ignores_call(m, player_at) {
+                    continue;
+                }
                 self.awareness.actors.entry(m).or_default().alarm(FormId::PLAYER_REF, player_at, 0.0, Cause::Ally, now, &t);
                 self.provocations.notes.push(Note::Alerted { actor: m, victim });
                 alerted += 1;
@@ -803,7 +818,7 @@ impl Game<'_> {
                 // the loaded space, as for the player's teammates.
                 let space = self.space_of(helper);
                 for &(attacker, at) in &foes {
-                    if attacker == helper || self.provocations.holds(helper, attacker) || !self.present_in_loaded_space(attacker, space) {
+                    if attacker == helper || self.provocations.holds(helper, attacker) || !self.present_in_loaded_space(attacker, space) || self.ambush_ignores_call(helper, at) {
                         continue;
                     }
                     // Narrowed to the #3459 HELIOS One cross-faction creature bridge:

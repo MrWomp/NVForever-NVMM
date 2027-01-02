@@ -294,3 +294,86 @@ fn a_revived_players_fight_is_on_again() {
     down(&mut g, false);
     assert!(!g.provocations.holds(MATE, GUEST) && !g.awareness.forced.contains(&(FOE, GUEST)));
 }
+
+/// One measuring round of the engine's (`nvforever` detection.rs): `near` is measured by
+/// the settler, a downed player is not among the loaded, then the states settle.
+fn measuring_round(g: &mut Game, near: bool) {
+    g.time += 0.25;
+    g.detection.measures_player = true;
+    let up = !g.is_dead(GUEST);
+    if near && up {
+        g.detection.record(MATE, GUEST, detected(), g.time);
+        g.observe_threat(MATE, GUEST, &detected(), [100.0, 0.0, 0.0]);
+    }
+    g.detection.forget_older_than(g.time - 1.0);
+    let mut loaded = std::collections::BTreeSet::from([HOST, MATE]);
+    if near && up {
+        loaded.insert(GUEST);
+    }
+    g.lose_unmeasured(&loaded);
+    g.settle_awareness();
+}
+
+/// The guest, whom a script set the settler on and the settler has measured, goes down for two rounds.
+fn ordered_settlers_guest_goes_down(g: &mut Game) {
+    g.extra.entry(MATE).or_default().teammate = false;
+    g.stop_combat(MATE);
+    assert!(!g.would_attack(MATE, GUEST), "only the script sets it on");
+    assert!(g.start_combat(MATE, GUEST));
+    measuring_round(g, true);
+    assert!(g.awareness.forced.contains(&(MATE, GUEST)) && g.awareness.state(MATE).in_combat());
+    g.extra.entry(GUEST).or_default().dead = true;
+    for _ in 0..2 {
+        measuring_round(g, true);
+        assert!(!g.awareness.forced.contains(&(MATE, GUEST)) && !g.awareness.state(MATE).in_combat(), "calm while it is down");
+    }
+}
+
+/// #11299: the round that measures leaves a downed guest out of the loaded, and the order
+/// was dropped there, before [`Game::settle_awareness`] could keep it for the revive.
+#[test]
+fn a_scripts_order_on_a_guest_outlives_the_rounds_it_is_down() {
+    let f = fixture();
+    let mut g = game(&f);
+    ordered_settlers_guest_goes_down(&mut g);
+    g.extra.entry(GUEST).or_default().dead = false;
+    for _ in 0..2 {
+        measuring_round(&mut g, true);
+    }
+    assert!(g.awareness.forced.contains(&(MATE, GUEST)), "the order is on again");
+    assert!(g.awareness.state(MATE).in_combat(), "and it fights the guest it sees");
+
+    // Ended by a script while the guest is down: it stays ended.
+    ordered_settlers_guest_goes_down(&mut g);
+    g.stop_combat(MATE);
+    g.extra.entry(GUEST).or_default().dead = false;
+    measuring_round(&mut g, true);
+    assert!(!g.awareness.forced.contains(&(MATE, GUEST)));
+}
+
+/// #11299: a guest that gets up and is put somewhere else (it respawned by another player)
+/// leaves the order behind; one that walks off does not.
+#[test]
+fn a_scripts_order_does_not_follow_a_guest_that_respawns_elsewhere() {
+    let f = fixture();
+    let move_guest = |g: &mut Game, x: f32| g.world.get(GUEST).unwrap().pos = [x, 0.0, 0.0];
+    for (steps, follows) in [(&[100.0, 400.0, 700.0, 1400.0][..], true), (&[100.0, 4000.0][..], false)] {
+        let mut g = game(&f);
+        ordered_settlers_guest_goes_down(&mut g);
+        g.extra.entry(GUEST).or_default().dead = false;
+        for &x in steps {
+            move_guest(&mut g, x);
+            measuring_round(&mut g, true);
+        }
+        measuring_round(&mut g, true);
+        assert_eq!(g.awareness.forced.contains(&(MATE, GUEST)), follows, "{steps:?}");
+    }
+    // In another area it is not loaded with the settler, and the order goes as any other's.
+    let mut g = game(&f);
+    ordered_settlers_guest_goes_down(&mut g);
+    g.extra.entry(GUEST).or_default().dead = false;
+    for _ in 0..2 {
+        measuring_round(&mut g, false);
+    }
+    assert!(!g.awareness.forced.contains(&(MATE, GUEST)));
+}

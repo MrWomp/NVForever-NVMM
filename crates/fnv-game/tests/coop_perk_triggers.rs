@@ -8,16 +8,18 @@
 //! asks nothing of the perks. On the host a guest's actor walking in runs the script for
 //! that guest: its perks answer `HasPerk`, its screen gets the message and the sound, the
 //! world gets what the script brought in. Alone, nothing changes.
+//!
+//! Also here: what any other script on the host hears when it asks a guest's actor for a perk.
 
 use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::coop::CoopNotice;
-use fnv_game::game::{event, Game, GameConfig};
+use fnv_game::game::{event, Game, GameConfig, RunCtx};
 use fnv_game::trace::EventKind;
 use fnv_game::GameData;
-use fnv_script::vm::Value;
+use fnv_script::vm::{Value, XVal};
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
@@ -526,4 +528,62 @@ fn a_guest_sets_off_an_encounter_trigger_and_gets_its_message_and_sound() {
     enters(&mut g, R_ENC_TRIG, FormId::PLAYER_REF.0);
     assert_eq!((messages(&g), g.sound_requests.len()), (2, 1));
     assert!(g.take_coop_notices().is_empty());
+}
+
+/// What `who.HasPerk TestTrait` gives in a script of no trigger (a hit handler's, say).
+fn script_hears(g: &mut Game, who: &str) -> bool {
+    let source = format!("Begin Function {{ }}\nSetFunctionValue ({who}.HasPerk TestTrait)\nEnd\n");
+    match g.run_query(&source, RunCtx::default()).unwrap_or_else(|e| panic!("{who}: {e}")) {
+        XVal::Num(x) => x != 0.0,
+        v => panic!("{who}: {v:?}"),
+    }
+}
+
+/// Any script on the host that asks a guest's actor for a perk is told of the perks that
+/// guest's game sent (#11361), of nobody else's, and the actor gets none of them.
+#[test]
+fn a_script_that_asks_a_guests_actor_hears_of_that_guests_perks() {
+    let f = fixture();
+    let mut g = game(&f);
+    let guest = FormId(R_GUEST);
+    g.coop_actors.insert(guest, "B".into());
+    g.coop_actors.insert(FormId(R_OTHER_GUEST), "C".into());
+    assert!(!script_hears(&mut g, "TestGuestRef"), "its game has told nothing yet");
+
+    g.set_coop_perks(guest, &[PERK]);
+    assert!(script_hears(&mut g, "TestGuestRef"));
+    assert!(!script_hears(&mut g, "TestOtherGuestRef"), "not the other guest's");
+    assert!(!script_hears(&mut g, "player"), "nor the host's");
+    assert!(g.held_perks(guest).is_empty(), "only the answer: no ability or entry point comes with it");
+
+    // The guest lost the perk; the host's own is not the guest's.
+    g.set_coop_perks(guest, &[]);
+    g.player.perks.insert(FormId(PERK), 1);
+    assert!(!script_hears(&mut g, "TestGuestRef"));
+    assert!(script_hears(&mut g, "player"));
+
+    // One a script gave the actor in the host's world counts as before.
+    g.extra.entry(guest).or_default().perks.insert(FormId(PERK), 1);
+    assert!(script_hears(&mut g, "TestGuestRef"));
+}
+
+/// A condition on a guest's actor does not count the guest's perks: an effect that depends
+/// on one works in the guest's own game already, and could count here a second time.
+#[test]
+fn a_condition_on_a_guests_actor_does_not_count_the_guests_perks() {
+    const HAS_PERK: u16 = 449;
+    let f = fixture();
+    let mut g = game(&f);
+    let guest = FormId(R_GUEST);
+    g.coop_actors.insert(guest, "B".into());
+    g.set_coop_perks(guest, &[PERK]);
+    let record = serde_json::json!({
+        "type": 0, "function": HAS_PERK, "comparison_value_raw": 1.0f32.to_bits(),
+        "parameter1_raw": PERK, "parameter2_raw": 0, "run_on": 0,
+    });
+    let asks = [fnv_game::cond::parse(&record, &f.data.param_types, &Some).unwrap()];
+    assert!(!g.conditions_pass(&asks, Some(guest), None, "an effect"));
+    // The condition does read the actor's own perks.
+    g.extra.entry(guest).or_default().perks.insert(FormId(PERK), 1);
+    assert!(g.conditions_pass(&asks, Some(guest), None, "an effect"));
 }

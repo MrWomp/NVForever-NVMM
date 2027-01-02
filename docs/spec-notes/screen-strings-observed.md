@@ -264,10 +264,12 @@ The prompt under the crosshair, the object placed in front of the player (`scree
   `CloseAllMenus`, or during the gecko's attack, did nothing.
 - **"Quest added", a second time.** In run o39k, `StartQuest VMS44` showed no message in
   40 s, so the console route is not reliable.
-- **Key hints in a message box.** Not seen: `HelpBlackjack` (a message box) crashed the
-  game. NVForever gives it the same "X)" shape as the menus seen above, the barter menu
+- **Key hints in a message box.** Not seen: the route tried, `HelpBlackjack` (a message
+  box), crashed the game, and the original does not show that one (blackjack.md §5).
+  NVForever gives it the same "X)" shape as the menus seen above, the barter menu
   among them [hypothesis: the original writes every menu's keyboard hints alike].
-- **The blackjack help labels (#4761).** Not tried: the blackjack route crashed (above).
+- **The blackjack help labels (#4761).** There are none: the original opens blackjack
+  without its help (#11272, blackjack.md §5).
 
 The desktop's own notifications (a chat app's pop-ups) appear in some shots, because the
 picture is copied from the screen. Those shots are not cited.

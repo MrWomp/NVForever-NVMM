@@ -58,3 +58,21 @@ Not covered:
 - Persistence of guest per-player trigger variables or guest spent sets across sessions
   (session-scoped; only the host's own spent set is saved). Triggers already disabled in
   single player or in an older pre-feature save remain disabled.
+
+## Other scripts that ask a guest's actor [design]
+
+On the host `HasPerk` called by any script on a guest's stand-in actor (a mod's hit handler
+asking the attacker) is answered from the same list, or by a perk a script gave the actor in the
+host's world. Only the answer changes: the stand-in gets no ability and no entry point.
+
+A condition (CTDA) on the stand-in does not count the list, except while the guest's own hit is
+tested for a knockdown (`Game::coop_perk_hit`,
+[coop-guest-knockdown](../spec-notes/coop-guest-knockdown.md)). An effect whose condition asks
+for the perk works in the guest's own game; if it were on here too it could count twice
+[hypothesis: no such case was measured].
+
+Not covered:
+- `GetPerkRank`, `HasPerkRank` and `GetAllPerks` on a guest's actor answer as before. The list
+  has no ranks, so the first two could only be guessed.
+- An effect in the host's world whose condition asks for a guest's perk, outside that
+  knockdown test: not met, as before.

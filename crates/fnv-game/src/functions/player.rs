@@ -46,6 +46,11 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// and mine and trap scripts ask `ActionRef.HasPerk LightStep` and `Self.HasPerk
 /// Stonewall` of NPCs; hypothesis: an NPC's perk has no level-up side (no Quest + Stage
 /// effects run for it), and the forTeammates flag means nothing on an NPC].
+///
+/// On a co-op host another player's actor also holds, for a script that asks, the perks that
+/// player's game told of ([`Game::coop_has_perk`]) [design]. A condition counts them only
+/// while that player's own hit is tested for a knockdown: an effect that depends on the perk
+/// could else count twice, on the actor here and on the player in its own game [hypothesis].
 pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
@@ -53,7 +58,8 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return yes(g.coop_has_perk(r, perk));
     }
     if r != FormId::PLAYER_REF {
-        return yes(g.held_perks(r).iter().any(|&(p, _)| p == perk));
+        let told = !ctx.in_condition && g.coop_has_perk(r, perk);
+        return yes(told || g.held_perks(r).iter().any(|&(p, _)| p == perk));
     }
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));

@@ -1321,6 +1321,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
         props.animated_emissive = crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         // External clips are sampled after shared actor parts are prepared.
         // Keep a path for named shapes so playback can request the mask on demand.
+        props.unseen = props.stored_unseen(&dec, path);
         props.actor_clip_target = o.name.as_deref().is_some_and(|name| !name.is_empty());
         let Some(AdmittedShape { mut mesh, skin, stored, .. }) = rejected.admit(o.block, &dec, shape, data) else { continue };
         // Hair-shader shapes (hair, beards, eyebrows) carry a mask in their vertex

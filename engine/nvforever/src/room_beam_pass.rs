@@ -44,7 +44,7 @@ pub struct BeamViewUniform {
     pub viewport: Vec4,
     /// x: PEAK (times the switch); y: G; z: PHASECAP; w: NEAR.
     pub tune: Vec4,
-    /// x: physical lighting composes in linear light; yz: projection's jitter offset.
+    /// yz: the projection's jitter offset; x and w unused.
     pub flags: Vec4,
 }
 
@@ -61,7 +61,7 @@ pub fn beam_view_uniform(world_from_view: Mat4, clip_from_view: Mat4, origin: UV
         proj: Vec4::new(p.x_axis.x, p.y_axis.y, p.w_axis.z, cam.beams.len() as f32),
         viewport: Vec4::new(origin.x as f32, origin.y as f32, render.x.max(1) as f32, render.y.max(1) as f32),
         tune: cam.tune,
-        flags: Vec4::new(u32::from(cam.physical) as f32, p.z_axis.x, p.z_axis.y, 0.0),
+        flags: Vec4::new(0.0, p.z_axis.x, p.z_axis.y, 0.0),
     })
 }
 
@@ -417,6 +417,37 @@ mod tests {
         let found: Vec<&str> = beam.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.ends_with(',')).collect();
         assert_eq!(found, ["a: vec4<f32>,", "u: vec4<f32>,", "v: vec4<f32>,", "axis: vec4<f32>,", "lean: vec4<f32>,", "colour: vec4<f32>,"]);
         assert_eq!(GpuBeam::min_size().get(), 96);
+    }
+
+    /// The compose pass has one way to add the shafts, whatever the lighting, and it is the sum
+    /// in display values: the same displayed step over a dark and a mid-grey picture.
+    #[test]
+    fn the_shafts_add_the_same_displayed_amount_over_dark_and_grey() {
+        let source = COMPOSE_SOURCE.replace("\r\n", "\n");
+        let pass = block(&source, "fn beam_compose(");
+        assert!(!pass.contains("flags"), "no other way under Physical lighting");
+        assert!(pass.contains("return vec4<f32>(beam_add_display(added, src.rgb), src.a);"));
+        assert_eq!(pass.matches("return ").count(), 2, "the picture as it is, or the sum");
+        let add = block(&source, "fn beam_add_display(");
+        for line in [
+            "let b = max(under, vec3<f32>(0.0));",
+            "let shown = pow(b, vec3<f32>(1.0 / 2.2));",
+            "let sum = min(shown + max(added, vec3<f32>(0.0)), max(shown, vec3<f32>(2.0)));",
+            "return pow(sum, vec3<f32>(2.2));",
+        ] {
+            assert!(add.contains(line), "{line}");
+        }
+        // The same sum for one channel.
+        let add = |added: f32, under: f32| {
+            let shown = under.max(0.0).powf(1.0 / 2.2);
+            (shown + added.max(0.0)).min(shown.max(2.0)).powf(2.2)
+        };
+        for added in [0.05f32, 0.20, 0.32] {
+            for shown in [0.02f32, 0.10, 0.50] {
+                let step = add(added, shown.powf(2.2)).powf(1.0 / 2.2) - shown;
+                assert!((step - added).abs() < 1e-3, "{added} over {shown}: {step}");
+            }
+        }
     }
 
     #[test]

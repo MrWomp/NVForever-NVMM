@@ -22,7 +22,9 @@
 //!   `look.rs`'s `Q_*`) is read here: the places come from the files. The few numbers this
 //!   module keeps are each tagged where they stand.
 
+use super::key_hints::KeyHint;
 use crate::message_menu::{PanelView, VISIBLE_ROWS};
+use bevy::prelude::KeyCode;
 use fnv_ui::{Origin, TileId, Ui, Value};
 use std::collections::HashMap;
 
@@ -647,6 +649,27 @@ pub fn write_quantity(ui: &mut Ui, q: Amount) {
     }
 }
 
+/// The keys beside the prompt's OK and Cancel: the file's strings for A and E, and over any
+/// menu A (Enter) and B (Esc) with a controller, as the hand-built prompt
+/// (`crate::menu::look`). With the WASD-as-arrow-keys tweak A steps down and Space accepts
+/// (`crate::pad::accept_keys`) (#11277).
+pub(super) fn quantity_hints(game: &fnv_game::Game<'_>) -> [KeyHint; 2] {
+    let any = crate::pad::MenuAt::default();
+    let ok = if game.tweaks.wasd_as_arrow_keys {
+        KeyHint::of_keys(game, "sPCMenuHintA", &[KeyCode::Space, KeyCode::Enter], any)
+    } else {
+        KeyHint::of_game(game, "sPCMenuHintA", &[KeyCode::KeyA, KeyCode::Enter], any)
+    };
+    [ok, KeyHint::of_game(game, "sPCMenuHintE", &[KeyCode::KeyE, KeyCode::Escape], any)]
+}
+
+/// Write [`quantity_hints`]' keys.
+pub(super) fn write_quantity_hints(ui: &mut Ui, hints: &[KeyHint; 2]) {
+    for (button, hint) in ["QM_OKButton", "QM_CancelButton"].into_iter().zip(hints) {
+        hint.write(ui, &format!("{MAIN_RECT}/{button}"));
+    }
+}
+
 /// What the prompt's tiles stand for, by name [documented: quantity_menu.xml].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantityTile {
@@ -1096,7 +1119,7 @@ pub(crate) fn load_quantity_fixture_for_touch_tests(ui:&mut Ui,change:impl FnOnc
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::{pieces, Look, Select};
     use super::*;
     use fnv_ui::MemSource;
@@ -1387,7 +1410,7 @@ mod tests {
     fn whole_prompt() -> Ui {
         let mut ui=Ui::new();load_whole_prompt(&mut ui,str::to_owned);ui
     }
-    pub(super) fn load_whole_prompt(ui:&mut Ui,change:impl FnOnce(&str)->String) {
+    pub(in crate::tiles) fn load_whole_prompt(ui:&mut Ui,change:impl FnOnce(&str)->String) {
         let xml=r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH"><image name="QM_Background"/><rect name="QM_MainRect"><rect name="QM_AmountMeter"/></rect></rect></menu>"#;
         let src=MemSource::default().with("q.xml",&change(xml));
         ui.load_menu(&src,"q.xml").unwrap();

@@ -222,6 +222,85 @@ fn destroyed_refs_from_the_index_match_the_full_walk() {
     both_ways(&mut g, &[a, b]);
 }
 
+/// [`Game::furniture_users`] and [`Game::furniture_used_by_other`] give what the walk of
+/// every `RefExtra` gives, in the same order, whoever sat down, got up, was taken away or
+/// written to otherwise, with the index down, behind and up to date, and after a load.
+#[test]
+fn furniture_users_from_the_index_match_the_full_walk() {
+    use crate::game::FurnitureUse;
+
+    fn walked(g: &Game) -> Vec<(FormId, FurnitureUse)> {
+        g.extra.iter().filter_map(|(r, e)| Some((*r, e.furniture?))).collect()
+    }
+    let (data, forms, refs) = empty_game();
+    let who: Vec<FormId> = (0..40).map(|i| FormId(0x6000 + i)).chain([FormId::PLAYER_REF]).collect();
+    let seats: Vec<FormId> = (0..6).map(|i| FormId(0x7000 + i)).collect();
+    let mut most = 0;
+    for seed in 0..40u32 {
+        let mut state = seed;
+        let mut draw = |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % n
+        };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        for _ in 0..400 {
+            let one = who[draw(who.len() as u32) as usize];
+            let using = FurnitureUse { reference: seats[draw(6) as usize], marker_id: 1, state: 2 + draw(3) as u8 };
+            match draw(24) {
+                0..=6 => g.set_furniture_use(one, Some(using)),
+                7..=9 => g.set_furniture_use(one, None),
+                // Writes past the setter, as a fall or a co-op copy makes them.
+                10 => g.extra.entry(one).or_default().furniture = Some(using),
+                11 => {
+                    if let Some(e) = g.extra.get_mut(&one) {
+                        e.furniture = None;
+                    }
+                }
+                12 => _ = g.extra.insert(one, crate::game::RefExtra { furniture: Some(using), ..Default::default() }),
+                13 => _ = g.extra.remove(&one),
+                14 => g.extra.entry(one).or_default().teammate = true,
+                15 => g.extra.values_mut().for_each(|e| e.teammate = false),
+                16 if draw(8) == 0 => g.stand_everyone_up(),
+                17..=19 => g.extra.refresh_index(),
+                _ => {}
+            }
+            let want = walked(&g);
+            assert_eq!(g.furniture_users(), want, "seed {seed}");
+            for &seat in &seats {
+                let taken = want.iter().any(|(a, u)| *a != one && u.reference == seat);
+                assert_eq!(g.furniture_used_by_other(one, seat), taken, "seed {seed}");
+            }
+            most = most.max(want.len());
+        }
+        // A load stands everyone up, and its game starts an index of its own.
+        g.set_furniture_use(who[0], Some(FurnitureUse { reference: seats[0], marker_id: 1, state: 3 }));
+        let world = World::restore(&forms, &refs, &g.world.snapshot()).unwrap();
+        let mut back = Game::restore(&data, world, GameConfig::default(), &g.snapshot()).unwrap();
+        assert!(back.furniture_users().is_empty());
+        back.set_furniture_use(who[1], Some(FurnitureUse { reference: seats[1], marker_id: 1, state: 3 }));
+        assert_eq!(back.furniture_users(), walked(&back));
+        assert_eq!(back.furniture_users().len(), 1);
+    }
+    assert!(most > 5, "at most {most} on furniture");
+}
+
+/// Only who is on furniture is listed, whatever else has a changed state.
+#[test]
+fn the_index_lists_furniture_users_alone() {
+    let (data, forms, refs) = empty_game();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    for i in 0..500 {
+        g.extra.entry(FormId(0x6000 + i)).or_default().destroyed = true;
+    }
+    let sits = FormId(0x6100);
+    g.set_furniture_use(sits, Some(crate::game::FurnitureUse { reference: FormId(0x7000), marker_id: 1, state: 3 }));
+    g.extra.refresh_index();
+    assert_eq!(g.extra.index.on_furniture.iter().copied().collect::<Vec<_>>(), [sits]);
+    g.set_furniture_use(sits, None);
+    g.extra.refresh_index();
+    assert!(g.extra.index.on_furniture.is_empty());
+}
+
 /// Actors new to the periodic choice (created, enabled, resurrected, their AI back on) get
 /// their first package within a second, not at the turn the others wait for together
 /// (#10481).

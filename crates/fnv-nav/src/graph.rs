@@ -1056,6 +1056,13 @@ impl NavGraph {
         out
     }
 
+    /// The centre nearest to `p`, straight through space, among the usable triangles of `space`
+    /// whose bounds may come within `radius` of it horizontally.
+    pub fn nearest_centre(&self, space: Space, p: [f32; 3], radius: f32) -> Option<[f32; 3]> {
+        let away = |c: &[f32; 3]| (0..3).map(|k| (c[k] - p[k]).powi(2)).sum::<f32>();
+        self.triangles_near(space, p[0], p[1], radius).into_iter().filter(|&t| self.usable(t)).map(|t| self.centre(t)).min_by(|a, b| away(a).total_cmp(&away(b)))
+    }
+
     /// The cover edges ([`CoverEdge`]) of usable cover triangles of `space` whose middle
     /// is within `radius` of `at` horizontally, nearest first.
     pub fn cover_edges_near(&self, space: Space, at: [f32; 3], radius: f32) -> Vec<CoverEdge> {

@@ -6,7 +6,7 @@ use fnv_sim::FormId;
 
 /// SetZoneOwner's and session SetZoneFlag (`nvse_lutana`) changes to a zone
 /// (`min_level` and `match_pc_below_min` live on `fnv_sim::World` / `WorldSession`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZoneChange {
     pub owner: Option<FormId>,
     pub never_resets: Option<bool>,

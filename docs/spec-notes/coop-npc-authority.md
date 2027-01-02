@@ -117,7 +117,10 @@ even while the enemy still has it in its combat targets.
 
 [design] Who fights a downed player lets go of it, but why it fought (it was provoked, or a
 script ordered it) is kept while the player is down (`Provocations::downed`, not saved) and
-holds again once the player is up, if the actor is still there and alive: after a revive, and
-after a respawn too. A guest who leaves takes it along. StopCombat or an
+holds again once the player is up, if the actor is still there and alive. A script's order ends
+when the player respawns elsewhere: turns up more than 1,000 units from where they were a round
+before, or in another space, within 10 seconds of getting up (#11299). One who respawns nearer, or
+walks off, is still fought. A grudge, for something the player did, holds after a respawn too. A
+guest who leaves takes it along. StopCombat or an
 essential actor's knockout ends it for good, and so does restraining the actor or switching its
 combat off, even if that is undone before the revive. The original has no revive.

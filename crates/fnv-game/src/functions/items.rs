@@ -871,11 +871,20 @@ pub fn get_container_inventory_count(g: &mut Game, ctx: &Ctx, _a: &Args) -> Resu
 }
 
 /// `item.SetItemValue value`: the base item's value for every reference [documented:
-/// catalogue summary]; kept with the form changes.
+/// catalogue summary]; kept with the form changes, and the price everything reads
+/// (`World::effective_worth`). A price SetValueAlt or SetBaseItemValue gave the form before
+/// follows it: the session would else bring the older one back at a load [design].
 pub fn set_item_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let base = super::base_of(g, r).unwrap_or(r);
-    g.forms.item_values.insert(base, a.int(0)?);
+    let v = a.int(0)?;
+    g.forms.item_values.insert(base, v);
+    g.world.mutate_item_override(base, |ov| ov.value = Some(v.max(0)));
+    let sub = if g.data.sig(g.unclone(base)) == Some(*b"ALCH") { "ENIT" } else { "DATA" };
+    let key = (base, format!("{sub}/value"));
+    if g.field_overrides.get(&key).is_some() {
+        g.field_overrides.insert(key, XVal::Num(f64::from(v)));
+    }
     none()
 }
 

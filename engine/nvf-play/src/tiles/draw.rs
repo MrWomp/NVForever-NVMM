@@ -1052,6 +1052,20 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
     Some(Piece { tile: item.tile, look, rect: item.rect, clip: item.clip, colour: [r, g, bl, alpha], depth: item.depth, tex: None, turn, crop, head })
 }
 
+/// The crosshair prompt's key and word among `pieces`, when both are drawn (#11194).
+fn prompt_words(ui: &Ui, pieces: &[Piece]) -> Option<[String; 2]> {
+    let of = |name: &str| {
+        pieces.iter().find_map(|p| match &p.look {
+            Look::Text { string, .. } if ui.tile(p.tile).name == name => {
+                let parent = ui.tile(p.tile).parent?;
+                (ui.tile(parent).name == "justify_center_hotrect").then(|| string.clone())
+            }
+            _ => None,
+        })
+    };
+    Some([of("PCShortcutLabel")?, of("button_text")?])
+}
+
 /// The pieces to draw of `menu`, in drawing order (stable by summed `depth`
 /// [hypothesis: depth is the stacking order, ui-tile-tree.md §6.1]), and how many of the
 /// mod roots ([`fnv_ui::Ui::mod_added_tiles`]) draw at least one. `select` says which
@@ -1102,12 +1116,14 @@ pub fn pieces_with_fonts(
             roots.iter().flat_map(|&r| lay_out(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i))).collect()
         }
         // The whole HUD: the mods' tiles are laid out as with the switch off
-        // (`layout_hud_overlay`, a tile's `<locus> &false;` kept), the file's own by
-        // `layout_visible` [design: a mod prompt whose rect turns its locus off and whose
+        // (`layout_hud_overlay`, a tile's `<locus> &false;` kept), the file's own with every
+        // place added to its parent's (`layout_hud_file`) [design: a mod prompt whose rect turns its locus off and whose
         // children copy the rect's `x` and `y` stood at twice its place, off the screen,
         // with the whole menu drawn, and at its place with the switch off].
-        Select::Whole { .. } if ui.menu(HUD_MENU) == Some(menu) && !roots.is_empty() => {
-            let own = layout::layout_visible(ui, menu, measure, t15).into_iter().filter(|i| !under(ui, i.tile, &roots)).map(|i| (None, i));
+        // The file's rects keep their `alpha` to themselves as the mods' do, or the crosshair
+        // prompt's key and word go with their box's 0 (`layout_hud_file`, #11194).
+        Select::Whole { .. } if ui.menu(HUD_MENU) == Some(menu) => {
+            let own = layout::layout_hud_file(ui, menu, measure, t15).into_iter().filter(|i| !under(ui, i.tile, &roots)).map(|i| (None, i));
             let mods = roots.iter().flat_map(|&r| layout::layout_hud_overlay(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i)));
             own.chain(mods).collect()
         }
@@ -1410,6 +1426,8 @@ pub(crate) struct Drawn {
     tex_waiting: bool,
     /// The whole menu's start line is written (T12a).
     told: bool,
+    /// The crosshair prompt's words last told ([`prompt_words`]).
+    told_prompt: Option<[String; 2]>,
     pictures: Option<Pictures>,
     /// Each piece's nodes, as spawned ([`change`]).
     slots: HashMap<Key, Slot>,
@@ -2520,6 +2538,13 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
             info!("tiles: {HUD_MENU}: {} mod tiles drawn ({} items)", counts.0, counts.1);
         }
         drawn.counts = counts;
+    }
+    if let Some(ui) = ui.filter(|_| whole) {
+        let words = prompt_words(ui, &pieces);
+        if let Some([key, word]) = words.as_ref().filter(|_| words != drawn.told_prompt) {
+            info!("tiles: {HUD_MENU}: the prompt's key \"{key}\" and word \"{word}\" drawn");
+            drawn.told_prompt = words;
+        }
     }
     // The HUD keeps the view's own frame: its places are written for the scaled view.
     paint(commands, drawn, pieces, Target::window(scale, TILES_Z), Brightness::File, heading, ui, kit, nodes, glyphs);

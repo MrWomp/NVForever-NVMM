@@ -3,14 +3,10 @@
 //! bet's limits. The casino record, the player's earnings and the
 //! winnings levels are `crate::casino`'s; the engine draws the menu (nvf-minigames `slots`).
 
-use crate::game::Game;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::RngCore;
 
-/// The help message shown the first time the menu opens (slots.md §5) [observed:
-/// FalloutNV.esm MESG `HelpSlots`, flags Message Box and Auto Display].
-pub const HELP_MESSAGE: FormId = FormId(0x0017_2096);
 /// The menu's code to scripts (slots.md §1) [documented: GECK wiki MenuMode /
 /// `fnv_ui::value::MENU_CLASSES`, `SlotMachineMenu = 1080`].
 pub const MENU_CODE: u16 = 1080;
@@ -266,18 +262,6 @@ impl Limits {
         let next = if up { bet + step(bet) } else { bet.saturating_sub(step(bet.saturating_sub(1))) };
         self.clamp(next, chips)
     }
-}
-
-/// The help message to show as the menu opens, the first time only (as roulette's).
-pub fn first_help(g: &mut Game) -> Option<(String, String)> {
-    // The player's tweak: no first-time help [design: docs/design/tweaks.md].
-    if g.player.slots_help_shown || g.tweaks.no_tutorials {
-        return None;
-    }
-    let m = g.data.messages.get(&HELP_MESSAGE)?;
-    let text = m.text.clone()?;
-    g.player.slots_help_shown = true;
-    Some((m.title.clone().unwrap_or_default(), text))
 }
 
 /// A win's celebration in seconds for a line paying `multiple` times the bet: 0 on a

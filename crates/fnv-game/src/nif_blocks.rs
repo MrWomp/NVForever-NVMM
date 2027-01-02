@@ -2089,8 +2089,9 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
         "insertnode" | "attachmodel" => {
             let target_ref = form(args, 0).unwrap_or(r);
             // Modes 1 and 3 insert, 0 and 2 remove [documented: InsertNode's addOrRemove
-            // table]. InsertNode removal remains a follow-up; the attachment producer
-            // separately consumes modes 0/2 with exact instance ownership.
+            // table]. InsertNode's mode 2 also takes the node out of the drawn models at
+            // once, below; the attachment producer separately consumes modes 0/2 with exact
+            // instance ownership.
             let mode = num(args, 1, 1.0);
             let add = mode as i64 & 1 == 1;
             let spec = text(args, 2);
@@ -2141,6 +2142,13 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
                 }
             }
             if !add {
+                // Mode 2 takes the node out of the models drawn now, what it stood above
+                // going back under its parent; mode 0 only from the list, so the next 3D
+                // built is without it [documented: InsertNode's addOrRemove table]. A node
+                // another entry still asks for stays, and so does one of the model's own.
+                if name == "insertnode" && mode == 2.0 {
+                    g.remove_runtime_insert(target_ref, what);
+                }
                 return Some(Ok(zero));
             }
             if name == "insertnode" {

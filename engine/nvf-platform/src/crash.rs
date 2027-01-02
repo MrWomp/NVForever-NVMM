@@ -722,21 +722,30 @@ pub fn console_layer(_app: &mut App) -> Option<bevy::log::BoxedFmtLayer> {
 pub fn early_log() -> tracing::subscriber::DefaultGuard {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
     let file = RUN_LOG.get().map(|log| BoxMakeWriter::new(move || RunLogWriter(log)));
-    tracing::subscriber::set_default(early_subscriber(file, BoxMakeWriter::new(|| ConsoleWriter)))
+    tracing::subscriber::set_default(early_subscriber(early_filter(), file, BoxMakeWriter::new(|| ConsoleWriter)))
 }
 
-/// [`early_log`]'s subscriber: the log plugin's filter (`RUST_LOG`, else its level and
-/// default directives), a run log layer without colours and a console layer.
+/// [`early_log`]'s filter: the log plugin's (`RUST_LOG`, else its level and default directives).
+fn early_filter() -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(format!("info,{}", bevy::log::DEFAULT_FILTER)))
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// [`early_log`]'s subscriber: the filter, a run log layer without colours and a console
+/// layer. It takes lines only, no spans (#10988): a span that outlives this subscriber (a
+/// schedule executor's, in a build with Bevy's `trace`) releases its parent on the subscriber
+/// current by then, the log plugin's, where the id may belong to another span.
 fn early_subscriber(
+    filter: tracing_subscriber::EnvFilter,
     file: Option<tracing_subscriber::fmt::writer::BoxMakeWriter>,
     console: tracing_subscriber::fmt::writer::BoxMakeWriter,
 ) -> impl tracing::Subscriber + Send + Sync {
-    use tracing_subscriber::{layer::SubscriberExt, EnvFilter, Registry};
-    let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(format!("info,{}", bevy::log::DEFAULT_FILTER)))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, Registry};
     Registry::default()
         .with(filter)
+        .with(filter_fn(|meta| meta.is_event()))
         .with(file.map(|w| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(w)))
         .with(tracing_subscriber::fmt::layer().with_writer(console))
 }
@@ -1584,7 +1593,7 @@ mod tests {
         use tracing_subscriber::fmt::writer::BoxMakeWriter;
         let (file, console) = (Kept::default(), Kept::default());
         let (f, c) = (file.clone(), console.clone());
-        let guard = tracing::subscriber::set_default(early_subscriber(Some(BoxMakeWriter::new(move || f.clone())), BoxMakeWriter::new(move || c.clone())));
+        let guard = tracing::subscriber::set_default(early_subscriber(early_filter(), Some(BoxMakeWriter::new(move || f.clone())), BoxMakeWriter::new(move || c.clone())));
         tracing::info!(target: "nvforever::world", "base object swapper: 2 file(s), 5 form rule(s), 0 reference rule(s), 1 skipped");
         tracing::debug!(target: "nvforever::world", "a debug line");
         tracing::info!(target: "wgpu_core::device", "a wgpu line the default filter holds back");
@@ -1596,6 +1605,28 @@ mod tests {
         assert!(!text.contains("a debug line") && !text.contains("wgpu line"), "the plugin's filter: {text}");
         assert!(!text.contains("after the guard"), "nothing once the guard is dropped: {text}");
         assert!(console.text().contains("base object swapper: 2 file(s)"), "the console gets the line too");
+    }
+
+    /// #10988: a span made before the log plugin, kept until after it, must not release its
+    /// parent on the plugin's subscriber, where that id is another span's.
+    #[test]
+    fn a_span_from_before_the_log_plugin_leaves_the_plugins_spans_alone() {
+        use tracing_subscriber::{fmt::writer::BoxMakeWriter, layer::SubscriberExt, EnvFilter, Registry};
+        let sink = || BoxMakeWriter::new(std::io::sink);
+        let early = tracing::subscriber::set_default(early_subscriber(EnvFilter::new("info"), Some(sink()), sink()));
+        let kept = {
+            let _building = tracing::info_span!("plugin build").entered();
+            tracing::info_span!("executor")
+        };
+        let taken = !kept.is_disabled();
+        drop(early);
+        // With a layer, as the plugin's has: a bare registry never frees a closed span.
+        let _plugin = tracing::subscriber::set_default(Registry::default().with(tracing_subscriber::fmt::layer().with_writer(sink())));
+        let other = tracing::info_span!("other");
+        assert!(!other.is_disabled());
+        drop(kept);
+        drop(other); // panicked: "tried to drop a ref to Id(1), but no such span exists!"
+        assert!(!taken, "the early subscriber takes no spans");
     }
 
     /// #8480: the Linux log's last line names the exit code.

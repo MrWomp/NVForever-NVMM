@@ -28,6 +28,7 @@ pub mod goal;
 pub mod lost_way;
 pub mod process;
 pub mod rearm;
+pub mod rider;
 pub mod progress;
 pub mod sandbox;
 pub mod social;

@@ -1172,11 +1172,46 @@ fn pick_replacement<'a>(found: &'a [String], clip: &str, is_stock: impl Fn(&str)
 #[cfg(test)]
 mod override_prefetch_tests;
 
+/// Files of the player's sets with a condition being read at one time: all at once, over a
+/// thousand of a mod's stood before the files of the set in use and of the world around
+/// [design].
+const AHEAD_AT_ONCE: usize = 8;
+
+/// The files of the player's sets with a condition that are read ahead.
+#[derive(Default)]
+struct AheadReads {
+    /// Not asked for yet.
+    waiting: std::collections::VecDeque<String>,
+    /// Asked for and not in yet.
+    reading: Vec<String>,
+}
+
+impl AheadReads {
+    /// Take the game's new list, if there is one: an empty one ends the last one too.
+    fn renew(&mut self, list: Option<Vec<String>>) -> bool {
+        let Some(list) = list else { return false };
+        self.waiting = list.into();
+        true
+    }
+
+    /// The next files to ask for, so that at most [`AHEAD_AT_ONCE`] are being read. None
+    /// while a set that applies now waits for its own (`held`).
+    fn next(&mut self, held: bool, mut is_in: impl FnMut(&str) -> bool) -> Vec<String> {
+        self.reading.retain(|p| !is_in(p));
+        let room = if held { 0 } else { AHEAD_AT_ONCE.saturating_sub(self.reading.len()) };
+        let next: Vec<String> = self.waiting.drain(..room.min(self.waiting.len())).collect();
+        self.reading.extend_from_slice(&next);
+        next
+    }
+}
+
 #[derive(Default)]
 struct PlayerOverrides {
     paths: Vec<String>,
     active: Overrides,
     pending: Option<Overrides>,
+    /// When the pending files were asked for, for the log.
+    asked: Option<std::time::Instant>,
 }
 
 impl PlayerOverrides {
@@ -1185,6 +1220,9 @@ impl PlayerOverrides {
             if self.paths.iter().all(|path| ready(path)) {
                 self.active = pending.clone();
                 self.pending = None;
+                if let Some(asked) = self.asked.take() {
+                    info!("player rig: {} kNVSE replacement file(s) in use {} ms after they applied", self.paths.len(), asked.elapsed().as_millis());
+                }
             }
         }
     }
@@ -1478,7 +1516,8 @@ struct Rig {
     ejected: bool,
     /// How far its melee attack clip's root travelled in the last pose (x, y in the
     /// body's axes, unscaled), while one whose root travels plays: the player is carried
-    /// that far (`nvf_play::player::Lunge`, docs/spec-notes/actors.md §8.13).
+    /// that far (`nvf_play::player::Lunge`, docs/spec-notes/actors.md §8.13;
+    /// [`carry_from`] says which clips).
     carry: Option<Vec2>,
 }
 
@@ -2617,6 +2656,9 @@ pub struct PlayerBody {
     /// Camera Motion: the first-person view bobs, breathes, gets out of breath and jolts when
     /// hit (`head_bob.rs`; off with `--no-head-bob`, the settings page).
     pub head_bob: bool,
+    /// Walking/running and sprinting first-person head bob multipliers (`head_bob.rs`;
+    /// 100% by default, Gameplay › Camera sliders).
+    pub head_bob_strength: crate::head_bob::HeadBobStrength,
     /// Lower the first-person weapon against a wall or a friendly actor close ahead
     /// (`weapon_lower.rs`; off with `--no-weapon-lower`, the settings page).
     pub weapon_lower: bool,
@@ -3067,6 +3109,38 @@ impl PlayerBody {
     pub fn third_person_layer(&self) -> RenderLayers {
         let on = self.body.as_ref().and_then(|b| b.third.seen).is_none_or(|s| s.body);
         Seen::layer(on)
+    }
+}
+
+/// How a reload clip's start meets the pose before it with Animation Smoothing ([`round_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundStep {
+    /// Everything eases: a reload begins from the held pose.
+    Ease,
+    /// The arms ease, the weapon's parts step: the first round after the opening clip.
+    EaseArms,
+    /// Nothing eases: a round after a round.
+    Cut,
+}
+
+/// How `next` meets what the reload layer still played, `before`: `round`, it starts for a
+/// round of a reload that loads round by round.
+///
+/// In the game's four such clips the arms at a round's `Hit` key are where the clip starts,
+/// within 0.03 units and 0.7°, so there is nothing to ease; a part is not, on purpose (the
+/// .357 revolver's cylinder 60° on, a shell 3.7 units off), and easing showed the cylinder
+/// turning back and, with replacement clips, shells sliding through the view (#11174). The
+/// opening clips leave the arms 0.9 to 4.7 units short of the first round's start and the
+/// parts at it [observed: `_1stperson\1hpreloadx.kf`, `2hrreloadx.kf`, `2hrreloady.kf`,
+/// `2hrreloadz.kf` and their `start` clips, sampled; animation.md §9.8].
+///
+/// A round's clip follows itself when the layer plays the same clip or another form of it,
+/// which a pack may choose at random for each round: the sequence's name is the same.
+fn round_step(round: bool, before: Option<&Clip>, next: &Clip) -> RoundStep {
+    match (round, before) {
+        (false, _) => RoundStep::Ease,
+        (true, Some(b)) if b.name.eq_ignore_ascii_case(&next.name) => RoundStep::Cut,
+        (true, _) => RoundStep::EaseArms,
     }
 }
 
@@ -5405,6 +5479,21 @@ fn stance_under_idle(a: &mut Animator, special: &IdleSlot<Arc<Clip>>, dt: f32) -
     a.give_way(dt, |l| covered && shown(l.tag))
 }
 
+/// How far the root of a melee attack clip with this sequence name has to get for the clip
+/// to carry the player; `None`: it never does. The third-person body's lunges do, past the
+/// same length as an actor's. The first-person rig's only for the plain standing power
+/// attack, whose small step the original's player makes: 24 units and back one-handed, 9
+/// two-handed, which is that folder's clips and not `_male`'s [observed: #11367, actors.md
+/// §8.13]. Ordinary swings move nobody there.
+fn carry_from(view: View, sequence: &str) -> Option<f32> {
+    /// Less than this is a clip that stays where it is (the fists') [design].
+    const STEP_MIN: f32 = 1.0;
+    match view {
+        View::Third => Some(nvf_assets::anim_play::CARRY_MIN),
+        View::First => sequence.split('_').next().is_some_and(|n| n.eq_ignore_ascii_case("attackpower")).then_some(STEP_MIN),
+    }
+}
+
 /// Pose `rig` for the frame, apply the weapon events, place it at its root; returns the
 /// eye (game space): the camera node in first person, between the eyes in third. With
 /// it, in first person while an idle drives the camera node, the node's rotation (game
@@ -5690,11 +5779,21 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             // fade back through the held pose [hypothesis: the clips are made to chain,
             // the opening's end and the round's `Hit` close to its start pose].
             let fade = if f.reload_round_now || first_inertia { 0.0 } else { c.fade() };
+            let after = rig.animator.layers.iter().find(|l| l.tag == TAG_RELOAD && !l.finished()).map(|l| l.clip.clone());
             let layer = rig.animator.restart(&c.clip, TAG_RELOAD, 1.0, Mode::Once, fade);
             // With movement inertia in first person the arms ease into the reload as across a
             // loop's seam: the clip plays whole from its start, the step to it dies away.
             if first_inertia {
-                rig.animator.smooth_jump();
+                let step = round_step(f.reload_round_now, after.as_deref(), &c.clip);
+                info!("player {:?} rig: {} meets the pose before it: {step:?}", rig.view, c.path);
+                match step {
+                    RoundStep::Ease => rig.animator.smooth_jump(),
+                    RoundStep::EaseArms => {
+                        rig.animator.smooth_jump();
+                        rig.animator.cut_parts();
+                    }
+                    RoundStep::Cut => rig.animator.cut_pose(),
+                }
             }
             // At the player's reload rate, as the cycle times it (Agility, Rapid Reload).
             rig.animator.layers[layer].rate = f.reload_rate;
@@ -5972,7 +6071,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     // A melee attack clip whose root travels, and where it was (its travel carries the
     // player, actors.md §8.13; shots and reloads do not carry [design]).
     let carried = if matches!(f.prefix, "h2h" | "1hm" | "2hm") { a.layers.iter().rev().find(|l| l.tag == TAG_ATTACK && !l.finished()).map(|l| (l.clip.clone(), l.time)) } else { None };
-    let carried = carried.filter(|(c, _)| c.root_reach() > nvf_assets::anim_play::CARRY_MIN);
+    let carried = carried.filter(|(c, _)| carry_from(rig.view, &c.name).is_some_and(|least| c.root_reach() > least));
     set_script_frequencies(a, &rig.script.frequencies, &rig.clip_info_by_path, &rig.clips);
     a.advance(f.dt, rate);
     // Marking in VATS mode the aim's cross-overs run on the real clock (`Frame::aim_dt`).
@@ -7205,9 +7304,21 @@ fn apply_anim_overrides(
     mut parts: Option<ResMut<ActorParts>>,
     data: Option<Res<nvf_assets::GameData>>,
     mut current: Local<[PlayerOverrides; 2]>,
+    mut ahead: Local<AheadReads>,
 ) {
     let (Some(rt), Some(mut sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim) else { return };
     let forced = rt.game.take_player_anim_refresh() || std::mem::take(&mut state.force_anim_refresh);
+    // The files of the player's sets with a condition, read before it turns true: read only
+    // then, the old stance stayed until the last of them was in [design].
+    if ahead.renew(rt.game.anim_folders.ahead.take()) {
+        info!("player rigs: {} kNVSE file(s) with a condition to read ahead", ahead.waiting.len());
+    }
+    if let (Some(parts), Some(data)) = (parts.as_deref_mut(), data.as_deref()) {
+        let held = current.iter().any(|c| c.pending.is_some());
+        for p in ahead.next(held, |p| parts.prefetched_clip_ready(&format!("meshes\\{p}"))) {
+            parts.prefetch_clip(data, &format!("meshes\\{p}"));
+        }
+    }
     let empty = rt.game.anim_paths.actor.is_empty() && rt.game.anim_paths.weapon.is_empty() && rt.game.anim_folders.active.is_empty() && current.iter().all(|c| c.paths.is_empty());
     if empty && !forced {
         return;
@@ -7233,6 +7344,7 @@ fn apply_anim_overrides(
             info!("player {} rig: {} kNVSE replacement file(s){}", if i == 1 { "First" } else { "Third" }, paths.len(), if paths.is_empty() { String::new() } else { format!(": {}", paths.join(", ")) });
             current.paths = paths;
             current.pending = Some(Arc::new(map));
+            current.asked = Some(std::time::Instant::now());
         }
         current.activate_ready(|path| {
             parts.as_deref_mut().is_none_or(|parts| data.is_none() || parts.prefetched_clip_ready(&format!("meshes\\{path}")))
@@ -8080,17 +8192,8 @@ fn drive_body(
     if third_view && aim_cut {
         vats_aim::log_start(frame.pitch, stance, &body.third.animator.layers);
     }
-    // The third-person body's melee attack clip carries the player by its root's travel
-    // (actors.md §8.13), turned by the heading and scaled with the body.
-    if let Some(d) = body.third.carry.filter(|_| dt > 0.0) {
-        let (s, c) = player.heading.sin_cos();
-        let k = body.scale * script_scale;
-        lunge.owed[0] += (d.x * c + d.y * s) * k;
-        lunge.owed[1] += (-d.x * s + d.y * c) * k;
-        if !was_carrying {
-            info!("player: the body's attack clip carries the player");
-        }
-        lunge.carrying = true;
+    if attack_now {
+        lunge.begin();
     }
     let (held, pitch, mut at) = idles.held.map_or((player.heading, player.pitch, [feet[0], feet[1], feet[2] - ground_lift]), |h| (h.heading, player.pitch - h.pitch, h.feet));
     if let Some(h) = idles.held {
@@ -8208,6 +8311,8 @@ fn drive_body(
             // Sprint's bob and its out of breath, Camera Motion's (`sprint_view.rs`).
             sprint: sprint_share,
             winded: if advanced && state.head_bob { winded } else { 0.0 },
+            walk_scale: state.head_bob_strength.walk,
+            sprint_scale: state.head_bob_strength.sprint,
         });
         at = [at[0] + o.x, at[1] + o.y, at[2] + o.z];
         moved[1] = o != Vec3::ZERO;
@@ -8380,6 +8485,21 @@ fn drive_body(
         f.animator.smooth_seams(smooth.then_some(SEAM_SECONDS));
     }
     let first = body.first.as_mut().and_then(|f| pose_rig(f, &frame, &events, first, &mut ctx, (&mut transforms, &parents, &script_edited)));
+    // The third-person body's melee attack clip carries the player by its root's travel, and
+    // the first-person rig's by the standing power attack's small step (actors.md §8.13),
+    // turned by the heading and scaled with the body.
+    let step = body.first.as_ref().and_then(|f| f.carry).filter(|_| body.third.carry.is_none());
+    if let Some(d) = body.third.carry.or(step).filter(|_| dt > 0.0) {
+        let (s, c) = player.heading.sin_cos();
+        let k = body.scale * script_scale;
+        lunge.owed[0] += (d.x * c + d.y * s) * k;
+        lunge.owed[1] += (-d.x * s + d.y * c) * k;
+        if !was_carrying {
+            info!("player: {}", if step.is_some() { "the standing power attack's small step" } else { "the body's attack clip carries the player" });
+        }
+        lunge.carrying = true;
+        lunge.step = step.is_some();
+    }
     // The weapon clip that started, in the rig in view.
     let (third_began, first_began) = (body.third.began.take(), body.first.as_mut().and_then(|f| f.began.take()));
     if let Some(group) = if third_view { third_began } else { first_began.or(third_began) } {
@@ -8489,7 +8609,7 @@ fn drive_body(
     let stride = stride_phase.unwrap_or(0.0);
     // None started in a conversation's close-up, whose view is upright ([`TalkZoom::view`]).
     let roll_on = advanced && state.head_bob && !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && !talk.aim;
-    let roll = m.sprint.roll(stride, sprint_share, roll_on, dt) + mod_view.map_or(0.0, |[_, r]| r);
+    let roll = m.sprint.roll(stride, sprint_share, state.head_bob_strength.sprint, roll_on, dt) + mod_view.map_or(0.0, |[_, r]| r);
     if roll != 0.0 && player.body_view.is_none() && !third_view {
         player.body_view = Some(crate::sprint_view::rolled_view(player.heading, player.pitch, roll));
     }
@@ -8746,6 +8866,22 @@ fn can_use_true_sights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #11174: which reload clip starts ease with Animation Smoothing on.
+    #[test]
+    fn only_the_start_of_a_round_by_round_reload_eases() {
+        let clip = |name: &str| Clip {
+            name: name.into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 2, tracks: vec![], priorities: vec![], skipped: 0,
+            accum_root: None, text_keys: vec![], visibility: vec![], emitters: vec![], materials: vec![], free: vec![], head_track: None, free_visibility: vec![], lights: vec![],
+        };
+        let (open, round, other_form) = (clip("ReloadXStart"), clip("ReloadX"), clip("reloadx"));
+        assert_eq!(round_step(false, None, &open), RoundStep::Ease, "from the held pose");
+        assert_eq!(round_step(false, Some(&round), &round), RoundStep::Ease, "a reload begun anew over the last one's end");
+        assert_eq!(round_step(true, Some(&open), &round), RoundStep::EaseArms, "the first round");
+        assert_eq!(round_step(true, None, &round), RoundStep::EaseArms, "a round with no clip before it");
+        assert_eq!(round_step(true, Some(&round), &round), RoundStep::Cut);
+        assert_eq!(round_step(true, Some(&round), &other_form), RoundStep::Cut, "another form of the round's clip");
+    }
 
     /// The True Iron Sights key switches the row's state for the run: a change of another row
     /// does not write it.
@@ -10055,7 +10191,7 @@ mod tests {
         let walking = |i: usize| SwayInput { dt: 1.0 / 60.0, heading: i as f32 * 0.03, pitch: 0.4, velocity: Vec2::new(0.0, 250.0), phase: (i as f32 / 60.0).fract(), on: true, ..SwayInput::default() };
         for i in 0..60 {
             sway.update(walking(i));
-            bob.first_person(crate::head_bob::BobInput { dt: 1.0 / 60.0, speed: 250.0, phase: (i as f32 / 60.0).fract(), heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 });
+            bob.first_person(crate::head_bob::BobInput { dt: 1.0 / 60.0, speed: 250.0, phase: (i as f32 / 60.0).fract(), heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 });
         }
         assert_ne!(sway.update(walking(60)), SwayPose::NONE, "the arms sway before");
         // The full Pip-Boy comes up and the picture stands still: the game's dt is 0.
@@ -10063,7 +10199,7 @@ mod tests {
         let (mut p, mut o) = (SwayPose::NONE, Vec3::ONE);
         for _ in 0..(1.5 * 60.0) as usize {
             p = sway.update(SwayInput { dt, on: false, ..walking(60) });
-            o = bob.first_person(crate::head_bob::BobInput { dt, speed: 250.0, phase: 0.0, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: false, on: false, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 });
+            o = bob.first_person(crate::head_bob::BobInput { dt, speed: 250.0, phase: 0.0, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: false, on: false, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 });
         }
         assert_eq!(p, SwayPose::NONE);
         assert_eq!(o, Vec3::ZERO);
@@ -10266,6 +10402,18 @@ mod tests {
         // No Hit key (or one outside the clip): the original's share of the clip.
         assert!((pipboy_time_in(0.0, stop, None, HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
         assert!((pipboy_time_in(0.0, stop, Some(5.0), HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
+    }
+
+    /// #11367: the plain standing power attack steps by the first-person clip, every other
+    /// attack carries by the third-person one, and only when it is a lunge.
+    #[test]
+    fn only_the_standing_power_attack_steps_by_the_first_person_clip() {
+        assert!(carry_from(View::First, "AttackPower").is_some_and(|least| (0.1..8.98).contains(&least)));
+        for other in ["AttackLeft_a", "AttackForwardPower", "AttackCustom3Power", "AttackLeftPower"] {
+            assert_eq!(carry_from(View::First, other), None, "{other}");
+        }
+        // `_male`'s plain two-handed clip and the fists' sway by 21 and 25: no lunge.
+        assert!(carry_from(View::Third, "AttackPower").is_some_and(|least| 24.9 < least && 238.0 > least));
     }
 
     #[test]

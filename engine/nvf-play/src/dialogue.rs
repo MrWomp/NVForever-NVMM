@@ -340,7 +340,7 @@ pub(crate) fn observe_classic(state: &mut crate::dialogue_touch::classic_state::
 /// The subtitle of the response being said in the conversation: "Speaker: text".
 pub fn subtitle(g: &Game, sim: &SimState) -> Option<String> {
     let c = g.dialogue.as_ref()?;
-    response_text(g).map(|text| format!("{}: {text}", speaker_name(g, sim, c.actor)))
+    response_text(g).map(|text| format!("{}: {text}", speaker_name(g, sim, g.shown_speaker().unwrap_or(c.actor))))
 }
 
 fn offers(g: &Game, choices: &[Choice]) -> Vec<Offer> {
@@ -424,14 +424,15 @@ fn chosen_entry(g: &Game, i: usize) -> Option<u32> {
 
 /// What the menu shows, in whichever view draws it.
 pub(crate) fn view(g: &Game, sim: &SimState) -> Option<MenuView> {
-    let c = g.dialogue.as_ref()?;
-    view_named(g, speaker_name(g, sim, speaker_form(c)))
+    view_named(g, speaker_name(g, sim, speaker_form(g)?))
 }
 
 /// Who the menu names: through a talking activator the activator ("Intercom", not Chris
-/// Haversam: owner screenshot 2026-10-22 of the REPCONN intercom).
-pub(crate) fn speaker_form(c: &fnv_game::dialogue::Conversation) -> FormId {
-    c.through.unwrap_or(c.actor)
+/// Haversam: owner screenshot 2026-10-22 of the REPCONN intercom); else the actor, or with
+/// the tweak Show Who Is Speaking the one whose line it is (`Game::shown_speaker`). Where
+/// the view turns to goes by it too. `None` without a conversation.
+pub(crate) fn speaker_form(g: &Game) -> Option<FormId> {
+    g.dialogue.as_ref()?.through.or_else(|| g.shown_speaker())
 }
 
 /// [`view`] with the speaker's name given.

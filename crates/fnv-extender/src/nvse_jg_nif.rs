@@ -48,6 +48,12 @@ fn text(args: &[XVal], k: usize) -> String {
     }
 }
 
+/// Whether `r` is drawn from its base's model: a reference to anything but an actor.
+fn drawn_from_model(g: &Game, r: FormId) -> bool {
+    let sig = fnv_game::functions::base_of(g, r).and_then(|b| g.data.sig(g.unclone(b)));
+    r != FormId::PLAYER_REF && sig.is_some_and(|s| !matches!(&s, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
+}
+
 fn list(g: &mut Game, items: Vec<XVal>) -> XVal {
     let entries = items.into_iter().enumerate().map(|(i, v)| (XKey::Num(i as f64), v)).collect();
     XVal::Array(g.ext.new_array(ArrayKind::List, entries))
@@ -335,7 +341,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // UpdateScenegraph < 0 returning 0 is [hypothesis].
         "updatescenegraph" => XVal::Num(f64::from(u8::from(num(args, 0, 0.0) >= 0.0))),
         // `flags`: 1 the model, 2 the skin, 4 the head, 8 the face drawn again (an NPC's
-        // through the appearance changes the engine draws, `fnv_game::appearance`); 16 scale,
+        // through the appearance changes the engine draws, `fnv_game::appearance`; anything
+        // else's model as Update3D asks for it, and it has no skin, head or face); 16 scale,
         // 32 lights and 64 position the engine takes each frame [documented: the flag
         // table; decision: those need no request]. Returns 0 for flags == 0 on a reference
         // and 1 for probed non-zero flags (16/32/64/-1 on a reference and bare 32)
@@ -347,7 +354,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 return Some(Ok(zero));
             }
             if let Some(r) = on {
-                if flags & 0xF != 0 {
+                if drawn_from_model(g, r) {
+                    if flags & 1 != 0 && g.present(r) {
+                        crate::nvse_vheyes::queue_once(&mut g.vheyes.rebuild, r);
+                    }
+                } else if flags & 0xF != 0 {
                     g.appearance_changes.push(fnv_game::appearance::AppearanceChange { actor: r, reset: false });
                 }
             }

@@ -44,6 +44,14 @@ pub enum DialogueCmd {
         #[arg(long, value_parser = crate::parse_formid)]
         info: Option<u32>,
     },
+    /// The lines an actor says to the player for somebody else (`fnv_game::line_speaker`:
+    /// its fixed speaker is another, its own GetIsID lets the actor say it), counted by
+    /// quest, fixed speaker and actor, with where the plugins place the two
+    /// (fnv.dialogue.said-for/1). Topic lines only; no text.
+    SaidFor {
+        #[command(flatten)]
+        a: ScriptArgs,
+    },
     /// Run a scripted conversation headless and print its trace (fnv.dialogue.actions/1
     /// in, fnv.dialogue.trace/1 out).
     Talk {
@@ -105,6 +113,7 @@ pub fn run(cmd: DialogueCmd) -> anyhow::Result<Value> {
     match cmd {
         DialogueCmd::Topics { a, f, top_level, ty } => with_data(&a, |l| topics(l, &f, top_level, ty.as_deref())),
         DialogueCmd::Lines { a, f, info } => with_data(&a, |l| lines(l, &f, info)),
+        DialogueCmd::SaidFor { a } => with_data(&a, |l| Ok(said_for(l))),
         DialogueCmd::Talk { a, actions, text, no_voice_lengths } => talk(&a, &actions, text, !no_voice_lengths),
     }
 }
@@ -704,6 +713,62 @@ fn lines(l: &Loaded, f: &Filter, info: Option<u32>) -> anyhow::Result<Value> {
         "listed": rows.len(),
         "lines": rows,
     }))
+}
+
+/// `dialogue said-for`.
+fn said_for(l: &Loaded) -> Value {
+    let d = &l.data;
+    let mut placed: BTreeMap<FormId, Vec<&fnv_sim::refs::PlacedRef>> = BTreeMap::new();
+    for p in l.refs.refs.values() {
+        placed.entry(p.base).or_default().push(p);
+    }
+    let at = |base: FormId| placed.get(&base).map_or(&[][..], Vec::as_slice);
+    // The name a fresh game at level 1 shows: that of the record supplying the base data, a
+    // leveled list's pick for the placed reference included.
+    let name = |base: FormId| {
+        let r = at(base).first().map_or(base, |p| p.id);
+        let from = d.template_source_id_at_with(base, r, fnv_sim::zones::LevelAt::plain(1), |x| x.template_base, &|_| None).unwrap_or(base);
+        d.full_names.get(&from).cloned()
+    };
+    // By (quest, fixed speaker, actor): lines and responses.
+    let mut groups: BTreeMap<(Option<FormId>, FormId, FormId), (u64, u64)> = BTreeMap::new();
+    let mut all = 0;
+    for def in d.infos.values().filter(|x| x.info_type == fnv_game::data::topic_type::TOPIC) {
+        let actors: BTreeSet<FormId> = def.conditions.iter().filter_map(fnv_game::holotapes::is_id).collect();
+        all += u64::from(actors.iter().any(|&a| fnv_game::line_speaker::said_for(def, a).is_some()));
+        for actor in actors {
+            if let Some(fixed) = fnv_game::line_speaker::said_for(def, actor) {
+                let n = groups.entry((def.quest, fixed, actor)).or_default();
+                *n = (n.0 + 1, n.1 + def.responses.len() as u64);
+            }
+        }
+    }
+    let mut shown = 0;
+    let rows: Vec<Value> = groups
+        .into_iter()
+        .map(|((quest, fixed, actor), (lines, responses))| {
+            // The fixed speaker's references in a cell the actor is placed in.
+            let cells: BTreeSet<FormId> = at(actor).iter().filter_map(|p| p.cell).collect();
+            let beside: Vec<_> = at(fixed).iter().filter(|p| p.cell.is_some_and(|c| cells.contains(&c))).collect();
+            let enabled = beside.iter().filter(|p| p.flags & 0x800 == 0).count();
+            let same_name = name(fixed) == name(actor);
+            let shows = enabled == 1 && !same_name;
+            shown += if shows { lines } else { 0 };
+            json!({
+                "quest": quest.map(|q| named(l, q)), "fixed_speaker": named(l, fixed), "said_by": named(l, actor),
+                "lines": lines, "responses": responses,
+                "fixed_speaker_beside": beside.len(), "of_them_initially_enabled": enabled, "same_name": same_name,
+                "shown_as_speaking": shows,
+            })
+        })
+        .collect();
+    json!({
+        "format": "fnv.dialogue.said-for/1",
+        "load_order": d.load_order,
+        "lines": all,
+        "lines_shown_as_the_fixed_speakers": shown,
+        "groups": rows,
+    })
 }
 
 /// `dialogue talk`: the Layer 4 world, the Layer 5 data, and the conversation run.

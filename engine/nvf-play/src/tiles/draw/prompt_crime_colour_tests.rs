@@ -13,13 +13,14 @@ fn plain(_font: f64, s: &str, _wrap: Option<f64>) -> (f64, f64) {
 }
 
 /// [design] The prompt box as the vanilla file shapes it: the key and the verb under
-/// `Info/justify_center_hotrect`, with no colour of their own.
+/// `Info/justify_center_hotrect`, with no colour of their own, in a `<rect>` whose `alpha`
+/// is the text button prefab's 0 (`text_box.xml`): until #11194 that hid them.
 fn prompt_hud() -> (Ui, fnv_ui::TileId) {
     let src = MemSource::default().with(
         "hud.xml",
         r#"<menu name="HUDMainMenu"><alpha>255</alpha>
           <rect name="Info">
-            <rect name="justify_center_hotrect"><string> </string>
+            <rect name="justify_center_hotrect"><alpha>0</alpha><string> </string>
               <text name="button_text"><string> </string><visible>1</visible><alpha>255</alpha></text>
               <text name="PCShortcutLabel"><string> </string><visible>1</visible><alpha>255</alpha></text>
             </rect>
@@ -59,6 +60,25 @@ fn texts(verb: &str, crime: bool) -> Texts {
             ..Default::default()
         },
     }
+}
+
+/// #11194: both are among the drawn pieces, though the box they stand in has `alpha` 0.
+#[test]
+fn the_prompts_key_and_word_draw_over_a_box_of_alpha_0() {
+    let (mut ui, menu) = prompt_hud();
+    let select = || Select::Whole { kept: &[], strip: None };
+    ui_hud::write(&mut ui, Shown { root: true, info: true, ..Default::default() }, &texts("Open", false));
+    ui.update();
+    for t15 in [false, true] {
+        let (drawn, _) = pieces(&ui, menu, &plain, select(), t15);
+        assert_eq!(super::prompt_words(&ui, &drawn), Some(["E)".to_string(), "Open".to_string()]));
+    }
+    // With nothing under the crosshair the box is hidden, and they with it.
+    let mut none = texts("Open", false);
+    (none.prompt_key, none.prompt_verb, none.frame.prompt) = (None, None, None);
+    ui_hud::write(&mut ui, Shown { root: true, info: true, ..Default::default() }, &none);
+    ui.update();
+    assert_eq!(super::prompt_words(&ui, &pieces(&ui, menu, &plain, select(), false).0), None);
 }
 
 /// The colours the key and the verb draw in after one write.

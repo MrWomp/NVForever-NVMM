@@ -340,14 +340,18 @@ fn a_relayed_shot_takes_dr_off_before_dt() {
     near(lost_through_dr_and_dt(player_relay(5.0, 0)), 1.0);
 }
 
-/// A relayed blast keeps a blast's own order (`damage::blast_hit`): DT, then DR.
+/// A relayed blast meets it as a blast of this game's own (`damage::blast_hit`): DR, then
+/// DT, and DR does not cut the floor.
 #[test]
-fn a_relayed_blast_takes_dt_off_before_dr() {
-    let mut hit = player_relay(20.0, 0);
-    hit.more.blast = Some(FormId(0xb62));
-    let lost = lost_through_dr_and_dt(hit);
-    let r = damage::blast_hit(&Rules::defaults(), &CombatTuning::default(), 20.0, 5.0, 30.0, &damage::NoPerks, &damage::NoPerks);
-    assert!((lost - 10.5).abs() < 1e-3 && (lost - f64::from(r.dealt)).abs() < 1e-3, "{lost} of {}", r.dealt);
+fn a_relayed_blast_takes_dr_off_before_dt() {
+    // 20 x 0.7 - 5 (DT first would be 10.5), and the floor's fifth of 5, whole.
+    for (damage, want) in [(20.0, 9.0), (5.0, 1.0)] {
+        let mut hit = player_relay(damage, 0);
+        hit.more.blast = Some(FormId(0xb62));
+        let lost = lost_through_dr_and_dt(hit);
+        let r = damage::blast_hit(&Rules::defaults(), &CombatTuning::default(), damage, 5.0, 30.0, &damage::NoPerks, &damage::NoPerks);
+        assert!((lost - want).abs() < 1e-3 && (lost - f64::from(r.dealt)).abs() < 1e-3, "{lost} of {}", r.dealt);
+    }
 }
 
 /// With localized DT and DR the head has the helmet's (0) and not the vest's (5): all 7
@@ -1036,14 +1040,14 @@ fn guest_with_club_perk() -> App {
 }
 
 #[test]
-fn a_local_knockdown_still_uses_the_script_world() {
+fn a_local_hit_knocks_down_an_actor_a_script_made() {
     let mut a = app();
     a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
         let mut sim = world.resource_mut::<SimState>();
         let spawned = sim.world.place(ACTOR, Some(CELL), [0.0, 80.0, 0.0], [0.0; 3], 1).unwrap();
         let mut local = |target| knock_down(Some(&mut *script), &mut sim, FormId::PLAYER_REF, target, [1.0, 0.0, 0.0], "local hit");
-        assert!(!local(spawned), "only the live world knows this actor");
-        assert!(local(TARGET), "a placed actor is known to both worlds");
+        assert!(local(spawned), "only the live world knows this actor");
+        assert!(local(TARGET), "a placed actor");
     });
 }
 
@@ -1281,4 +1285,96 @@ fn a_refused_blast_still_lands_on_this_worlds_actor_with_its_damage_alone() {
     assert_eq!(applied(&a), 0, "not the weapon's own object effect");
     assert!(thrown(&mut a).is_none());
     assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+}
+
+/// #11279: an actor a script made is in the live world alone; a blast lays it down by the
+/// rule of a placed one, and No Knockdowns still refuses.
+#[test]
+fn a_blast_knocks_down_an_actor_a_script_made() {
+    let no_knockdowns = 1u16 << (fnv_game::actor_values::acbs::NO_KNOCKDOWNS - 16);
+    for (flags, falls) in [(no_knockdowns, false), (0, true)] {
+        let mut a = blast_app(&["Knock Down - Always"]);
+        let target = a.world_mut().resource_mut::<SimState>().world.place(ACTOR, Some(CELL), [0.0, 80.0, 0.0], [0.0; 3], 1).unwrap();
+        a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.set_actor_base_flags(ACTOR, true, flags);
+        let more = HitMore { blast: Some(BLAST), ..HitMore::default() };
+        let hit = RelayedHit { target, dealt: 1.0, weapon: None, location: -1, critical: false, power: false, limb: None, more };
+        a.world_mut().write_message(RemoteHit { from_guest: false, by: SHOOTER, hit });
+        a.update();
+        assert_eq!(a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.knockout(target).is_some_and(|k| k.lying()), falls);
+        assert_eq!(a.world().resource::<CombatStats>().knockdowns, u32::from(falls));
+    }
+}
+
+/// #11281: with every player in a menu the world stands still; a hit that comes then lands
+/// once when it runs again, and is gone after a loading screen or with the lobby.
+#[test]
+fn a_hit_that_comes_while_every_player_is_in_a_menu_lands_once_afterwards() {
+    use crate::coop_hold::CoopHold;
+    let stopped = CoopHold::of(&[true], true);
+    let health = |a: &mut App| {
+        let XVal::Num(h) = query(a, "ref target\nlet target := StringToRef \"00000B46\"\nSetFunctionValue (target.GetAV Health)") else { panic!("health") };
+        h
+    };
+    // What the pause ends with: the states passed through, the lobby then, and the hits that land.
+    for (states, hold, landed) in [
+        (vec![PlayState::Playing], CoopHold::of(&[true], false), 1.0),
+        (vec![PlayState::Menu], CoopHold::of(&[false], true), 1.0),
+        (vec![PlayState::Loading, PlayState::Playing], CoopHold::of(&[false], false), 0.0),
+        (vec![PlayState::Playing], CoopHold::default(), 0.0),
+    ] {
+        let mut a = app();
+        // `app` adds `remote_hits` without its condition: one that has no hit to read here.
+        a.insert_resource(State::new(PlayState::Menu)).insert_resource(stopped).init_resource::<HeldHits>();
+        a.add_systems(First, hold_remote_hits.run_if(not(remote_hits_land)));
+        let before = health(&mut a);
+        let hit = RelayedHit { target: TARGET, dealt: 10.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() };
+        a.world_mut().write_message(RemoteHit { from_guest: false, by: SHOOTER, hit });
+        a.world_mut().run_schedule(First);
+        assert_eq!(a.world().resource::<HeldHits>().0.len(), 1, "it waits");
+        assert!(a.world().resource::<Messages<RemoteHit>>().is_empty());
+        a.insert_resource(hold);
+        let last = states.len() - 1;
+        for (i, s) in states.into_iter().enumerate() {
+            a.insert_resource(State::new(s));
+            if i < last {
+                a.world_mut().run_schedule(First);
+            }
+        }
+        a.update();
+        a.update();
+        assert!((before - health(&mut a) - 10.0 * landed).abs() < 1e-3);
+        assert!(a.world().resource::<HeldHits>().0.is_empty());
+    }
+}
+
+/// #11281: a hit that has landed is out of the queue, so a pause that begins right after it
+/// does not keep it; one that comes in the pause still waits. Each lands once.
+#[test]
+fn a_hit_that_landed_just_before_every_player_is_in_a_menu_does_not_land_again() {
+    use crate::coop_hold::CoopHold;
+    for from_guest in [false, true] {
+        let mut a = app();
+        a.insert_resource(State::new(PlayState::Playing)).insert_resource(CoopHold::of(&[true], false)).init_resource::<HeldHits>();
+        a.add_systems(First, hold_remote_hits.run_if(not(remote_hits_land)));
+        let health = |a: &mut App| {
+            let XVal::Num(h) = query(a, "ref target\nlet target := StringToRef \"00000B46\"\nSetFunctionValue (target.GetAV Health)") else { panic!("health") };
+            h
+        };
+        let before = health(&mut a);
+        let hit = RelayedHit { target: TARGET, dealt: 10.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() };
+        a.world_mut().write_message(RemoteHit { from_guest, by: SHOOTER, hit });
+        a.update();
+        assert!((before - health(&mut a) - 10.0).abs() < 1e-3, "it lands");
+        // The last player opens a menu in the next frame, and another hit comes.
+        a.insert_resource(State::new(PlayState::Menu)).insert_resource(CoopHold::of(&[true], true));
+        a.world_mut().run_schedule(First);
+        assert!(a.world().resource::<HeldHits>().0.is_empty(), "the one that landed is not kept");
+        a.world_mut().write_message(RemoteHit { from_guest, by: SHOOTER, hit });
+        a.world_mut().run_schedule(First);
+        assert_eq!(a.world().resource::<HeldHits>().0.len(), 1, "the new one waits");
+        a.insert_resource(State::new(PlayState::Playing)).insert_resource(CoopHold::of(&[true], false));
+        a.update();
+        a.update();
+        assert!((before - health(&mut a) - 20.0).abs() < 1e-3, "each once");
+    }
 }

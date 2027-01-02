@@ -501,7 +501,7 @@ hand-built drawing is not spawned; the menu's rules stay the ones above [design]
 - **What the file leaves to the code** [documented: its "Set in code" comments]: the
   question (`SWM_HowManyText`), the hours line (`SWM_HoursChosen`), the date line
   (`SWM_CurrentTime`) and the Wait button's word (`SWM_WaitButton`; the file shows the key
-  hint beside it from `_PCButtonText`, so the word is written bare). The Cancel button's
+  hint beside it from `_PCButtonText`, so the word is written bare; the key: below). The Cancel button's
   word is the file's `&-sCancel;`. The background's opacity is the other T15 menus'.
 - **The slider**: 24 items, one visible, a step of 1 and a jump of 6 [documented]; hour
   `h` is value `h - 1`. The code writes `_current_value` and pokes `_SetInCode`, as the
@@ -517,6 +517,11 @@ hand-built drawing is not spawned; the menu's rules stay the ones above [design]
   `_PCButton_E`]. NVForever keeps its own keys (§6: E accepts, X cancels); W, which they
   do not use, presses Wait through the file [design]. The mouse wheel stays the hand-built
   menu's.
+- **The keys beside the buttons** (#11277): the file's `_PCButtonText` are the strings for W
+  and E [documented: sleep_wait_menu.xml], but the original shows "Wait E)" and "Cancel X)"
+  [observed: §2], the keys that work here. The code writes those, and with a controller A and
+  B, by the device in use (`tiles/key_hints.rs`, pipboy.md §5.1.3); a text a script put there
+  stays [design].
 - **Not changed**: while the hours pass, the hand-built Wait button is shaded faint; the
   file's is drawn as the file says (it has no rule for it) [design: not captured].
 - Smoke: `tiles-sleep-wait`.

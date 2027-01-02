@@ -4,14 +4,10 @@
 //! the winnings levels are blackjack's (`crate::blackjack`); the engine draws the table and
 //! the wheel (nvf-minigames `roulette`, nvforever `roulette_view.rs`).
 
-use crate::game::Game;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::RngCore;
 
-/// The help message shown the first time the menu opens (roulette.md §5) [observed:
-/// FalloutNV.esm MESG `HelpRoulette`, flags Message Box and Auto Display].
-pub const HELP_MESSAGE: FormId = FormId(0x0017_2095);
 /// The menu's code to scripts (roulette.md §1) [documented: GECK wiki MenuMode /
 /// `fnv_ui::value::MENU_CLASSES`, `RouletteMenu = 1082`].
 pub const MENU_CODE: u16 = 1082;
@@ -324,18 +320,6 @@ pub fn neighbour(from: &str, dx: f32, dy: f32) -> Option<String> {
         }
     }
     best.map(|(_, p)| p)
-}
-
-/// The help message to show as the menu opens, the first time only (as lockpicking's).
-pub fn first_help(g: &mut Game) -> Option<(String, String)> {
-    // The player's tweak: no first-time help [design: docs/design/tweaks.md].
-    if g.player.roulette_help_shown || g.tweaks.no_tutorials {
-        return None;
-    }
-    let m = g.data.messages.get(&HELP_MESSAGE)?;
-    let text = m.text.clone()?;
-    g.player.roulette_help_shown = true;
-    Some((m.title.clone().unwrap_or_default(), text))
 }
 
 /// A spun pocket: each pocket as likely [hypothesis], whatever the player's Luck

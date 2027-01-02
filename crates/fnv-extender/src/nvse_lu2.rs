@@ -185,6 +185,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "clearallhotkeys" => {
             g.other.hotkeys = [None; 8];
             g.other.lutana.lu2.hotkey_data = [None; 8];
+            g.other.hotkeys_cleared = u8::MAX;
             zero
         }
         // `index item health modFlags`: SetHotkeyItem with the unit's health (-1 any) and
@@ -223,6 +224,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                     _ => None,
                 };
                 g.other.hotkeys[k] = item;
+                if item.is_none() {
+                    g.other.hotkeys_cleared |= 1 << k;
+                }
                 g.other.lutana.lu2.hotkey_data[k] = item.map(|_| (num(&cells, 1, -1.0) as f32, num(&cells, 2, 0.0) as u8));
             }
             zero

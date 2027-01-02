@@ -86,6 +86,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         // `fDefault1stPersonFOV:Display`) are also accepted when no Fallout.ini was
         // loaded and notify `g.ui.camera` immediately [hypothesis: `SetNumericINISetting`
         // on these keys updates live camera FOV immediately; 20–150 clamp is [design]].
+        // `fMouseSensitivity:Controls` scales the mouse's look (`IniState::mouse_scale`).
         "setnumericinisetting" => {
             let value = match args.get(1) {
                 Some(XVal::Num(x)) => *x,
@@ -103,9 +104,16 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                             false
                         }
                     } else {
+                        let mouse = k == fnv_game::ext_state::nvse_settings::MOUSE_SENSITIVITY;
+                        let from = g.ini.mouse_from;
                         match g.ini.values(&texts).get_mut(&k) {
                             Some(slot) => {
+                                let was = slot.parse().ok();
                                 *slot = crate::nvse_settings::number_text(value);
+                                // The look follows it (`IniState::mouse_scale`).
+                                if mouse {
+                                    g.ini.mouse_from = from.or(was);
+                                }
                                 true
                             }
                             None => false,

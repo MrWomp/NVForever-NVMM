@@ -43,7 +43,7 @@ impl Scene {
             settled: false, arrival: None, per_frame: 1, spawning: default(), dying: default(),
             ahead: default(), hide: default(), interior: Some(ROOM.0), light_scale: 1.0, managed: default(),
             manage_actors: false, stats: default(), buffer: default(), centre: None,
-            waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+            waiting: default(), model_overrides: default(), base_models: Default::default(), travels: 0, coop_areas: default(),
         };
         Scene { game, residents, world, nav, streamer, drawn: false }
     }

@@ -672,8 +672,14 @@ impl Vm<'_, '_> {
             }
             // Names and text fields (jip-strings.md §3): a missing entry is "" [observed].
             "lngetname" => {
+                // A text names no form: no name, and the line goes on [observed: #11418, the
+                // original with JIP LN gives "" and runs the next line; a mod sorts its file
+                // names by it].
                 let f = match (c.args.first(), &c.on) {
-                    (Some(a), _) => self.xeval(a)?.value()?.as_form(),
+                    (Some(a), _) => match self.xeval(a)? {
+                        XVal::Str(_) => None,
+                        v => v.value()?.as_form(),
+                    },
                     (None, Some(e)) => self.xeval(e)?.value()?.as_form(),
                     (None, None) => self.host.calling_ref(),
                 };
@@ -1089,10 +1095,10 @@ impl Vm<'_, '_> {
             return self.refmap_get_all(c).map(Some);
         }
         let name = match self.jarg(c, 0)? {
-            Some(XVal::Str(s)) => s.to_lowercase(),
+            Some(XVal::Str(s)) => lowered(s),
             _ => return Err(VmError::Type(format!("{n} without a name"))),
         };
-        let name = self.store_key(&name);
+        let name = self.store_key(name);
         if aux {
             return self.aux_function(n, op, &name, c);
         }
@@ -1343,13 +1349,19 @@ impl Vm<'_, '_> {
     /// has its own [documented: Auxiliary-Variable Functions (JIP), JIP.xml]. A runtime
     /// script belongs to no plugin: its names are shared [observed: aux.class.*, each
     /// variable showed in both its private and its public class].
-    fn store_key(&mut self, name: &str) -> String {
-        let name: String = name.chars().take(79).collect();
-        let public = name.trim_start_matches('*').starts_with('_');
-        match self.host.calling_plugin() {
-            Some(p) if !public => format!("{name}{PRIVATE}{p}"),
-            _ => name,
+    fn store_key(&mut self, mut name: String) -> String {
+        if let Some((end, _)) = name.char_indices().nth(79) {
+            name.truncate(end);
         }
+        if name.trim_start_matches('*').starts_with('_') {
+            return name;
+        }
+        if let Some(p) = self.host.calling_plugin() {
+            name.reserve_exact(PRIVATE.len_utf8() + p.len());
+            name.push(PRIVATE);
+            name.push_str(&p);
+        }
+        name
     }
 
     /// AuxiliaryVariableGetAll class [base]: a string map of name -> list of values.
@@ -1451,6 +1463,16 @@ impl Vm<'_, '_> {
             return None;
         }
         [".esm", ".esp"].iter().find_map(|ext| self.host.mod_index(&format!("{name}{ext}")))
+    }
+}
+
+/// `s.to_lowercase()`, in place when `s` is ASCII.
+fn lowered(mut s: String) -> String {
+    if s.is_ascii() {
+        s.make_ascii_lowercase();
+        s
+    } else {
+        s.to_lowercase()
     }
 }
 
@@ -1695,5 +1717,55 @@ let fSzBad := Ar_Size (GetHit3DData 9)";
         assert_eq!(host.vars[&1], Value::Ref(0));
         assert_eq!(host.vars[&2], Value::Num(0.0));
         assert_eq!(host.vars[&5], Value::Num(-1.0));
+    }
+}
+
+#[cfg(test)]
+mod store_key_tests {
+    use super::super::{ArgValue, Host, RunOpts, Value};
+    use super::*;
+    use crate::ir::{RefIndex, VarRef};
+
+    /// A host whose scripts come from the plugin it names.
+    struct Plugin(Option<String>);
+
+    impl Host for Plugin {
+        fn get_var(&mut self, _: &VarRef) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn set_var(&mut self, _: &VarRef, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn ref_value(&mut self, _: RefIndex) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn call(&mut self, _: u16, _: Option<Value>, _: &[ArgValue]) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn calling_plugin(&mut self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    /// A variable's stored name: lower case, cut to 79 characters, with the plugin's behind
+    /// it unless the name is public or the script is no plugin's.
+    #[test]
+    fn a_stored_name_is_cut_and_tied_to_its_plugin() {
+        let table = crate::table::FunctionTable::default();
+        let names = ["", "*", "_", "*_", "**_x", "abc", "*Abc", "_Shared", "*_Shared", "a_b", "Ünïcode", "_ÜNÏ", "İİ", "ΟΔΟΣ"];
+        let long = ["ab", "Ä", "_a", "*Q"].map(|s| s.repeat(60));
+        for name in names.into_iter().map(String::from).chain(long) {
+            for plugin in [None, Some("some mod.esp".to_string())] {
+                let cut: String = name.to_lowercase().chars().take(79).collect();
+                let public = cut.trim_start_matches('*').starts_with('_');
+                let want = match &plugin {
+                    Some(p) if !public => format!("{cut}{PRIVATE}{p}"),
+                    _ => cut,
+                };
+                let mut host = Plugin(plugin);
+                let mut vm = Vm::new(&table, &mut host, RunOpts::default());
+                assert_eq!(vm.store_key(lowered(name.clone())), want, "{name:?}");
+            }
+        }
     }
 }

@@ -54,7 +54,7 @@ LN, no mods, FalloutNV.esm and OldWorldBlues.esm only.
 
 Sound must be on (volume 0 will do): with `bEnableAudio=0` Mobius' first line never ends. The lines were read
 off the pictures by hand and matched to the INFO records' text. The scripts need
-`NVF_ORIGINAL_TEST` (a folder with a copy of the game, `Game2`, and `off/owb`) and a small test plugin for xNVSE
-that is not part of this repository: it runs the console lines it finds in `LuckDriver.in.txt`
+`NVF_ORIGINAL_TEST` (a folder with a copy of the game, `Game2`, and `off/owb`) and a small test plugin for xNVSE,
+[`LuckDriver-plain.cpp`](../luck_driver/LuckDriver-plain.cpp) in [`luck_driver`](../luck_driver/README.md): it runs the console lines it finds in `LuckDriver.in.txt`
 (`!wait N` waits N frames) and logs them. It reads and changes no game code. The pictures are not here,
 since they show the game's text.

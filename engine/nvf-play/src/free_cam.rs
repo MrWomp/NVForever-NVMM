@@ -311,7 +311,8 @@ fn hold_world(free: Res<FreeCam>, console: Res<Console>, paused: Res<crate::paus
 /// [design, #9271] And the HUD's other top-level roots: the crippled limbs, the need
 /// words, the XP meter, the breath meter and the radiation meter (the roots the tile
 /// switch hides too, `tiles::vanilla::hide_hand_built`). The tile HUD folds `tm` into
-/// what it shows (`tiles::menus_hidden`).
+/// what it shows (`tiles::menus_hidden`), and Quick Loot's list follows it in its own module,
+/// as it gives its keys back too (#11212).
 #[allow(clippy::type_complexity)]
 fn hide_menus(
     hidden: Res<MenusHidden>,

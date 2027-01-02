@@ -580,6 +580,23 @@ impl Game<'_> {
         }
     }
 
+    /// The Base Health of an NPC or the Health of a creature, of the definition `(id, d)`
+    /// [`Game::stats_source`] gives: what SetObjectHealth put there this session, else the
+    /// record's. A clone without a change of its own takes its original's, as
+    /// `crate::live_reads::record_value` does.
+    pub(crate) fn base_health_of(&self, id: FormId, d: &crate::data::ActorDef) -> f64 {
+        use crate::live_reads::field_override;
+        let path = crate::live_reads::health_field(Some(d.sig));
+        let changed = field_override(self, id, "DATA", path).or_else(|| {
+            let original = self.unclone(id);
+            (original != id && !self.is_guest_scene_alias(id)).then(|| field_override(self, original, "DATA", path)).flatten()
+        });
+        match changed {
+            Some(fnv_script::vm::XVal::Num(x)) if x.is_finite() => x,
+            _ => d.base_health as f64,
+        }
+    }
+
     /// Natural maximum Health, before overrides and Health modifiers (see the module notes).
     pub fn max_health(&self, r: FormId) -> f64 {
         use crate::actor_values::{acbs, ENDURANCE, STRENGTH};
@@ -590,12 +607,13 @@ impl Game<'_> {
         }
         let level = self.actor_level(r);
         let Some((id, d)) = self.stats_source(r) else { return 100.0 };
+        let base_health = self.base_health_of(id, d);
         let permanent_end = || actor::inspect_permanent_actor_value(self, r, ENDURANCE);
         if r == FormId::PLAYER_REF {
             return setting(self, "fAVDHealthEnduranceOffset", 0.0)
                 + permanent_end() * setting(self, "fAVDHealthEnduranceMult", 20.0)
                 + (level - 1.0).max(0.0) * setting(self, "fAVDHealthLevelMult", 5.0)
-                + d.base_health as f64;
+                + base_health;
         }
         if &d.sig == b"CREA" {
             // A creature whose level follows the player's (ACBS "PC Level Mult") holds its
@@ -605,14 +623,14 @@ impl Game<'_> {
             // check 8386-creature-level-health]. A fixed-level creature keeps its DATA
             // Health.
             let per_level = if self.acbs_flag(id, d, crate::actor_values::acbs::PC_LEVEL_MULT, |d| d.pc_level_mult) { level } else { 1.0 };
-            return (d.base_health as f64 * per_level).max(1.0);
+            return (base_health * per_level).max(1.0);
         }
         let autocalc = self.acbs_flag(id, d, acbs::AUTOCALC, |d| d.autocalc);
         // The ordinary base AV can include SetAV. Read the resolved Stats data instead.
         let attributes = self.duplicated_npc_stats(r).map(|stats| stats.attributes).or(d.attributes);
         let end = attributes.filter(|_| autocalc).map(|a| f64::from(a[(ENDURANCE - STRENGTH) as usize])).unwrap_or_else(permanent_end);
         let by_level = if autocalc { (level - 1.0).max(0.0) * setting(self, "fAVDNPCHealthLevelMult", 5.0) } else { 0.0 };
-        (d.base_health as f64 + (end - 1.0).max(0.0) * setting(self, "fAVDNPCHealthEnduranceMult", 5.0) + by_level).max(1.0)
+        (base_health + (end - 1.0).max(0.0) * setting(self, "fAVDNPCHealthEnduranceMult", 5.0) + by_level).max(1.0)
     }
 
     pub fn is_dead(&self, r: FormId) -> bool {
@@ -1166,8 +1184,8 @@ impl Game<'_> {
             return;
         }
         let player = r == FormId::PLAYER_REF;
-        // Only actors whose record gives a Health have one to run out of.
-        let has_health = self.stats_def(r).is_some_and(|d| d.base_health != 0 || d.zero_health);
+        // Only actors whose record, or a script (SetObjectHealth), gives a Health have one to run out of.
+        let has_health = self.stats_source(r).is_some_and(|(id, d)| d.base_health != 0 || d.zero_health || self.base_health_of(id, d) != 0.0);
         // ToggleImmortalMode 1 and 2 keep the player alive too (`crate::nvse_jip9`).
         if (player && (self.toggles.god_mode || self.immortal_mode() > 0)) || (!player && !has_health) {
             return;

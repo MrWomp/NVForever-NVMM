@@ -149,6 +149,31 @@ fn button_masks_and_control_enablement_follow_script_input() {
     assert_eq!(source(&mut g, "IsControlDisabled 5"), XVal::Num(0.0));
 }
 
+/// Mods that slow the look for a while set a multiple of fMouseSensitivity and divide it
+/// again: the look's scale follows, also with no INI, and the files read again undo it.
+#[test]
+fn a_scripts_mouse_sensitivity_scales_the_look() {
+    for ini in [Some("[Controls]\nfMouseSensitivity=0.0040\n"), None] {
+        let mut f = fixture();
+        f.data.ini_texts.extend(ini.map(String::from));
+        let mut g = game(&f);
+        assert_eq!(g.ini.mouse_scale(), 1.0);
+        let times = |g: &mut _, by: &str| source(g, &format!("SetNumericINISetting \"fMouseSensitivity:Controls\" ({by} * GetNumericINISetting \"fMouseSensitivity:Controls\")"));
+        assert_eq!(times(&mut g, "0.5"), XVal::Num(1.0), "{ini:?}");
+        assert!((g.ini.mouse_scale() - 0.5).abs() < 1e-4, "{ini:?}");
+        times(&mut g, "0.5");
+        assert!((g.ini.mouse_scale() - 0.25).abs() < 1e-4, "{ini:?}");
+        times(&mut g, "4");
+        assert!((g.ini.mouse_scale() - 1.0).abs() < 1e-4, "{ini:?}");
+        source(&mut g, "SetNumericINISetting \"fMouseSensitivity:Controls\" 0");
+        assert_eq!(g.ini.mouse_scale(), 0.0);
+        source(&mut g, "SetNumericINISetting \"fMouseSensitivity:Controls\" 0.003");
+        assert!(g.ini.mouse_scale() > 0.0, "back from nothing");
+        g.ini.reload();
+        assert_eq!(g.ini.mouse_scale(), 1.0);
+    }
+}
+
 #[test]
 fn numeric_ini_settings_update_existing_keys_only() {
     let mut f = fixture();

@@ -631,6 +631,9 @@ pub fn resolve(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> 
             }
         }
     }
+    if def.posted_at_linked_ref() && game.linked_ref(actor).is_some() {
+        return stay_at(game, nav, actor, &Location { kind: LocationKind::NearLinked, radius: 0 });
+    }
     let Some(loc) = def.location else { return Goal::Here };
     let linked = game.linked_ref(actor);
     if def.ty == PackageType::Patrol {

@@ -393,18 +393,18 @@ impl Games<'_> {
         // timestamps and attempted-input counters from these local-only fingerprints.
         if let Some(s) = self.blackjack.as_ref().and_then(|m| m.0.as_ref()) {
             let t = &s.table;
-            hash_debug(&(s.casino, s.bet, s.chips, s.earnings, &s.status, &s.help), hash);
+            hash_debug(&(s.casino, s.bet, s.chips, s.earnings, &s.status), hash);
             hash_debug(&(t.phase, &t.hands, t.active, &t.dealer, t.hole_shown, t.rounds, s.leaving.is_some()), hash);
             *name = Some("BlackjackMenu".into());
         }
         if let Some(s) = self.roulette.as_ref().and_then(|m| m.0.as_ref()) {
             hash_debug(&(s.casino, s.bet, &s.cursor, &s.table, std::mem::discriminant(&s.phase),
-                s.chips, s.earnings, &s.status, &s.help, s.last, s.banned), hash);
+                s.chips, s.earnings, &s.status, s.last, s.banned), hash);
             *name = Some("RouletteMenu".into());
         }
         if let Some(s) = self.slots.as_ref().and_then(|m| m.0.as_ref()) {
             hash_debug(&(s.casino, s.bet, s.stops, std::mem::discriminant(&s.phase), s.chips,
-                s.earnings, &s.status, &s.help, s.payouts, s.banned), hash);
+                s.earnings, &s.status, s.payouts, s.banned), hash);
             *name = Some("SlotsMenu".into());
         }
         if let Some(s) = self.poker.as_ref().and_then(|m| m.0.as_ref()) {

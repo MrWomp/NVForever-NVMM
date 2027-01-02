@@ -116,10 +116,13 @@ As blackjack.md §2, and [observed: all five casinos]:
   [observed: on the betting screenshot, with nothing after them]. NVForever fills them
   for the point under the marker ("Bet: Split 17-20", "Payout: 17 to 1"), and puts a
   refusal or the spin's result there [hypothesis].
-- The help message `HelpRoulette` (0x00172095, Message Box, Auto Display) comes up the
-  first time the menu opens, as lockpicking's [observed: the flags; hypothesis: once per
-  game]. Its box is made smaller to keep clear of the information box and the buttons, as
-  the slots' (slots.md §5) [design].
+- No help comes up over the menu, the first time it opens either, though the data has `HelpRoulette`
+  (0x00172095, Message Box, Auto Display) [observed: 1.4.0.525 with its add-ons, 2027-01-01, the
+  Atomic Wrangler: opened twice in each of three starts, one of them a new game, and left
+  alone for 12 to 30 s; the help box's menu, code 1059, never became active and its tiles did
+  not exist, while the first lockpicking a minute earlier in the new game did bring up its
+  own] (#11272). The flags alone do not show a message. Not covered: other casinos, a
+  controller, the table opened by the player's own key instead of a script.
 - Keys besides the file's: the arrow keys move the marker to the next bet point that way,
   the mouse moves it to the point under the pointer, a left click places a bet there and
   a right click removes it, Esc and Tab leave [design].
@@ -162,8 +165,8 @@ As blackjack.md §2, and [observed: all five casinos]:
 - `fnv_game::roulette` and `fnv_game::casino` unit tests: the strip, every bet point, the
   payouts, placing, limits and paying.
 - Smoke `roulette` (tools/smoke/scenarios/): The Tops' table activated with 500
-  chips, the help the first time, 25 on 17 and 10 on red, the ball made to stop in 17;
-  screenshots of the help, the bets, the wheel turning and the result.
+  chips, no help, 25 on 17 and 10 on red, the ball made to stop in 17;
+  screenshots of the menu just opened, the bets, the wheel turning and the result.
 - Test aid `NVF_PLAY_TEST_ROULETTE` (nvf-minigames `roulette.rs`).
 
 ## 8. Open questions for the owner

@@ -27,6 +27,9 @@ NVForever's own design: the original has one player [design]. Companion to
    save. A host's quit, single player, and a guest with no game of its own kept go as before. A
    guest that crashes has the save of the last time its game saved (the host's saves reach guests,
    `nvf_coop::progress::SaveForward`).
+   The window's X and Alt+F4 are the same quit (#11276): the window stays open until the autosave is
+   written. A quit while another way out is autosaving takes its place. A quit is held for at most 60 s
+   in all (`EXIT_WAIT`), also under a loading screen that does not end.
 5. **Private loot on a return** [design, proposed, #6098]. The guest keeps an optional
    `engine.extra.guest_loot` map of visits by host in its own save. Each visit lists loose
    references and, per container, the host day, ceilings on taken forms and the remainder

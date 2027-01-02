@@ -225,9 +225,14 @@ const SETTINGS: &[(&str, f32)] = &[
 pub const GRENADE_FRICTION: f32 = 5.0;
 
 /// The settings combat reads beside [`Rules`]: mines (`crate::mine::MineRules`),
-/// dismemberment (`crate::dismember::Settings`), and the engine's grenade bounce, grenade
-/// friction and water splash.
-const OTHER_SETTINGS: &[&str] = &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fGrenadeFriction", "fExplosionSplashRadius"];
+/// dismemberment (`crate::dismember::Settings`), the engine's grenade bounce, grenade
+/// friction and water splash, and the least damage through armour
+/// ([`CombatTuning::floor_of`]).
+const OTHER_SETTINGS: &[&str] =
+    &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fGrenadeFriction", "fExplosionSplashRadius", MIN_DAMAGE_MULT];
+
+/// The game setting behind [`CombatTuning::dt_floor`].
+const MIN_DAMAGE_MULT: &str = "fMinDamMultiplier";
 
 /// Every game setting combat reads from [`CombatForms`], with the default the rules use
 /// where the load order has none.
@@ -360,7 +365,8 @@ impl Rules {
 /// NVForever's own combat numbers [design]. Each says what it shapes.
 #[derive(Debug, Clone, Serialize)]
 pub struct CombatTuning {
-    /// Armour never takes more than this share of a hit away (DT floor, §5.3).
+    /// The least share of a hit or a blast that armour lets through: the game setting
+    /// `fMinDamMultiplier` ([`Self::floor_of`], docs/spec-notes/damage-armour.md §2).
     pub dt_floor: f32,
     /// A headshot on a target that is unaware of the attacker is always a critical.
     pub headshot_unaware_crit: bool,
@@ -462,6 +468,13 @@ pub struct CombatTuning {
     pub jam_curve: f32,
     /// How long a jam keeps the weapon from firing when no jam clip is known, seconds.
     pub jam_fallback: f32,
+}
+
+impl CombatTuning {
+    /// [`Self::dt_floor`] with the settings of `c`; a share below 0 counts as 0 [design].
+    pub fn floor_of(c: &CombatForms) -> f32 {
+        c.setting(MIN_DAMAGE_MULT).unwrap_or(CombatTuning::default().dt_floor).max(0.0)
+    }
 }
 
 impl Default for CombatTuning {

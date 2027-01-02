@@ -280,6 +280,10 @@ pub struct Tweaks {
     // ---- batch 17: menus ----
     /// `bDialogueKeepVoiceActingNotes`: spoken lines keep their {acting notes}.
     pub keep_acting_notes: bool,
+    /// NVForever's own: a line the actor spoken to says for somebody else in the room (the
+    /// Think Tank's, all said through Dr. Klein) shows that one speaking
+    /// (`crate::line_speaker`).
+    pub show_line_speaker: bool,
     /// `bHideCompletedQuests`: the Pip-Boy lists only quests under way.
     pub hide_completed_quests: bool,
     /// `bHideMapMarkerFactionReputation`: no reputation line under map markers.
@@ -1027,6 +1031,7 @@ impl Default for Tweaks {
             no_caps_added_message: false,
             subtitle_names: false,
             keep_acting_notes: false,
+            show_line_speaker: false,
             hide_completed_quests: false,
             hide_marker_reputation: false,
             no_show_quest_location: false,

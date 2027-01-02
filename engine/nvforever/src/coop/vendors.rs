@@ -7,14 +7,17 @@ use nvf_play::{repair::RepairServices, script::ScriptState, sim::SimState};
 // Bound the complete display as well as each reliable item.
 const STOCK_MAX: usize = 8192;
 
-/// What the guest's menu shows: the host's barter settings, the purse and the sale rows.
-type Stock = (Option<BarterTerms>, i32, Vec<Line>);
+/// What the guest's menu shows: the host's barter settings, the purse, the sale rows and
+/// the script-set prices of any item (none for a guest without optional feature 11187).
+type Stock = (Option<BarterTerms>, i32, Vec<Line>, Vec<(u32, i32)>);
 
 struct Watch {
     merchant: u32,
     id: u32,
     sent: Option<Stock>,
     next: Option<usize>,
+    /// How many of the snapshot's prices went out. They all go before its first rows.
+    priced: usize,
 }
 
 impl Watch {
@@ -23,10 +26,16 @@ impl Watch {
             if self.sent.as_ref() == Some(&stock) { return; }
             self.sent = Some(stock);
             self.next = Some(0);
+            self.priced = 0;
         }
         // Finish this exact snapshot before starting another. The guest already
         // holds the prefix, even if the underlying inventory has since changed.
-        let Some((terms, caps, rows)) = &self.sent else { return };
+        let Some((terms, caps, rows, prices)) = &self.sent else { return };
+        while self.priced < prices.len() {
+            let end = (self.priced + wire::PRICES).min(prices.len());
+            if !tell(Body::Prices(prices[self.priced..end].to_vec())) { return; }
+            self.priced = end;
+        }
         while let Some(start) = self.next {
             let end = (start + wire::LINES).min(rows.len());
             let last = end == rows.len();
@@ -46,6 +55,8 @@ pub(super) struct State {
     sweep: f32,
     open: Option<(u32, u32)>,
     stock: Vec<Line>,
+    /// The host's script-set prices that came ahead of the stock.
+    prices: Vec<(u32, i32)>,
     overflow: bool,
     retry_open: Option<f32>,
     new_host: bool,
@@ -59,6 +70,7 @@ impl State {
         if id == 0 {
             self.open = None;
             self.stock.clear();
+            self.prices.clear();
             self.overflow = false;
             self.retry_open = None;
             self.sent = None;
@@ -71,12 +83,18 @@ impl State {
         self.answered.remove(&id);
     }
 
+    fn append_prices(&mut self, prices: Vec<(u32, i32)>) {
+        self.overflow |= self.prices.len() + prices.len() > wire::PRICES_MAX;
+        if !self.overflow { self.prices.extend(prices); }
+    }
+
     fn append_stock(&mut self, lines: Vec<Line>, last: bool) -> Option<Vec<Line>> {
         self.overflow |= self.stock.len() + lines.len() > STOCK_MAX;
         if !self.overflow { self.stock.extend(lines); }
         if !last { return None; }
         if std::mem::take(&mut self.overflow) {
             self.stock.clear();
+            self.prices.clear();
             return None;
         }
         Some(std::mem::take(&mut self.stock))
@@ -166,7 +184,7 @@ pub(super) fn tick(
             }
             Body::Open { repair: false } => {
                 if st.watching.get(&id).is_none_or(|w| (w.merchant, w.id) != (merchant, v.id)) {
-                    st.watching.insert(id, Watch { merchant, id: v.id, sent: None, next: None });
+                    st.watching.insert(id, Watch { merchant, id: v.id, sent: None, next: None, priced: 0 });
                 }
                 continue;
             }
@@ -184,7 +202,9 @@ pub(super) fn tick(
         if near(id, merchant, &sim, &script) {
             match &v.body {
                 Body::Trade { .. } if st.watching.get(&id).is_some_and(|w| w.merchant == merchant && w.sent.is_some() && w.next.is_none()) => {
-                    if let Some((goods, loose)) = vendor::host_trade(&mut script, &mut sim, &v, tweaks.as_deref()) {
+                    // At the prices this guest was last sent: the ones on its screen.
+                    let prices = st.watching.get(&id).and_then(|w| w.sent.as_ref()).map(|(.., prices)| prices.as_slice()).unwrap_or_default();
+                    if let Some((goods, loose)) = vendor::host_trade(&mut script, &mut sim, &v, prices, tweaks.as_deref()) {
                         for r in loose {
                             changed.write(nvf_play::RefChanged { bought: true, ..nvf_play::RefChanged::new(r.0) });
                         }
@@ -223,9 +243,10 @@ pub(super) fn tick(
         let stock = near(id, merchant, &sim, &script)
             .then(|| vendor::host_menu(&mut script, &mut sim, FormId(merchant), tweaks.as_deref())).flatten().map(|m| {
                 let (caps, rows) = m.vendor_stock();
-                (Some(m.barter_terms()).filter(BarterTerms::finite), caps, rows)
+                let prices = if link.supports_peer(id, nvf_coop::net::VENDOR_PRICES_FEATURE) { vendor::script_prices(&sim.world) } else { Vec::new() };
+                (Some(m.barter_terms()).filter(BarterTerms::finite), caps, rows, prices)
             });
-        let Some(stock) = stock.filter(|(_, _, rows)| rows.len() <= STOCK_MAX) else {
+        let Some(stock) = stock.filter(|(_, _, rows, _)| rows.len() <= STOCK_MAX) else {
             // If even the refusal won't fit, the guest still holds the prefix.
             // Keep its cursor in case the shop becomes available again first.
             return !tell(Body::Refused);
@@ -239,6 +260,7 @@ fn guest(link: &Link, st: &mut State, sim: &mut SimState, script: &mut ScriptSta
     let watch = active.0.as_ref().and_then(MenuModel::vendor_watch);
     if st.open != watch {
         st.stock.clear();
+        st.prices.clear();
         st.overflow = false;
         st.retry_open = None;
         if let Some((merchant, id)) = st.open {
@@ -258,14 +280,20 @@ fn guest(link: &Link, st: &mut State, sim: &mut SimState, script: &mut ScriptSta
         if Some((v.merchant, v.id)) == watch {
             let Some(m) = active.0.as_mut() else { continue };
             match v.body {
+                Body::Prices(prices) => {
+                    st.append_prices(prices);
+                    continue;
+                }
                 Body::Stock { repair: None, barter, caps, last, lines } => {
                     st.retry_open = None;
                     let Some(rows) = st.append_stock(lines, last) else { continue };
+                    m.set_vendor_prices(&std::mem::take(&mut st.prices));
                     m.show_vendor(caps, &rows, barter);
                 }
                 Body::Refused => {
                     st.retry_open = None;
                     st.stock.clear();
+                    st.prices.clear();
                     st.overflow = false;
                     m.show_vendor(0, &[], None);
                     m.status = Some("Vendor unavailable".into());
@@ -345,9 +373,9 @@ mod tests {
         let line = Line { base: 1, count: 1, data: Default::default() };
         let rows = vec![line; wire::LINES + 1];
         let terms = BarterTerms { no_selling: true, ..Default::default() };
-        let mut w = Watch { merchant: 12, id: 7, sent: None, next: None };
+        let mut w = Watch { merchant: 12, id: 7, sent: None, next: None, priced: 0 };
         let mut guest = State::default();
-        w.publish((Some(terms), 3, rows.clone()), |body| {
+        w.publish((Some(terms), 3, rows.clone(), vec![]), |body| {
             let Body::Stock { barter, last, lines, .. } = body else { panic!() };
             assert_eq!(barter, last.then_some(terms));
             if last { return false; }
@@ -357,7 +385,7 @@ mod tests {
         assert_eq!(w.next, Some(wire::LINES));
         let mut received = Vec::new();
         for _ in 0..2 {
-            w.publish((None, 5, vec![]), |body| {
+            w.publish((None, 5, vec![], vec![]), |body| {
                 let Body::Stock { barter, caps, last, lines, .. } = body else { panic!() };
                 if let Some(list) = guest.append_stock(lines, last) { received.push((barter, caps, list)); }
                 true
@@ -368,17 +396,58 @@ mod tests {
 
     #[test]
     fn shared_vendor_sends_the_stock_again_when_only_the_hosts_settings_change() {
-        let mut w = Watch { merchant: 12, id: 7, sent: None, next: None };
+        let mut w = Watch { merchant: 12, id: 7, sent: None, next: None, priced: 0 };
         let mut heard = Vec::new();
         for no_selling in [false, false, true] {
             let terms = BarterTerms { no_selling, ..Default::default() };
-            w.publish((Some(terms), 3, vec![]), |body| {
+            w.publish((Some(terms), 3, vec![], vec![]), |body| {
                 let Body::Stock { barter, .. } = body else { panic!() };
                 heard.push(barter.unwrap().no_selling);
                 true
             });
         }
         assert_eq!(heard, [false, true]);
+    }
+
+    /// #11187. The script-set prices go whole before the rows, once each through a full
+    /// stream, and a change of one alone sends the stock again.
+    #[test]
+    fn shared_vendor_sends_the_script_prices_before_the_stock() {
+        let prices: Vec<_> = (1..=wire::PRICES as u32 + 1).map(|item| (item, 5)).collect();
+        let line = Line { base: 1, count: 1, data: Default::default() };
+        let mut w = Watch { merchant: 12, id: 7, sent: None, next: None, priced: 0 };
+        let mut guest = State::default();
+        let mut received = Vec::new();
+        for (mut room, prices) in [(1, prices.clone()), (9, prices.clone()), (9, prices.clone()), (9, vec![(3, 6)]), (9, vec![])] {
+            w.publish((None, 3, vec![line], prices), |body| {
+                if room == 0 { return false; }
+                room -= 1;
+                match body {
+                    Body::Prices(part) => guest.append_prices(part),
+                    Body::Stock { last, lines, .. } => {
+                        let rows = guest.append_stock(lines, last).expect("one part");
+                        received.push((rows.len(), std::mem::take(&mut guest.prices)));
+                    }
+                    other => panic!("{other:?}"),
+                }
+                true
+            });
+        }
+        assert_eq!(received, [(1, prices), (1, vec![(3, 6)]), (1, vec![])]);
+    }
+
+    #[test]
+    fn shared_vendor_bounds_unfinished_prices_and_recovers_at_the_next_snapshot() {
+        let mut guest = State::default();
+        for _ in 0..=wire::PRICES_MAX / wire::PRICES {
+            guest.append_prices(vec![(1, 5); wire::PRICES]);
+        }
+        assert!(guest.prices.len() <= wire::PRICES_MAX);
+        assert!(guest.append_stock(vec![], true).is_none());
+        assert!(guest.prices.is_empty());
+        guest.append_prices(vec![(1, 5)]);
+        assert_eq!(guest.append_stock(vec![], true), Some(vec![]));
+        assert_eq!(guest.prices, [(1, 5)]);
     }
 
     #[test]

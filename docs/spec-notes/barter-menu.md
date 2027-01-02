@@ -680,7 +680,7 @@ What the tile path does with these, and where it differs:
   and R takes all, [design: `crate::menu`, tagged there as the owner's screenshot's "R)" and
   our own keys, no owner decision]; the file's A acts only for a script's MenuTapKey.
 - **The words on the tiles**: the hints come from the strings table, as every key hint of the
-  files does: Exit's `sPCMenuHintE` from the file, Take All's `sPCMenuHintR` written in code for
+  files does: Exit's `sPCMenuHintE` and Take All's `sPCMenuHintR`, both written in code for
   the key that works; a GMST wins, else `fnv_ui::strings::BUILT_IN`'s label in its bracket form
   (so not the original's or the hand-built menu's letter and bracket). The prompt over the menu
   reads the same way, from `QuantityMenu`'s file: `sPCMenuHintA` and `sPCMenuHintE` after `sOK`

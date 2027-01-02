@@ -598,7 +598,10 @@ fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
         }
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
         if let Some(&r) = order.get(line.response) {
-            out.push(Said { speaker: c.actor, place: c.actor, through: false, intercom: c.through.is_some(), via: c.through, speaks_as: None, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false, remote: false });
+            // With the tweak Show Who Is Speaking, the one whose line it is says it, in that
+            // one's own voice and with its own mouth, unless it is saying something else.
+            let speaker = g.shown_speaker().filter(|s| !out.iter().any(|o| o.speaker == *s)).unwrap_or(c.actor);
+            out.push(Said { speaker, place: speaker, through: false, intercom: c.through.is_some(), via: c.through, speaks_as: None, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false, remote: false });
         }
     }
     out
@@ -1364,11 +1367,15 @@ mod tests {
     }
 
     fn overlapping_lines(actor: FormId, greeting: FormId, death: FormId) -> ScriptState {
+        overlapping_lines_over(&[], actor, greeting, death)
+    }
+
+    fn overlapping_lines_over(plugins: &[fnv_esm::Plugin], actor: FormId, greeting: FormId, death: FormId) -> ScriptState {
         use fnv_game::data::InfoDef;
         use fnv_game::dialogue::{Conversation, Line};
         use fnv_game::game::LineLook;
 
-        let mut state = ScriptState::over_plugins_with(&[], |data| {
+        let mut state = ScriptState::over_plugins_with(plugins, |data| {
             for info in [greeting, death] {
                 data.infos.insert(info, InfoDef { responses: vec![Default::default()], ..Default::default() });
             }
@@ -1412,6 +1419,39 @@ mod tests {
         assert_eq!(lines(g), [(other, death), (actor, greeting)]);
         g.speech.clear();
         assert_eq!(lines(g), [(actor, greeting)]);
+    }
+
+    /// Show Who Is Speaking (`Game::shown_speaker`): the one whose line it is says it from
+    /// where that one stands, unless that one is already saying something else.
+    #[test]
+    fn a_line_said_for_another_comes_from_whoever_is_shown() {
+        fn record(sig: &[u8; 4], id: u32, subs: &[fnv_esm::raw::Subrecord]) -> Vec<u8> {
+            let body = fnv_esm::raw::write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &u32::from(id == 0).to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        }
+        let sub = |sig: &[u8; 4], data: Vec<u8>| fnv_esm::raw::Subrecord { sig: *sig, data, extended: false };
+        let header = record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat())]);
+        let npc = record(b"NPC_", 0x212, &[sub(b"EDID", b"Her\0".to_vec())]);
+        let group = [&b"GRUP"[..], &((24 + npc.len()) as u32).to_le_bytes(), b"NPC_", &0i32.to_le_bytes(), &[0; 8], &npc].concat();
+        let plugin = fnv_esm::Plugin::parse(&[header, group].concat(), "Shown.esm".into()).unwrap();
+
+        let (him, line, other) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines_over(&[plugin], him, line, other);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        let her = g.world.place(FormId(0x212), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        g.line_speaker = Some(her);
+        let talk = |g: &Game| said_now(g, &sim).iter().filter(|s| s.conversation).map(|s| (s.speaker, s.place, s.info)).collect::<Vec<_>>();
+        g.speech[0].speaker = her;
+        assert_eq!(talk(g), [(him, him, line)], "off");
+        g.tweaks.show_line_speaker = true;
+        assert_eq!(talk(g), [(him, him, line)], "she is saying something else");
+        g.speech.clear();
+        assert_eq!(talk(g), [(her, her, line)]);
+        assert_eq!(crate::dialogue::speaker_form(g), Some(her), "the name and the view go by her too");
+        g.dialogue.as_mut().unwrap().through = Some(FormId(0x203));
+        assert_eq!(talk(g), [(him, him, line)], "through an activator");
+        assert_eq!(crate::dialogue::speaker_form(g), Some(FormId(0x203)));
     }
 
     #[test]

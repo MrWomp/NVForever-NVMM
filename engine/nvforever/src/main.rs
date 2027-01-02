@@ -1599,11 +1599,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Game hours per second: the sky's rate when it runs, else the NPCs' own.
     let rate = if sky_state.time_scale > 0.0 { sky_state.time_scale as f64 } else { args.npc_timescale.max(0.0) as f64 / 3600.0 };
     let resident_clock = args.start_clock(sky_state.hour, start_day, rate);
+    // The one table of the placed references: the residents look their actors up in it and
+    // the simulation plays over it (`nvf_play::sim::PlacedTable`).
+    let mut placed: Option<&'static fnv_sim::RefTable> = None;
     let mut residents = if npc_packages.is_empty() {
         None
     } else {
         let t0 = std::time::Instant::now();
-        let built = match residents::Residents::build(&world, &npc_packages, resident_clock, args.npc_speed, args.play) {
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::from_index(world.lo, world.schema, world.index)));
+        placed = Some(refs);
+        let built = match residents::Residents::build_with_refs(&world, &npc_packages, resident_clock, args.npc_speed, args.play, refs) {
             Ok(mut r) => {
                 r.set_keep_apart(!args.actors_pass_through);
                 Some(r)
@@ -2047,8 +2052,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Bevy's GPU occlusion culling: the Graphics row Occlusion culling, read at the start
     // (the test aid NVF_OCCLUSION_CULLING overrides it).
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })
-    // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs).
-    .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
+    // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs). An old run seen to
+    // have ended is not named: a mark it left is a crash.
+    .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin {
+        old_run: args.handoff.as_deref().and_then(handoff::old_pid).filter(|_| !handoff::old_run_ended()),
+    })
     // Lights clustered on the CPU, Bevy's own fallback: its GPU clustering made about six
     // new GPU buffers a frame (10,235 in 30 s at night against 4,060 on the CPU), GPU
     // memory made and freed every frame behind the night stalls (#897; wgpu trace,
@@ -2121,6 +2129,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         centre: None,
         waiting: Vec::new(),
         model_overrides: Default::default(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     })
@@ -2368,6 +2377,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 cosave_ignored: save.report.cosave_ignored,
             })
         }));
+        if let Some(refs) = placed {
+            app.insert_resource(nvf_play::sim::PlacedTable(refs));
+        }
         install_play_plugins(&mut app, data)
             .add_plugins(nvf_minigames::MinigamesPlugin)
             .add_plugins(nvf_play_photo::PlayPhotoPlugin)
@@ -2903,6 +2915,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             if let Some(mut s) = app.world_mut().get_resource_mut::<nvf_play::script::ScriptState>() {
                 s.held = true;
             }
+        }
+        // What scripts changed in the plugins' forms in the run before the load (#11202).
+        if let Some(file) = &args.session_edits {
+            // Not into a co-op host's world (`nvf_play::session_edits`).
+            let guest = app.world().get_resource::<coop::Coop>().is_some_and(coop::Coop::is_guest);
+            let lo = app.world().resource::<world::WorldData>().lo;
+            let mut models = nvf_play::script_draw::EditedModels::default();
+            match (nvf_play::session_edits::SessionEdits::read(file), app.world_mut().get_resource_mut::<nvf_play::script::ScriptState>()) {
+                (Ok(_), _) if guest => info!("scripts: a co-op guest starts without the edits of forms of the run before"),
+                (Ok(edits), Some(mut s)) => {
+                    models = edits.models(lo.plugins.iter().map(|p| p.name.as_str()));
+                    s.session_edits = Some(edits);
+                }
+                (Err(e), _) => warn!("load: the scripts' edits of forms from the run before are not taken over: {e}"),
+                (Ok(_), None) => {}
+            }
+            destroyed::carry_base_models(app.world_mut(), models);
         }
         nvf_play::save::add_save_hook(&mut app, sky::SAVE_HOOK);
     }
@@ -4073,7 +4102,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1", "--console-toggles=tgm"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1", "--session-edits=f.edits", "--console-toggles=tgm"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 

@@ -35,3 +35,20 @@ printed output: [tools/capture/console_toggles](../../tools/capture/console_togg
   how `tdm` was read, since `tgm` was always typed before it.
 
 [hypothesis] `tlv` lasts as the others do.
+
+## Hardcore mode
+
+The same setup, 2026-12-30 and again on 2026-12-31 with the same result, with JIP LN NVSE
+57.30 loaded for the three new games, not for the loads over loads (`hardcore_carry_over.py`
+in the same folder, with its printed output).
+`player.IsHardcore` printed, each new game read in Doc Mitchell's house before he speaks:
+
+| Before it | Printed |
+|---|---|
+| the game started, New | 0 [observed] |
+| a Hardcore save loaded, quit to the main menu, New | 1 [observed] |
+| a Hardcore save loaded, the game closed and started again, New | 0 [observed] |
+| a Hardcore save, one with it off, the first again, each loaded over the last | 1, 0, 1 [observed] |
+
+So a save sets the mode, and a new game does not reset it: it lasts until something sets it
+or the program ends. The opening's question sets it either way (aid-items.md, Hardcore).

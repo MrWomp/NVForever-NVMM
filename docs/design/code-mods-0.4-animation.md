@@ -578,7 +578,7 @@ and its tests named here]
   `mod-displacement` movement claim on it.
 - `engine/nvforever/src/codemod_motion.rs`: tracks each claimed actor's skeleton (the
   player's third-person body, NPCs by `ActorRig::reference`), publishes its names,
-  parents, rest pose and skeleton path (sent with the next prepare whenever the skeleton
+  parents, rest pose and skeleton path (sent with the next prepare after each claim, a second one on the same actor too (#11304), and whenever the skeleton
   changes), runs `on-pose-finalize` once per mod in `BoneOverrideSystems::Visual` with the
   recorded vanilla pose, and writes the returned bones under the key `<mod>#motion`;
   per actor, higher claim priority takes a bone first.

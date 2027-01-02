@@ -407,9 +407,25 @@ const SCRIPTED_TARGET_SECONDS: f64 = 0.12;
 /// gets up [design: longer than any getting-off; the original's waits were 3.4 to 4.4 s].
 const SCRIPTED_TARGET_MAX: f64 = 15.0;
 
+/// Further than this between two rounds (a few a second), game units, and a player did not
+/// get there on foot: it was put there ([`Game::fights_after_revive`]) [design].
+const PUT_ELSEWHERE: f32 = 1000.0;
+
+/// How long after getting up a player put somewhere else counts as respawned there, seconds:
+/// time for its game to load the place ([`Game::fights_after_revive`]) [design].
+const RESPAWN_SECONDS: f64 = 10.0;
+
 /// How long an actor that runs out of a fight a script gave it is in that fight
 /// ([`Game::combat_blocks`]) [observed: about 0.1 s, the Silver Rush intro's customer, #9901].
 const SCRIPTED_RUNAWAY_SECONDS: f64 = 0.1;
+
+/// How near the player comes before a waiting ambusher attacks without having detected them
+/// ([`Game::ambush_near`]), game units [hypothesis: about the middle of what was measured (#6960):
+/// at 597 units it attacked within about 2 s, with three packages that differ in their flags, in
+/// hiding and in the target, a wall between; at 925 units it left its package after 7 s, in 2 of
+/// 2 runs; at 1,000 units and more it did not in 15 s. Not built: the 7 s at the edge, which are
+/// not explained].
+pub const AMBUSH_NEAR: f32 = 960.0;
 
 /// The detection value StartCombat gives its target, until it is measured
 /// ([`Game::start_combat`]) [engineering choice].
@@ -1715,6 +1731,16 @@ impl Game<'_> {
         (radius as f32 * mult).max(min)
     }
 
+    /// Whether `actor` lies in ambush and `foe` at `at` is too far off for it ([`AMBUSH_NEAR`]):
+    /// a comrade's call about it does not end the wait [observed: #6960, one of two ambushers
+    /// 150 units apart was wounded or killed by the player from 2,480 units; the other kept its
+    /// package for the 60 s watched, in 5 of 5 runs, though it detected the player for some
+    /// seconds in most].
+    pub(crate) fn ambush_ignores_call(&self, actor: FormId, at: [f32; 3]) -> bool {
+        self.waiting_to_ambush(actor)
+            && self.world.peek(actor).is_some_and(|s| (0..3).map(|k| (s.pos[k] - at[k]).powi(2)).sum::<f32>().sqrt() > AMBUSH_NEAR)
+    }
+
     pub(crate) fn waiting_to_ambush(&self, actor: FormId) -> bool {
         matches!(self.awareness.state(actor), State::Normal | State::Alert)
             && self.extra.get(&actor).is_some_and(|e| {
@@ -2201,9 +2227,12 @@ impl Game<'_> {
     pub fn lose_unmeasured(&mut self, loaded: &BTreeSet<FormId>) {
         // Loaded actors can go unmeasured because of distance or knockout. An
         // unmeasured initial order can also wait for its first measurement offscreen.
+        // A downed guest counts as dead and is not among the loaded: the order on it stays
+        // for `settle_awareness` to keep for the revive (#11299).
+        let downed: Vec<FormId> = self.coop_actors.keys().copied().filter(|&p| self.is_dead(p)).collect();
         let actors = &self.awareness.actors;
         self.awareness.forced.retain(|(actor, target)| {
-            (loaded.contains(actor) && loaded.contains(target)) || actors.get(actor).is_some_and(|a| a.scripted.contains(target))
+            (loaded.contains(actor) && (loaded.contains(target) || downed.contains(target))) || actors.get(actor).is_some_and(|a| a.scripted.contains(target))
         });
         let t = self.awareness_timers();
         let now = self.time;
@@ -2949,15 +2978,7 @@ impl Game<'_> {
         trigger_anchor: Option<FormId>,
         inside_trigger: impl FnOnce(&Self, FormId, [f32; 3]) -> bool,
     ) -> bool {
-        if (target == FormId::PLAYER_REF && (self.toggles.detection_off || !self.detection.measures_player))
-            || self.is_ghost(target)
-        {
-            return false;
-        }
-        // "This will not force an actor to attack a friend/ally" [documented: GECK wiki
-        // Ambush Package]: not sprung on one its factions count as an Ally or a Friend,
-        // unless either is Frenzied (who has no friends), as StartCombat (#7376).
-        if !self.is_frenzied(actor) && !self.is_frenzied(target) && matches!(faction_relation(self, actor, self.as_player(target)), 2 | 3) {
+        if self.ambush_spares(actor, target) {
             return false;
         }
         let Some(detection) = self.detection.get(actor, target).copied().filter(|d| d.band == Band::Detected) else { return false };
@@ -2969,6 +2990,28 @@ impl Game<'_> {
             return false;
         }
         inside_trigger(self, sighting.cell, sighting.at) && self.begin_combat(actor, target, Some(detection)) == CombatStart::Started
+    }
+
+    /// Whether no ambush is sprung on `target`: one that is not detected at all (the player with
+    /// detection off, a ghost), or a friend: "This will not force an actor to attack a
+    /// friend/ally" [documented: GECK wiki Ambush Package], so not one its factions count as an
+    /// Ally or a Friend, unless either is Frenzied (who has no friends), as StartCombat (#7376).
+    fn ambush_spares(&self, actor: FormId, target: FormId) -> bool {
+        (target == FormId::PLAYER_REF && (self.toggles.detection_off || !self.detection.measures_player))
+            || self.is_ghost(target)
+            || (!self.is_frenzied(actor) && !self.is_frenzied(target) && matches!(faction_relation(self, actor, self.as_player(target)), 2 | 3))
+    }
+
+    /// A waiting ambusher attacks the player `away` units off ([`AMBUSH_NEAR`]), wherever its
+    /// trigger is and though it has not detected them [observed: #6960]. A player who sneaks is
+    /// attacked as well [observed: one run, still and sneaking at 597 units, GetDetected 0: in
+    /// combat by 2 s]. Measured only for a player it is hostile to.
+    pub fn ambush_near(&mut self, actor: FormId, player: FormId, away: f32) -> bool {
+        if away > AMBUSH_NEAR || !self.a_player(player) || self.ambush_spares(actor, player) || !self.would_attack(actor, player) {
+            return false;
+        }
+        let noticed = Detection { band: Band::Detected, value: STARTED_VALUE, ..Detection::default() };
+        self.begin_combat(actor, player, Some(noticed)) == CombatStart::Started
     }
 
     fn begin_combat(&mut self, actor: FormId, target: FormId, ambush: Option<Detection>) -> CombatStart {
@@ -3109,6 +3152,7 @@ impl Game<'_> {
         self.awareness.found_out.retain(|&(_, of)| of != guest);
         self.provocations.held_alarms.retain(|&(_, of)| of != guest);
         self.provocations.downed.retain(|&(_, of), _| of != guest);
+        self.provocations.resumed.retain(|&(_, of), _| of != guest);
     }
 
     /// Whether a StartCombat set `actor` on `player`: the player, or a guest's stand-in,
@@ -3240,11 +3284,29 @@ impl Game<'_> {
     /// peace. A fight that ended for another reason meanwhile stays ended
     /// ([`Game::stop_combat`], the actor's death, or that it was restrained or its combat
     /// switched off, [`Game::settle_awareness`]) [design].
+    ///
+    /// A player who respawns beside another one is up at once and put there a moment later.
+    /// A script's order does not go along (#11299) [design]: it ends when the player turns
+    /// up more than [`PUT_ELSEWHERE`] from where it was a round before, or in another space,
+    /// by [`RESPAWN_SECONDS`] after it got up. A grudge stays: that is between the two.
     fn fights_after_revive(&mut self) {
         // In a game alone nobody is downed.
         if !self.coop_game && self.coop_actors.is_empty() {
             self.provocations.downed.clear();
+            self.provocations.resumed.clear();
             return;
+        }
+        let place = |g: &Self, p: FormId| position(g, p).map(|at| (g.space_of(p), at));
+        let put_elsewhere = |was: Option<(Option<FormId>, [f32; 3])>, is: Option<(Option<FormId>, [f32; 3])>| {
+            was.zip(is).is_some_and(|((s, a), (t, b))| s != t || a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() > PUT_ELSEWHERE.powi(2))
+        };
+        for ((a, p), (was, until)) in std::mem::take(&mut self.provocations.resumed) {
+            let is = place(self, p);
+            if put_elsewhere(was, is) {
+                self.awareness.forced.remove(&(a, p));
+            } else if self.time < until && self.awareness.forced.contains(&(a, p)) {
+                self.provocations.resumed.insert((a, p), (is, until));
+            }
         }
         let players: Vec<FormId> = std::iter::once(FormId::PLAYER_REF).chain(self.coop_actors.keys().copied()).collect();
         for p in players {
@@ -3256,6 +3318,10 @@ impl Game<'_> {
                 for &(a, _) in self.awareness.forced.iter().filter(|(_, o)| *o == p) {
                     self.provocations.downed.entry((a, p)).or_default().ordered = true;
                 }
+                let at = place(self, p);
+                for (_, fight) in self.provocations.downed.iter_mut().filter(|((_, o), _)| *o == p) {
+                    fight.at = at;
+                }
             } else {
                 let back: Vec<_> = self.provocations.downed.iter().filter(|((_, o), _)| *o == p).map(|(k, g)| (*k, *g)).collect();
                 for ((a, _), fight) in back {
@@ -3266,8 +3332,10 @@ impl Game<'_> {
                     if let Some(g) = fight.grudge {
                         self.provocations.grudges.entry((a, p)).or_insert(g);
                     }
-                    if fight.ordered {
+                    let at = place(self, p);
+                    if fight.ordered && !put_elsewhere(fight.at, at) {
                         self.awareness.forced.insert((a, p));
+                        self.provocations.resumed.insert((a, p), (at, self.time + RESPAWN_SECONDS));
                     }
                 }
             }

@@ -30,6 +30,8 @@ mod response_pause;
 mod unsaid_say_to;
 #[path = "dialogue/topic_without_lines.rs"]
 mod topic_without_lines;
+#[path = "dialogue/line_speaker.rs"]
+mod line_speaker;
 
 const G_OUT: u32 = 0x800;
 const G_GATE: u32 = 0x801;

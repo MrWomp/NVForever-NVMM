@@ -1240,7 +1240,7 @@ fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(
         }
         Msg::TradeStock { page, pages, items, .. } => t.book.stock_heard(page, pages, items),
         Msg::TradeRequest { item, units, count, .. } => {
-            let value = sim.forms.item(FormId(item)).and_then(|i| i.value).unwrap_or(1).max(1) as u32;
+            let value = sim.world.effective_worth(FormId(item)).unwrap_or(1).max(1) as u32;
             t.book.request_heard(item, units, count, have(item, units), value);
             say = Some(if count == 0 {
                 trf("{name} no longer asks for {item}", &[("name", &t.name), ("item", &item_name(sim, item))])
@@ -1547,6 +1547,23 @@ mod tests {
 
     fn gun_groups(sim: &SimState) -> Vec<(fnv_sim::inventory::Extra, i32)> {
         sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map_or_else(Vec::new, |i| i.groups().filter(|g| g.0 == FormId(GUN)).map(|g| (g.1, g.2)).collect())
+    }
+
+    /// #11187: the first price for an item the other asks for is the one its row shows, a
+    /// script's when one set it.
+    #[test]
+    fn a_trades_first_price_is_what_the_item_is_worth() {
+        for (set, first) in [(None, 100), (Some(250), 250), (Some(0), 1)] {
+            let mut sim = gun_sim();
+            sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(GUN), 1);
+            sim.world.mutate_item_override(FormId(GUN), |o| o.value = set);
+            let units = my_stock(&sim).iter().find(|l| l.0 == GUN).unwrap().1;
+            let mut s = Social::default();
+            start(&mut s, 1, Kind::Trade, 7, true, &SocialMates::default(), 0.0, &mut Vec::new());
+            trade_heard(&mut s, Msg::TradeRequest { nonce: 7, item: GUN, units, count: 1 }, &sim, 0.0, &mut Vec::new());
+            let offers: Vec<_> = s.trade.unwrap().book.offers.iter().map(|o| (o.item, o.each)).collect();
+            assert_eq!(offers, [(GUN, first)]);
+        }
     }
 
     /// #9520: a carried entry naming a record that is no item (the player's NPC_ here) is not

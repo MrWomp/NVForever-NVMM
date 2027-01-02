@@ -428,6 +428,11 @@ impl Status {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BodySet;
 
+/// The physics steps of a frame (the player's walk with them). For a system that has to
+/// come between the streaming (`crate::phys::PhysSystems`) and them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StepSet;
+
 /// Named NVForever option `sneak-bounding-box` (off by default; #3845): when enabled,
 /// crouching shrinks the character collider height for the player and crouching human
 /// companions and keeps sneak active if overhead geometry blocks standing back up
@@ -582,7 +587,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step.in_set(StepSet), crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -1280,10 +1285,11 @@ impl Default for PerkSpeed {
 /// the body's attack clip whose `Bip01` travels (Legion Assault's
 /// `h2hattackcustom1power.kf`, 332 units forward; the forward power attacks) gives the
 /// player its root's travel, added every frame by the body (nvforever `player_body`).
-/// `step` moves the character by the travel owed, spread over its physics steps, as well
-/// as where the player walks; walls and actors stop it as they stop walking. Travel, not
-/// a velocity, so a long frame after a short one moves the player the clip's own travel
-/// (review of #1209).
+/// `step` moves the character by the travel owed, spread over its physics steps, in
+/// place of where the player walks, as an actor's walk waits for its clip; walls stop it
+/// as they stop walking. Somebody in the way ends it where the bodies touch, and only the
+/// clip's way back still counts ([`Lunge::after_stop`]). Travel, not a velocity, so a long
+/// frame after a short one moves the player the clip's own travel (review of #1209).
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq)]
 pub struct Lunge {
     /// Game-space travel (x, y, units) the clip has carried the player by that the
@@ -1291,6 +1297,12 @@ pub struct Lunge {
     pub owed: [f32; 2],
     /// An attack clip that carries the player plays now.
     pub carrying: bool,
+    /// That clip only steps out and back (the standing power attack's). The movement keys
+    /// do not wait for it: held, they walk as ever and the step comes on top [design].
+    pub step: bool,
+    /// Somebody in the way ended this clip's travel forward: how far the clip has gone
+    /// back since its farthest point (0 or less, units).
+    stopped: Option<f32>,
     /// Where the feet were when it started, for the log at its end.
     from: Option<[f32; 3]>,
     /// A melee blow's knockback on the player and its seconds left
@@ -1362,6 +1374,25 @@ impl VatsWatch {
 }
 
 impl Lunge {
+    /// A new attack begins: whoever stopped the last one's travel does not stop this one's.
+    pub fn begin(&mut self) {
+        self.stopped = None;
+    }
+
+    /// The clip's `velocity` (game x, y) over a step of `dt` seconds for a player with this
+    /// `heading`. Once somebody stopped the lunge, none of its way forward is left, not even
+    /// when the blow knocks that person away; the clip's way back from its farthest point
+    /// still counts [observed: the original, 22 units back to 2 at a person as 308 back to
+    /// 290 in the open, #11367, actors.md §8.13].
+    fn after_stop(&mut self, velocity: [f32; 2], heading: f32, dt: f32) -> [f32; 2] {
+        let Some(back) = self.stopped.as_mut() else { return velocity };
+        let (s, c) = heading.sin_cos();
+        let was = *back;
+        *back = (was + (velocity[0] * s + velocity[1] * c) * dt).min(0.0);
+        let v = (*back - was) / dt;
+        [s * v, c * v]
+    }
+
     /// Be pushed back by `k`; a new knockback takes over from one still going [design].
     pub fn knock(&mut self, k: crate::combat::Knockback) {
         self.knock = Some((k, k.secs, None));
@@ -1521,8 +1552,9 @@ pub fn mouse_look(
         let dt = clock * assist.map_or(1.0, |a| a.look_scale) * bindings.stick_sensitivity * ads_scale;
         (Vec2::new(curve(v.x) * bindings.look_speed[0] * dt, -curve(v.y) * bindings.look_speed[1] * dt), STICK_LOOK_RADIANS)
     } else {
-        // The axes ToggleMouseMovement left on (`crate::script_switches`).
-        (switches.as_deref().map_or(mouse_delta, |s| s.look(mouse_delta)), bindings.mouse_sensitivity)
+        // The axes ToggleMouseMovement left on, at the speed a script's fMouseSensitivity
+        // leaves (`crate::script_switches`).
+        (switches.as_deref().map_or(mouse_delta, |s| s.look(mouse_delta)), bindings.mouse_sensitivity * switches.as_deref().map_or(1.0, |s| s.mouse_scale))
     };
     // The Controls tab's Vertical Sensitivity of the device in use (#2201).
     let delta = vertical_scaled(delta, bindings.vertical_sensitivity());
@@ -2410,6 +2442,8 @@ fn step(
     for i in 0..n {
         let _tick = info_span!("phys::tick").entered();
         let began = meter.now();
+        // Whether an attack's clip moves the player in this step (`Lunge`).
+        let mut lunging = false;
         // Swimming or not is the character's state after the last step.
         let [vx, vy, vz] = if d.auto_walk > 0.0 {
             let (s, c) = player.heading.sin_cos();
@@ -2486,13 +2520,17 @@ fn step(
             // On the ground the velocity speeds up and slows down (`crate::inertia`); in
             // the air the controller's own rules take the keys' velocity.
             let [x, y] = if inertia.ground() && c.grounded { inertia.step(key, intent.walk && sprint.0 < crate::sprint::RUN_GAIT_FROM, dt) } else { key };
+            // An attack's clip carries the player (`Lunge`); the keys wait for a lunge.
+            let carried = lunge.carrying || carry != [0.0; 2];
+            lunging = carried && !(lunge.step && (intent.forward != 0.0 || intent.right != 0.0));
+            let [x, y] = if lunging { [0.0; 2] } else { [x, y] };
             // A code mod's root motion on the ground (Code Mods 0.4 `movement-control`,
             // docs/design/code-mods-0.4-animation.md §6.3) replaces the keys' speed.
             let [x, y] = root_motion.as_deref().and_then(|r| r.player).filter(|_| c.grounded).unwrap_or([x, y]);
-            // An attack's clip carries the player (`Lunge`).
             if lunge.carrying && lunge.from.is_none() {
                 lunge.from = Some(c.feet);
             }
+            let carry = if carried { lunge.after_stop(carry, player.heading, dt) } else { carry };
             [x + carry[0], y + carry[1], 0.0]
         };
         // A blow's knockback pushes the player back (`crate::combat::Knockback`), walking,
@@ -2581,7 +2619,16 @@ fn step(
             // clip, gone again with the truncate below.
             all.extend(b.player_walls.iter().copied());
             let (asked, before) = (block_go, b.pushes.len());
-            let clipped = clip(PLAYER, block_go, c.feet, c.params.radius, c.params.height, dt, &mut all, &mut b.pushes);
+            let clipped = if lunging && player_ov.iter().all(Option::is_none) {
+                let (v, stopped) = crate::blocking::clip_lunge(PLAYER, block_go, c.feet, c.params.radius, c.params.height, dt, &mut all);
+                if stopped && lunge.stopped.is_none() {
+                    lunge.stopped = Some(0.0);
+                    info!("player: lunge stopped by somebody in the way");
+                }
+                v
+            } else {
+                clip(PLAYER, block_go, c.feet, c.params.radius, c.params.height, dt, &mut all, &mut b.pushes)
+            };
             b.steps_blocked += u64::from(clipped != asked);
             b.steps_pushing[0] += u64::from(b.pushes.len() > before);
             for a in 0..2 {
@@ -3497,6 +3544,31 @@ mod tests {
         assert_eq!(player.pitch, 0.0);
         assert_eq!(*app.world().resource::<crate::script_switches::ScriptSwitches>(), switches);
     }
+    /// A script's fMouseSensitivity scales the mouse's look and nothing else: not the
+    /// gyro's turn, not a controller's stick.
+    #[test]
+    fn a_scripts_mouse_sensitivity_scales_the_mouse_look_only() {
+        let turned = |scale: f32, device, gyro: Vec2| {
+            let mut app = gyro_look_app();
+            app.world_mut().resource_mut::<Bindings>().mouse_sensitivity = 0.01;
+            app.world_mut().resource_mut::<Bindings>().device = device;
+            app.world_mut().resource_mut::<GyroLook>().radians = gyro;
+            app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(10.0, 5.0);
+            app.insert_resource(crate::script_switches::ScriptSwitches { mouse_scale: scale, ..Default::default() });
+            app.update();
+            let p = app.world().resource::<Player>();
+            Vec2::new(p.heading - 1.0, p.pitch)
+        };
+        use crate::bindings::InputDevice::{Controller, KeyboardMouse};
+        let whole = turned(1.0, KeyboardMouse, Vec2::ZERO);
+        assert!(whole.x.abs() > 0.05 && whole.y.abs() > 0.02, "{whole}");
+        assert!((turned(0.5, KeyboardMouse, Vec2::ZERO) - whole * 0.5).length() < 1e-6);
+        assert_eq!(turned(0.0, KeyboardMouse, Vec2::ZERO), Vec2::ZERO);
+        let gyro = Vec2::new(0.02, 0.01);
+        let sensor = turned(1.0, KeyboardMouse, gyro) - whole;
+        assert!((turned(0.0, KeyboardMouse, gyro) - sensor).length() < 1e-6);
+        assert_eq!(turned(0.5, Controller, Vec2::ZERO), turned(1.0, Controller, Vec2::ZERO));
+    }
     #[test]
     fn gyro_respects_modal_controller_script_and_camera_look_ownership() {
         for case in 0..5 {
@@ -3672,6 +3744,146 @@ mod tests {
             .add_message::<jump_event::JumpStarted>()
             .add_systems(Update, step);
         app
+    }
+
+    /// #11367: once stopped, a lunge has no way forward left, only its way back from its
+    /// farthest point.
+    #[test]
+    fn a_stopped_lunge_keeps_its_way_back_only() {
+        let mut l = Lunge::default();
+        let run = |l: &mut Lunge, heading: f32, ways: &[f32]| ways.iter().map(|w| {
+            let (s, c) = heading.sin_cos();
+            let v = l.after_stop([s * w * 10.0, c * w * 10.0], heading, 0.1);
+            (v[0] * s + v[1] * c) * 0.1
+        }).sum::<f32>();
+        assert!((run(&mut l, 1.0, &[50.0, -20.0]) - 30.0).abs() < 1e-3, "nobody in the way: all of it");
+        l.stopped = Some(0.0);
+        assert!(run(&mut l, 1.0, &[50.0, 50.0]).abs() < 1e-3);
+        // Back 28 and 9 forward again, as the one-handed clip ends; then past where it was.
+        assert!((run(&mut l, 1.0, &[-28.0, 9.0]) + 19.0).abs() < 1e-3);
+        assert!((run(&mut l, 1.0, &[60.0]) - 19.0).abs() < 1e-3);
+        l.begin();
+        assert!((run(&mut l, 1.0, &[50.0]) - 50.0).abs() < 1e-3, "the next attack");
+    }
+
+    /// The player on a floor at the origin, facing north: a lunge 300 units out and 20 back
+    /// with the forward key held (`lunge`), or 0.5 s of that key alone, with `person`
+    /// standing there, taken away as by a blow once the lunge is most of the way out. The
+    /// feet at the farthest and at the end, and the pushes.
+    fn go_at(person: Option<[f32; 2]>, lunge: bool) -> ([f32; 3], [f32; 3], usize) {
+        use crate::blocking::{ActorBlocks, Block};
+        let (mut phys, _) = phys_with_script_overrides();
+        phys.player_script_vel.clear();
+        phys.npcs.clear();
+        phys.space = crate::phys::cells::Space::Interior(7);
+        phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+        assert!(phys.world.add_static_box(0x900, [0.0, 0.0, -10.0], [2000.0, 2000.0, 10.0]));
+        let dt = phys.world.params.dt;
+        let mut app = step_app(PlayState::Playing, phys);
+        app.insert_resource(ActorBlocks::default());
+        let mut pushes = 0;
+        let mut frame = |app: &mut App, travel: f32| {
+            let mut l = app.world_mut().resource_mut::<Lunge>();
+            l.carrying = travel != 0.0;
+            l.owed[1] += travel;
+            // A hair over a step, so that every frame has one.
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt * 1.001));
+            app.update();
+            pushes += app.world().resource::<ActorBlocks>().pushes.len();
+            app.world().resource::<PhysState>().player.as_ref().unwrap().feet
+        };
+        for _ in 0..40 {
+            frame(&mut app, 0.0);
+        }
+        if let Some(at) = person {
+            app.world_mut().resource_mut::<ActorBlocks>().list.push(Block::character(7, [at[0], at[1], 0.0], 22.0, 128.0, true));
+        }
+        app.world_mut().resource_mut::<MoveIntent>().forward = 1.0;
+        let mut far = [0.0; 3];
+        for i in 0..30 {
+            if lunge && i == 25 {
+                app.world_mut().resource_mut::<ActorBlocks>().list.clear();
+            }
+            far = frame(&mut app, if lunge { 10.0 } else { 0.0 });
+        }
+        let mut end = far;
+        for _ in 0..10 {
+            end = frame(&mut app, if lunge { -2.0 } else { 0.0 });
+        }
+        (far, end, pushes)
+    }
+
+    /// #11367: the player's lunge ends where it touches a person, straight ahead or a
+    /// little off the line, pushes nobody, goes no further once the blow sent them away,
+    /// and keeps its way back. With room it goes all the way. A walk still pushes.
+    #[test]
+    fn a_lunge_ends_at_a_person_and_a_walk_pushes_them() {
+        let (far, end, _) = go_at(None, true);
+        assert!((far[1] - 300.0).abs() < 12.0 && (far[1] - end[1] - 20.0).abs() < 3.0, "{far:?} {end:?}");
+        let reach = fnv_phys::CharacterParams::default().radius + 22.0;
+        for aside in [0.0, 5.0, -8.0] {
+            let (far, end, pushes) = go_at(Some([aside, 150.0]), true);
+            let apart = (far[0] - aside).hypot(far[1] - 150.0);
+            assert!((apart - reach).abs() < 1.0 && far[1] < 150.0 && far[0].abs() < 1.0, "{aside}: {far:?}");
+            assert!((far[1] - end[1] - 20.0).abs() < 3.0, "{aside}: {far:?} {end:?}");
+            assert_eq!(pushes, 0, "{aside}");
+        }
+        let (_, _, pushes) = go_at(Some([5.0, 60.0]), false);
+        assert!(pushes > 0);
+    }
+
+    /// The player on a floor at the origin, facing north: a standing power attack's step 24
+    /// units out and back, with the forward key held or not, and `person` standing there
+    /// until the way back. How far north at the farthest and at the end.
+    fn step_at(person: Option<f32>, key: bool) -> (f32, f32) {
+        use crate::blocking::{ActorBlocks, Block};
+        let (mut phys, _) = phys_with_script_overrides();
+        phys.player_script_vel.clear();
+        phys.npcs.clear();
+        phys.space = crate::phys::cells::Space::Interior(7);
+        phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+        assert!(phys.world.add_static_box(0x900, [0.0, 0.0, -10.0], [2000.0, 2000.0, 10.0]));
+        let dt = phys.world.params.dt;
+        let mut app = step_app(PlayState::Playing, phys);
+        app.insert_resource(ActorBlocks::default());
+        let frame = |app: &mut App, travel: f32| {
+            let mut l = app.world_mut().resource_mut::<Lunge>();
+            (l.carrying, l.step) = (travel != 0.0, travel != 0.0);
+            l.owed[1] += travel;
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt * 1.001));
+            app.update();
+            assert!(app.world().resource::<ActorBlocks>().pushes.is_empty() || key, "a step pushes nobody");
+            app.world().resource::<PhysState>().player.as_ref().unwrap().feet[1]
+        };
+        for _ in 0..40 {
+            frame(&mut app, 0.0);
+        }
+        if let Some(y) = person {
+            app.world_mut().resource_mut::<ActorBlocks>().list.push(Block::character(7, [0.0, y, 0.0], 22.0, 128.0, true));
+        }
+        if key {
+            app.world_mut().resource_mut::<MoveIntent>().forward = 1.0;
+        }
+        let far = (0..8).map(|_| frame(&mut app, 3.0)).fold(0.0, f32::max);
+        app.world_mut().resource_mut::<ActorBlocks>().list.clear();
+        let end = (0..12).map(|_| frame(&mut app, -2.0)).last().unwrap();
+        (far, end)
+    }
+
+    /// #11367: the standing power attack's step goes out and back, ends at somebody close
+    /// by and keeps its way back (the original's player ended 4 to 11 units behind where
+    /// they began, 62 from a settler), and does not hold a walking player.
+    #[test]
+    fn a_standing_power_attack_steps_out_and_back() {
+        let (far, end) = step_at(None, false);
+        assert!((far - 24.0).abs() < 1.0 && end.abs() < 1.0, "{far} {end}");
+        let (far, end) = step_at(Some(100.0), false);
+        assert!((far - 24.0).abs() < 1.0 && end.abs() < 1.0, "100 away: {far} {end}");
+        let touch = 62.0 - 22.0 - fnv_phys::CharacterParams::default().radius;
+        let (far, end) = step_at(Some(62.0), false);
+        assert!((far - touch).abs() < 1.0 && (end - (touch - 24.0)).abs() < 1.5, "62 away: {far} {end}");
+        let (_, end) = step_at(None, true);
+        assert!(end > 20.0, "the forward key still walks: {end}");
     }
 
     /// #8370: while the player waits for the cell underfoot nothing steps, so a pending

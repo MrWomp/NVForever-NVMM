@@ -278,10 +278,13 @@ numeric encoding.
 - A choice that does not apply is not drawn [hypothesis: on the screenshot all six are
   drawn at a fresh hand of 2 and 4 — a split pair — so dimmed ones cannot be ruled out].
 - Bet steps: 1 under 10, 5 under 50, 25 above [design].
-- The first time the menu opens the help message `HelpBlackjack` (0x00172094, "Message
-  Box, Auto Display") comes up over it, as lockpicking's [observed: the flags; hypothesis:
-  shown once per game]. Its box is made lower to end above the information box, as the
-  slots' (slots.md §5); the buttons are not drawn while it is up [design].
+- No help comes up over the menu, the first time it opens either, though the data has `HelpBlackjack`
+  (0x00172094, Message Box, Auto Display) [observed: 1.4.0.525 with its add-ons, 2027-01-01, the
+  Atomic Wrangler: opened twice in each of three starts, one of them a new game, and left
+  alone for 12 to 30 s; the help box's menu, code 1059, never became active and its tiles did
+  not exist, while the first lockpicking a minute earlier in the new game did bring up its
+  own] (#11272). The flags alone do not show a message. Not covered: other casinos, a
+  controller, the table opened by the player's own key instead of a script.
 - Esc leaves while betting [design]; in a round it does nothing.
 
 ## 6. The table on the screen

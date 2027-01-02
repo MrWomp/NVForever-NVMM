@@ -8,8 +8,14 @@ volumes a stand-in sets off in the host's world.
 Before, a stand-in set off only the triggers that ask the player's perks
 ([coop-perk-triggers](../design/coop-perk-triggers.md)). What any other trigger brings in,
 opens or starts for the player's step waited for the host's own player, so a place a guest
-reached first was half set up. The cell's OnLoad blocks were never the problem: they run
-when the host loads the cells around the guest (`Game::set_coop_cells`).
+reached first was half set up.
+
+The cells' OnLoad blocks do not wait: they run when the host loads the cells around the guest
+(`coop_areas` in `engine/nvforever/src/coop/areas.rs`, `Runtime::load_coop_cells`), in
+the played world [design]. Between script runs the game holds a stand-in world. Until #11360
+the cells were loaded in that one: the blocks ran and kept their variables, but what they
+placed, unlocked, enabled or moved was lost, and so were the resets of the cells and the
+levels given to their encounter zones. "The player" in such a block is the host's player.
 
 ## Who sets off a trigger volume [design]
 

@@ -29,6 +29,7 @@ pub mod leveled;
 pub mod race_merge;
 pub mod refs;
 pub mod sample;
+pub mod session_edits;
 pub mod settings;
 pub mod world;
 pub mod zones;

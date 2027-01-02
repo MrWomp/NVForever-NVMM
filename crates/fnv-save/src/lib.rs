@@ -881,6 +881,8 @@ where
 
 pub const MAX_CODEMOD_SAVED_VEHICLES: usize = 128;
 pub const MAX_CODEMOD_TRUNK_ITEMS: usize = 256;
+/// A vehicle's seats at most (`fnv_codemod::phase2d::MAX_VEHICLE_SEATS`).
+pub const MAX_CODEMOD_SAVED_SEATS: usize = 8;
 
 fn de_saved_vehicles<'de, D>(d: D) -> Result<Vec<SavedCodemodVehicle>, D::Error>
 where
@@ -894,6 +896,13 @@ where
     D: serde::Deserializer<'de>,
 {
     de_bounded_vec(d, MAX_CODEMOD_TRUNK_ITEMS, "trunk_items")
+}
+
+fn de_vehicle_seats<'de, D>(d: D) -> Result<Vec<SavedVehicleSeat>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_SAVED_SEATS, "seats")
 }
 
 fn de_trunk_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
@@ -936,6 +945,15 @@ pub struct SavedVehicleTrunkItem {
     pub count: u32,
 }
 
+/// An NPC in a vehicle's seat. The player's seat is not saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVehicleSeat {
+    /// Index into the vehicle's seats.
+    pub seat: u32,
+    #[serde(deserialize_with = "de_nonzero_u32")]
+    pub actor: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
     #[serde(deserialize_with = "de_mod_id")]
@@ -948,6 +966,20 @@ pub struct SavedCodemodVehicle {
     pub rot: [f32; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
     pub trunk_items: Vec<SavedVehicleTrunkItem>,
+    /// The NPCs in its seats (left out by saves from before #11266).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_vehicle_seats")]
+    pub seats: Vec<SavedVehicleSeat>,
+    /// Where it stands (left out by saves from before #11266: where the player is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<SavedVehiclePlace>,
+}
+
+/// The place a vehicle stands in, by FormIDs: an interior, or the worldspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVehiclePlace {
+    pub world: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior: Option<u32>,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -2570,6 +2602,20 @@ mod tests {
         let parsed: CodemodVehiclesSection = serde_json::from_value(ok).expect("valid vehicles section");
         assert_eq!(parsed.vehicles.len(), 1);
         assert_eq!(parsed.vehicles[0].trunk_items[0].count, 42);
+        // A save from before the seats were kept has none; too many, or nobody, is refused.
+        assert!(parsed.vehicles[0].seats.is_empty() && parsed.vehicles[0].place.is_none());
+        let seats = |seats: Vec<(usize, u32)>| {
+            let seats: Vec<_> = seats.iter().map(|(seat, actor)| serde_json::json!({ "seat": seat, "actor": actor })).collect();
+            serde_json::from_value::<SavedCodemodVehicle>(serde_json::json!({
+                "mod_id": "m", "vehicle_key": "v", "pos": [0.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "seats": seats
+            }))
+        };
+        let inside = SavedCodemodVehicle { place: Some(SavedVehiclePlace { world: 0xDA726, interior: Some(0x900) }), ..parsed.vehicles[0].clone() };
+        let back: SavedCodemodVehicle = serde_json::from_value(serde_json::to_value(&inside).unwrap()).unwrap();
+        assert_eq!(back, inside);
+        assert_eq!(seats(vec![(1, 0x801)]).unwrap().seats, [SavedVehicleSeat { seat: 1, actor: 0x801 }]);
+        assert!(seats(vec![(0, 0)]).is_err());
+        assert!(seats((0..=MAX_CODEMOD_SAVED_SEATS).map(|i| (i, 0x801)).collect()).is_err());
 
         let zero_item = serde_json::json!({
             "version": 1,
@@ -2664,6 +2710,8 @@ mod tests {
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                seats: vec![],
+                place: None,
             }],
         };
         let mut valid_codemods = BTreeMap::new();

@@ -951,6 +951,9 @@ impl<'a> Game<'a> {
         // A talking activator speaks for its talking actor, else for itself
         // (`crate::talking_activators`): the activator must be there, the actor alive.
         let (actor, through) = self.talker(actor);
+        if self.party_device_busy(actor) {
+            return Err(format!("a conversation with {} is running", data.name(actor)));
+        }
         let place = through.unwrap_or(actor);
         if !self.present(place) || self.extra.get(&actor).is_some_and(|e| e.dead) {
             return Err(format!("{} is not there to talk to", data.name(actor)));
@@ -1035,6 +1038,9 @@ impl<'a> Game<'a> {
         // still gets nothing, as before.
         if info.is_none() && (forced || through.is_some_and(|t| self.extra.get(&t).is_some_and(|e| e.dead_voice))) {
             if let Some((dead, t)) = through.and_then(|t| self.dead_talking_actor(t).map(|d| (d, t))) {
+                if self.party_device_busy(dead) {
+                    return Err(format!("a conversation with {} is running", data.name(dead)));
+                }
                 self.talking_through = Some((dead, t));
                 info = self.select_line(dead, listener, topic);
                 self.talking_through = None;
@@ -1114,6 +1120,7 @@ impl<'a> Game<'a> {
         self.emit(EventKind::LineStarted { speaker: actor, target: Some(FormId::PLAYER_REF), topic, info, seconds });
         self.cover_info(info);
         self.last_line_said = Some(info);
+        self.note_line_speaker(actor, info);
         let mut first_line = false;
         if let Some(c) = self.dialogue.as_mut() {
             c.line = Some(Line { topic, info, response: skip, remaining: first });
@@ -1147,7 +1154,10 @@ impl<'a> Game<'a> {
     /// One response beginning in a conversation or as world speech. Remote world
     /// speech keeps its idles but does not dispatch local script events.
     pub(crate) fn start_spoken_response(&mut self, speaker: FormId, listener: Option<FormId>, topic: Option<FormId>, info: FormId, response: usize) {
-        self.ask_response_idles(speaker, listener, info, response);
+        // The line of somebody else the conversation shows speaking: the idle is that one's.
+        let in_talk = self.dialogue.as_ref().is_some_and(|c| c.actor == speaker && c.line.as_ref().is_some_and(|l| l.info == info));
+        let idler = self.shown_speaker().filter(|_| in_talk).unwrap_or(speaker);
+        self.ask_response_idles(idler, listener, info, response);
         let Some(topic) = topic.filter(|_| self.handled("itr:ondialoguetext")) else { return };
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
@@ -1647,6 +1657,11 @@ impl<'a> Game<'a> {
     /// (headless runs without the AI, a speaker already near).
     pub fn walk_up_greet(&mut self, speaker: FormId, topic: Option<FormId>) -> bool {
         if self.cfg.package_interval.is_none() || self.dialogue.is_some() {
+            return false;
+        }
+        // [design, #9950] The guest used this activator within reach. It cannot walk
+        // to the host, and the talk must open inside the guest's turn.
+        if self.party.acting.is_some_and(|guest| self.party_shows(guest, speaker)) {
             return false;
         }
         let far = self.walk_up_far(speaker);

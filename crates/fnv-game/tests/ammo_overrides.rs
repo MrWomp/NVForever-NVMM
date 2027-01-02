@@ -388,6 +388,97 @@ SetFunctionValue s"#,
     );
 }
 
+/// #11202: the edits go to the process a load during play starts, where GetGameRestarted is
+/// true again: a field that was handed over keeps its value through a run that asks it, any
+/// other takes what the run sets, and a later run sets both.
+#[test]
+fn edits_go_to_the_new_process_and_a_restart_block_does_not_repeat_them() {
+    const SETUP: &str = "if GetGameRestarted\nSetAmmoTraitNumeric OwnedAmmoA 0 (3 * (GetAmmoTraitNumeric OwnedAmmoA 0))\nSetAmmoTraitNumeric OwnedAmmoA 3 21\nendif";
+    let f = fixture();
+    let mut old = game(&f);
+    q(&mut old, "if GetGameRestarted\nSetAmmoTraitNumeric OwnedAmmoA 0 3.5\nAddAmmoEffect OwnedAmmoA OwnedAmefCond\nendif");
+    let bytes = serde_json::to_vec(&old.edits_for_new_process(&old.world)).unwrap();
+    let edits: fnv_game::form_edits::FormEdits = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(edits, old.edits_for_new_process(&old.world));
+
+    let id = FormId(AMMO_A);
+    let mut new = game(&f);
+    assert_ne!(new.ammo_traits(id).unwrap().speed, 3.5, "a fresh start has the record's");
+    new.carry_form_edits(edits);
+    assert_eq!(new.ammo_traits(id).unwrap().speed, 3.5);
+    assert_eq!(new.form_edits(), old.form_edits());
+    q(&mut new, SETUP);
+    assert_eq!(new.ammo_traits(id).unwrap().speed, 3.5, "not multiplied again");
+    assert_eq!(new.ammo_traits(id).unwrap().clip_rounds, 21, "a field that was not handed over");
+    q(&mut new, "SetAmmoTraitNumeric OwnedAmmoA 0 9");
+    assert_eq!(new.ammo_traits(id).unwrap().speed, 9.0, "an ordinary run sets it");
+
+    // Without edits handed over the block does its work.
+    let mut plain = game(&f);
+    let speed = plain.ammo_traits(id).unwrap().speed;
+    q(&mut plain, SETUP);
+    assert_eq!(plain.ammo_traits(id).unwrap().speed, 3.0 * speed);
+}
+
+/// #11202: a mod that multiplies a value under GetGameRestarted, over two loads during play.
+/// In the original the block runs once, as the game is launched, and the value stays over
+/// both loads; here each load starts a process in which the block runs again.
+#[test]
+fn a_value_multiplied_under_getgamerestarted_does_not_grow_over_two_loads() {
+    const MOD: &str = "if GetGameRestarted\nSetAmmoTraitNumeric OwnedAmmoA 0 (3 * (GetAmmoTraitNumeric OwnedAmmoA 0))\nendif";
+    let f = fixture();
+    let id = FormId(AMMO_A);
+    let mut g = game(&f);
+    let launched = 3.0 * g.ammo_traits(id).unwrap().speed;
+    q(&mut g, MOD);
+    assert_eq!(g.ammo_traits(id).unwrap().speed, launched);
+    for load in 1..=2 {
+        let bytes = serde_json::to_vec(&g.edits_for_new_process(&g.world)).unwrap();
+        g = game(&f);
+        g.carry_form_edits(serde_json::from_slice(&bytes).unwrap());
+        q(&mut g, MOD);
+        assert_eq!(g.ammo_traits(id).unwrap().speed, launched, "load {load}");
+        q(&mut g, MOD);
+        assert_eq!(g.ammo_traits(id).unwrap().speed, launched, "the block runs once in a process");
+    }
+}
+
+/// A process a load started, with the edits of the one before it: the speed at 3.5.
+fn after_a_load(f: &Fixture) -> Game<'_> {
+    let mut old = game(f);
+    q(&mut old, "if GetGameRestarted\nSetAmmoTraitNumeric OwnedAmmoA 0 3.5\nendif");
+    let mut new = game(f);
+    new.carry_form_edits(old.edits_for_new_process(&old.world));
+    new
+}
+
+/// #11202: in the process a load starts, GetGameRestarted and GetGameLoaded come true in
+/// one run. What a mod sets for the loaded save under GetGameLoaded stays, as in the
+/// original, where only GetGameLoaded is true then; what it multiplies under
+/// GetGameRestarted does not.
+#[test]
+fn what_a_mod_sets_under_getgameloaded_stays_in_the_new_process() {
+    const TRIPLE: &str = "SetAmmoTraitNumeric OwnedAmmoA 0 (3 * (GetAmmoTraitNumeric OwnedAmmoA 0))";
+    const SET: &str = "SetAmmoTraitNumeric OwnedAmmoA 0 7";
+    let f = fixture();
+    let speed = |g: &Game| g.ammo_traits(FormId(AMMO_A)).unwrap().speed;
+    for (body, want) in [
+        (format!("if GetGameRestarted\n{TRIPLE}\nendif\nif GetGameLoaded\n{SET}\nendif"), 7.0),
+        (format!("if GetGameLoaded\n{SET}\nendif\nif GetGameRestarted\n{TRIPLE}\nendif"), 7.0),
+        (format!("if GetGameRestarted || GetGameLoaded\n{SET}\nendif"), 7.0),
+        (format!("if GetGameLoaded || GetGameRestarted\n{SET}\nendif"), 7.0),
+        // The load block adds to the value the run before left, not to a tripled one.
+        (format!("if GetGameRestarted\n{TRIPLE}\nendif\nif GetGameLoaded\nSetAmmoTraitNumeric OwnedAmmoA 0 (1 + (GetAmmoTraitNumeric OwnedAmmoA 0))\nendif"), 4.5),
+        // A load block that leaves the field alone.
+        (format!("if GetGameRestarted\n{TRIPLE}\nendif\nif GetGameLoaded\nSetAmmoTraitNumeric OwnedAmmoA 3 21\nendif"), 3.5),
+    ] {
+        let mut g = after_a_load(&f);
+        q(&mut g, &body);
+        q(&mut g, &body);
+        assert_eq!(speed(&g), want, "{body}");
+    }
+}
+
 #[test]
 fn ammo_field_name_survives_load() {
     let f = fixture();

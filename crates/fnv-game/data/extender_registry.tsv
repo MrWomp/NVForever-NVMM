@@ -35,8 +35,8 @@ addperkentry	nvse_unlisted2	stub	Shared fallback returns 0 without reading argum
 addprimitive	nvse_jip14	partial	Box/sphere on an activator becomes a trigger volume. A CollisionMarker shape is stored but no collider is built for it.
 addraceeye	nvse_itr1	partial	Adds a playable eyes form to the race list (generic list 1) that GetRaceEyes reads. The character creator uses the loaded race records and does not see the change.
 addrecipecondition	nvse_jip12	partial	Adds an AND condition on the player for the session, read by the crafting list. Only the first parameter is typed and only an integral parameter is kept, and the comparison reading is a hypothesis.
-addrecipeinputform	nvse_lutana	partial	Adds the ingredient entry for the session so Lutana getters see it, but the crafting menu reads the record and ignores the change.
-addrecipeoutputform	nvse_lutana	partial	Adds the output entry for the session so Lutana getters see it, but the crafting menu reads the record and ignores the change.
+addrecipeinputform	nvse_lutana	implemented	Adds an ingredient entry first, also for an item already listed (the menu then takes both counts). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+addrecipeoutputform	nvse_lutana	implemented	Adds an output entry first, also for an item already listed. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 addrefmapmarker	nvse_jip10	partial	Stores the reference in the script map marker set that RefHasMapMarker reads. The Pip-Boy map does not draw these markers yet. Markers are cleared on load.
 addregionweather	nvse_jg4	partial	Inserts a WTHR entry first once with unclamped chance over 100, tested. Negative chance i32 readback is hypothesis and sky and lighting ignore the session list.
 addscriptvariable	nvse_jip10	implemented	Adds the named variable to the reference or quest script. GetVariable and SetVariable reach it and the added names are saved with the game. Returns 0 for a name the script declares.
@@ -312,7 +312,7 @@ clamp	nvse_jip	implemented	Applies the lower bound first, then the upper bound, 
 clamptoground	nvse_jippp	implemented	Queues a ClampToGround request drained each tick by nvf-play script::apply_clamps (PhysState::clamp_ground); base forms raise NoReference as observed. Tested in small_libs and nvf-play phys tests.
 clear	script	stub	Returns 0 without clearing anything when called from a script. Only typing clear, cls or clr at the console empties the scrollback.
 clearactivequest	nvse_jip10	implemented	Clears the active quest. GetActiveObjectives then returns no array.
-clearallhotkeys	nvse_lu2	partial	Clears all eight script hotkey slots and their health/mod data, but the live player hotkey wheel uses separate engine bindings and is unchanged.
+clearallhotkeys	nvse_lu2	implemented	Clears the player's hotkeys, the items they would take back and their units. Key 2 is only cleared for scripts while it is Ammo Swap.
 cleararmoralttexture	nvse_jg5	partial	Removes session armor alt texture on models 1-4 by 3D index (all for -1) and reads back via getters including TempCloneForm isolation, tested. Drawn models still read plugin textures.
 clearbit	script	implemented	Clears a selected bit in a 32-bit integer.
 clearcinematictextqueue	nvse_showoff4	review	Increments quest_updates_killed so quest_messages drops waiting quest lines. Whether the currently shown on-screen line also clears is [hypothesis].
@@ -322,7 +322,7 @@ cleardialoguetopicoverrides	nvse_itr2	implemented	Removes the hidden and order r
 cleareyemesh	nvse_itr1	partial	Removes the stored eye mesh pair for an EYES form; appearance::sync_eye_meshes syncs to ActorWorld and fnv_actor::resolve restores race default eye meshes on the actor's next Update3D; live visual eye-mesh reload parity remains [design]/[hypothesis].
 clearfalldamagemult	nvse_itr1	implemented	Clears the named actor override, or every override plus the global multiplier with no actor. The fall damage path reads the remaining multiplier.
 clearfilecacheshowoff	mod_files	partial	Evicts matching INI (toClearType 0, Data\Config\ INI base) or JSON (toClearType 1, game root folder) ShowOff cache entries by exact canonical key [documented: GECK wiki ClearFileCacheShowOff; observed 2026-12-29]; other types return 0 (unprobed path-normalization edge cases remain partial).
-clearhotkey	nvse_other	partial	Clears a script hotkey without changing the live hotkey wheel.
+clearhotkey	nvse_other	implemented	Clears one of the player's hotkeys, and the item it would take back once carried again.
 clearjipsaveddata	nvse_jip10	partial	Variable and link cleanup spans all owners. Only aux variables and RefMaps have scoped filtering.
 clearmedialocationcontrolleroverride	nvse_unlisted2	stub	Always returns 1 without reading arguments or changing state.
 clearmessagequeue	nvse_hud	implemented	Zeroes the queued corner message count and note notices and latches a clear request with an event watermark so the engine queue removes shown and waiting messages while same frame messages queued after the call still show.
@@ -820,7 +820,7 @@ getbaseequippedweight	nvse_showoff3	partial	Sums base weights of equipped items 
 getbasefactionrank	nvse_jip8	implemented	Returns the base actor's faction rank from its factions source (template when Use Factions), including session and saved rank overrides, else -1.
 getbasefactions	nvse_actor	implemented	Returns the base (or Traits-template source) faction forms reversed from record order, as observed for GetBaseFactions in factions.md, tested for size in factions tests.
 getbaseform	nvse_misc	implemented	Returns the base form of the calling reference, including temporary inventory references.
-getbasehealth	call	implemented	Reads the item's base health including overrides, independent of current condition.
+getbasehealth	call	implemented	Reads the base health of an item's, NPC's or creature's form including overrides, independent of current condition.
 getbaseitems	nvse_gaps	implemented	Returns a list array holding one element per entry in the base form's item list, each element being that entry's item form.
 getbasekarma	nvse_jip2	implemented	Returns the ACBS karma of the named or calling actor base, including SetBaseKarma session changes, else 0.
 getbasenthfaction	call	partial	Returns the nth base faction in reverse record order from the authored or template sourced faction list. It does not reflect SetBaseFactionRank or saved SetFactionRank changes that add or remove a base faction.
@@ -1176,7 +1176,7 @@ getheadinganglealt	nvse_sup1	implemented	Returns the heading angle from the poin
 getheadinganglebetweenpoints	nvse_sup1	implemented	Returns the signed heading angle difference to the target point, wrapped by one turn as GetHeadingAngle does.
 getheadinganglex	nvse_items	implemented	Returns vertical pitch in degrees as minus atan2 of height difference over horizontal distance, independent of the caller X angle, covered by a unit test and exact-coordinate probes with self target 0.
 getheadparts	nvse_items	partial	Returns the NPC PNAM head parts in reverse record order, or a session generic list, for authored NPC forms as probed for Doc Mitchell, but the record lookup does not unclone TempCloneForm NPCs so their parts come back empty.
-gethealth	script	implemented	Reads the item's base health including overrides, independent of current condition.
+gethealth	script	implemented	Reads the base health of an item's, NPC's or creature's form including overrides, independent of current condition.
 gethigherpriorityeventhandlers	nvse_handler_lists	partial	Returns the priority Map of other handlers at higher or equal priority or ar_Null when the handler is not at the start priority and the scripts and plugins to ignore arguments are ignored.
 gethit3ddata	script	implemented	Returns the last hit's 3D data array by data type (0 position, 1 direction, 2 both). Invalid types and no hit give ar_Null.
 gethitattacker	script	implemented	Returns the attacker from the actor's hit information or a null form when unavailable.
@@ -1189,8 +1189,8 @@ gethitlocationlingering	nvse_showoff5	implemented	last hit location. -1 when nev
 gethitnode	nvse_unlisted	partial	Returns the BPNN body-part node of the last hit location, but only for creatures with BPTD data, so NPC actors read NULL even after a hit. The hit case is [hypothesis] and untested, only the no-hit NULL is tested.
 gethitprojectile	script	implemented	Returns the projectile or explosion reference recorded for the hit.
 gethitweapon	script	implemented	Returns the weapon reference or form recorded for the hit.
-gethotkeyitem	nvse_other	partial	Reads the script hotkey table. Live player hotkey assignments are not synchronized to it.
-gethotkeyitemref	nvse_jip9	partial	Returns an inventory reference for the key from the script hotkey table when the item is still carried. Live engine hotkey slots are not synced to that table.
+gethotkeyitem	nvse_other	implemented	Reads the item on one of the player's hotkeys, kept in step with the live slots before and after each frame's scripts.
+gethotkeyitemref	nvse_jip9	implemented	Returns an inventory reference for the item on one of the player's hotkeys when it is still carried.
 gethotkeyslot	nvse_jg6	implemented	Returns the 1-8 hotkey slot holding the inventory reference's base item, or 0 when none.
 gethudshudderpower	nvse_hud	stub	Returns 0 regardless of HUD movement.
 gethudvisibilityflags	nvse_sup6	implemented	Returns the shared HUD visibility mask (the same flags as GetHUDVisibilityOverride).
@@ -2034,7 +2034,7 @@ initminimap	nvse_unlisted2	stub	Shared fallback returns 0 without reading argume
 initrockitlauncher	nvse_unlisted2	stub	Shared fallback returns 0 without reading arguments or changing state.
 injectuicomponent	ui_functions	implemented	Injects the given XML text into the tile named by the path and returns 1 on success or 0 when no such tile exists.
 injectuixml	ui_functions	implemented	Loads an XML fragment into the requested UI tile when the file and target exist.
-insertnode	nif_blocks	partial	Inserts a named node, but removal clears the runtime registration without detaching the live node.
+insertnode	nif_blocks	implemented	Inserts a named node under or above a target in the drawn models and those drawn later. Mode 2 removes it at once, mode 0 from the next 3D built.
 inttobin	script	implemented	Formats the value as binary zero-padded to the width argument (capped at 512), with a 0b prefix when the third argument is set. Negatives read as unsigned 32-bit.
 inttohex	script	implemented	Alias of NumToHex: formats the value as upper-case hex zero-padded to the width (default 8, at most 8), with a 0x prefix when the third argument is set.
 isactoralt	nvse_showoff2	implemented	1 when the argument or calling reference's base is an NPC_ or CREA base, else 0.
@@ -2569,8 +2569,8 @@ removeobjectivetarget	nvse_jip10	implemented	Removes the target from a displayed
 removepackageat	nvse_other	implemented	Removes the indexed package (negative: last) from the session list and returns the package now at that index, or 0 (probed at index 0).
 removeprimitive	nvse_jg6	partial	Marks the reference's primitive removed for the session so GetPrimitiveType reads 0, returning 1 once. Triggers and collision keep the primitive, and type 3 primitives are never recorded.
 removeraceeye	nvse_itr1	partial	Removes the eyes form from the race generic list that GetRaceEyes reads, but character creation still lists the eyes from the loaded race record so the menu is unchanged.
-removerecipeinputform	nvse_lutana	partial	Removes the first matching entry from the session recipe input copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
-removerecipeoutputform	nvse_lutana	partial	Removes the first matching entry from the session recipe output copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
+removerecipeinputform	nvse_lutana	implemented	Removes the first matching ingredient entry. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+removerecipeoutputform	nvse_lutana	implemented	Removes the first matching output entry. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 removerefmapmarker	nvse_jip10	implemented	Removes the reference from the script map marker set that RefHasMapMarker reads.
 removeregionweather	nvse_jg4	partial	Removes the weather entry from the session list, tested. Sky weather selection and lighting read load-order RDWT and ignore the change.
 removescopemodelpath	nvse_jg10	implemented	Clears a scoped weapon's scope model path and returns 1 (even on repeat). Unscoped weapons and non-weapons return 0.
@@ -2581,15 +2581,15 @@ removeterminalmenuitem	nvse_jg9	implemented	Removes the item at the given index 
 removetilescript	nvse_small	implemented	Drops the UDF registered for the trait path (case-insensitive), exercised by smoke tile-script fixtures
 renamenifblock	nif_blocks	implemented	Renames the named node in the scene tree, marks the old name taken out and queues a Rename edit the engine mirror applies as the entity name, returning 1 only when present, tested.
 replaceitemininventory	nvse_pp	review	On an inventory ref, replaces matching item entries with newBase keeping equipped, or full Extra with copy, up to count. The copy and count argument meanings remain [hypothesis] and untested.
-replacerecipeinputform	nvse_lutana	partial	Replaces the item of the first matching entry in the session recipe input copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
-replacerecipeoutputform	nvse_lutana	partial	Replaces the item of the first matching entry in the session recipe output copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
+replacerecipeinputform	nvse_lutana	implemented	Replaces the item of the first matching ingredient entry and keeps its count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+replacerecipeoutputform	nvse_lutana	implemented	Replaces the item of the first matching output entry and keeps its count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 resetallvariables	nvse_items	implemented	Clears every script variable of the calling reference or quest instance, probed by setting a quest variable to 7, resetting it to 0 and reading 0 again the next frame.
 resetclouds	nvse_unlisted2	partial	Requests a sky layer refresh and preserves weather overrides. Original rendering details are unknown.
 resetfalltime	nvse_jip11	implemented	Queues the actor so the engine measures the fall again from the actor's current position.
 resetinterioralt	nvse_showoff4	implemented	Marks interior CELL in expired_cells_full for full reset on next load reviving respawning dead [documented]; exterior CELL refusal (0) and interior CELL acceptance (1) observed in rg26_06_showoff_reset_fade_vats.
 restoreactorvaluealt	nvse_jg6	implemented	Restores the coded actor value via the watched vanilla RestoreAV handler. Out-of-range codes are rejected without change.
 restoreavalt	nvse_jg6	implemented	Alias of RestoreActorValueAlt: restores the coded actor value via the watched vanilla RestoreAV handler. Out-of-range codes are rejected without change.
-restorehotkeys	nvse_lu2	partial	Restores the eight script hotkey slots from a SaveHotkeys array of item, health and mods entries, but the live player hotkey wheel uses separate engine bindings and is unchanged.
+restorehotkeys	nvse_lu2	implemented	Puts a SaveHotkeys array of item, health and mods entries back on the player's hotkeys. An item no hotkey can hold is left out.
 resurrectactorex	nvse_itr2	review	Resurrects actor in place with bit 0 resetting base inventory (and re-rolling NPC weapon mods). Skipping an animated stand-up remains [hypothesis].
 resurrectall	nvse_itr2	implemented	Resurrects dead actors in the loaded cells around the player and returns how many. Tested
 rewardkarmaalt	nvse_jg6	implemented	Changes karma by the given value without the corner-message note.
@@ -2608,7 +2608,7 @@ runscriptsnippet	nvse_gaps	partial	Runs the formatted snippet on the player at o
 sandbox	nvse_small	intentional	Catalogue includes the GECK wiki sandbox test page, which is not a script function. Returns 0 by design.
 savecachedini	mod_files	review	Alias of SaveCachedIniFile sharing the same handler: writes sorted cached keys to Data\Config (or Data-bounded relative path via ini_data_path) in NVForever's layer and returns 1, or 0 if uncached. NVF exit-script test verifies flushed value on disk only; uncached 0, comment/order/casing format, and original parity remain unprobed.
 savecachedinifile	mod_files	review	Writes sorted cached keys into the Data\Config file in NVForever's layer and returns 1 (0 if uncached or write fails); existing keys keep casing in place while new sections/keys are written lower-case via ini_set. NVF test checks cached write/readback only; uncached 0, comments/order/casing preservation, and original parity are unprobed.
-savehotkeys	nvse_lu2	partial	Returns eight script hotkey entries without reading live player bindings.
+savehotkeys	nvse_lu2	implemented	Returns the player's eight hotkeys as item, health and mods entries (health -1 for any unit).
 sayto_getquest	nvse_unlisted2	stub	Always returns a null reference. No SayTo context is read.
 sayto_getspeakingactor	nvse_unlisted2	stub	Always returns a null reference. No SayTo context is read.
 sayto_gettopic	nvse_showoff4	review	Returns topic of the first running say_to speech line for the calling actor, else 0 (silent baseline 0 observed in rg26_06b_showoff_sayto_status_clear); queued and multiple-line selection remains unprobed.
@@ -2700,7 +2700,7 @@ setbaseeffectflag	nvse_jip8	implemented	Sets any of the MGEF DATA flag bits 0-31
 setbaseeffectscript	nvse_jip8	implemented	Sets a script-type MGEF's associated script (SCPT only) for the session, read through magic_effect_def when the effect applies.
 setbasefactionrank	nvse_jip11	review	Updates the faction template for the session and immediately affects placed actors. Original probes and tests agree on live changes. Verify persistence after saving and reloading.
 setbaseform	nvse_lu3	partial	Changes the calling reference's base form for the session (not the player), but the drawn reference is not rebuilt with the new base.
-setbaseitemvalue	call	partial	Takes the form then the value and stores DATA value for this session with no record type check. GetItemValue and ammo traits read it, but menu and barter prices use the authored value.
+setbaseitemvalue	call	partial	Takes the form then the value and stores DATA value for this session with no record type check. GetItemValue, ammo traits and the menus' prices read it; an ingestible keeps its value in ENIT.
 setbasekarma	nvse_jip2	partial	Changes GetBaseKarma readback, but actor values and crime calculations still use the original karma.
 setbipediconpathalt	nvse_jg5	partial	Sets ICON or ICO2 override read by GetBipedIconPath, tested. Inventory icon rendering reads plugin fields not override, and 0 return for non-ARMO is hypothesis
 setbipediconpathex	script	partial	Formats the path from its values, then sets the session ICON or ICO2 path by biped code (0 and 2 male, 1 and 3 female) read by GetBipedIconPath. Inventory icon rendering still uses the authored ICON.
@@ -2906,10 +2906,10 @@ sethairlength	call	partial	Stores the hair length for this session with no NPC r
 sethandgrip	script	implemented	Alias of SetWeaponHandGrip. Sets the grip for this session: 0 the default, 1 to 6 HandGrip1 to 6 as the getter answers, or the record code. The first person grip follows it.
 sethardcorestageeffect	nvse_jip11	review	Known need stage only, SPEL only (explicit 0 and non-SPEL are no-ops, omitted effect clears; observed w6d2_30 and tested via getter). Applied by needs.rs only on stage transition; that timing, missing needs.rs test coverage, and save persistence remain hypotheses.
 sethardcorestagethreshold	nvse_jip2	implemented	Updates a known hardcore stage threshold and immediately reevaluates the corresponding need.
-sethealth	script	implemented	Updates the object's base health used for condition and item value calculations.
-sethotkey	nvse_lu2	partial	Assigns a carried item in the script hotkey table. The live player hotkey wheel uses separate bindings.
-sethotkeyitem	nvse_other	partial	Stores a carried item in the script hotkey table for slots 1-8. The player's live hotkey wheel slots are separate and unchanged.
-sethotkeyitemref	nvse_jip9	partial	Sets key 1 or 3 to 8 in the script hotkey table from a player inventory reference and returns 1. Engine hotkey slots do not follow that table.
+sethealth	script	implemented	Updates the form's base health: an item's for condition and value, an NPC's or creature's for its maximum health. Not saved.
+sethotkey	nvse_lu2	implemented	Puts a carried item on one of the player's hotkeys, for its unit of the given health and mods. Key 2 is kept for scripts only while it is Ammo Swap.
+sethotkeyitem	nvse_other	implemented	Puts a carried item on one of the player's hotkeys, for the unit in use or else the first. Key 2 is kept for scripts only while it is Ammo Swap.
+sethotkeyitemref	nvse_jip9	implemented	Puts a player inventory reference's item on hotkey 1 or 3 to 8 and returns 1.
 sethudshudderpower	nvse_jg7	partial	Queues a HudShudder request with the power value. No engine caller drains take_jg7_requests.
 sethudvisibilityflags	nvse_sup6	implemented	Writes the shared HUD visibility mask (the same flags as SetHUDVisibilityOverride), with values cast to u32 so -1 sets all bits.
 sethudvisibilityoverride	nvse_hud	partial	Stores the mask as u32 (so -1 wraps to all bits) and the getter reads it back but no HUD code reads it so the elements are not actually hidden or shown.
@@ -3017,8 +3017,8 @@ setmessageiconpath	nvse_jg2	partial	Writes the MICO or MIC2 session override rea
 setminrange	script	partial	Alias of SetWeaponMinRange. Stores the DNAM minimum range read by the getter, but live weapon stats keep the authored minimum range.
 setminspread	script	partial	Alias of SetWeaponMinSpread. Stores the DNAM minimum spread read by the getter and the script spread calculation, but live shot spread uses the authored minimum spread in weapon stats.
 setmlcoverride	script	stub	Always returns 1 without reading arguments or changing state.
-setmodelpath	nvse_other	partial	Sets the session MODL path (returns 1 when applied) used by weapon, worn-biped and idle readers and later-placed temporary bases. Already-placed ordinary references keep their authored model and placed temporary scene bases error.
-setmodelpathex	script	partial	Formats the path from the %z values and sets the form's session model path, which redraws weapons, worn biped models, idles and temporary scene bases placed afterwards. Already placed ordinary references keep their authored model, and changing a placed temporary scene base's model fails.
+setmodelpath	nvse_other	partial	Sets the session MODL path (returns 1 when applied) used by weapon, worn-biped and idle readers, later-placed temporary bases and references drawn or given collision afterwards. Already drawn references keep their model until Update3D or Update3DAlt asks for them, and placed temporary scene bases error.
+setmodelpathex	script	partial	Formats the path from the %z values and sets the form's session model path, which redraws weapons, worn biped models, idles, temporary scene bases placed afterwards and references drawn afterwards. Already drawn references keep their model until Update3D or Update3DAlt asks for them, and changing a placed temporary scene base's model fails.
 setmodini	script	implemented	Writes a numeric or string value to the specified mod INI file, section and key.
 setmodinisetting	mod_files	implemented	Writes a numeric or string value to the specified mod INI file, section and key.
 setmodlocaldata	nvse_data	implemented	Stores a number, string or form under a case-insensitive key for this session and returns 1. It is not written into saves.
@@ -3077,10 +3077,10 @@ setnthperkentrystring	nvse_lu3	implemented	Sets an entry-point entry's button la
 setnthperkentryvalue1	nvse_jip2	implemented	Changes the first numeric value of a perk entry point for the session. An invalid index returns -1.
 setnthperkentryvalue2	nvse_jip2	implemented	Changes the second numeric value (EPFD[4..8]) of a two-value perk entry point for the session, propagating live into entry_point and GetPerkModifier [hypothesis: live probe observed only the no-op cases]. Returns 0 without mutating for single-value, non-EntryPoint, OOB, or non-PERK entries.
 setnumericgamesetting	nvse_misc	implemented	Changes a numeric game setting and reports success. Integer settings truncate fractional values.
-setnumericinisetting	nvse_settings	implemented	Updates an existing numeric INI setting for the session. Unknown keys fail and camera FOV keys are clamped.
+setnumericinisetting	nvse_settings	implemented	Updates an existing numeric INI setting for the session. Unknown keys fail and camera FOV keys are clamped. fMouseSensitivity scales the mouse look at once.
 setnumproj	script	partial	Alias of SetWeaponNumProjectiles. Stores the DNAM projectile count read by the getter, but live shots use the authored projectile count in weapon stats.
 setobjecteffect	nvse_gaps	implemented	Changes or clears a compatible object enchantment, including on cloned forms.
-setobjecthealth	call	implemented	Updates the object's base health used for condition and item value calculations.
+setobjecthealth	call	implemented	Updates the form's base health: an item's for condition and value, an NPC's or creature's for its maximum health. Not saved.
 setobjectiventhtarget	nvse_jip10	partial	Replaces the nth target in the objective's list and does nothing past the end. Unlike AddObjectiveTarget and RemoveObjectiveTarget it does not require the objective to be displayed.
 setobjectivetext	nvse_jip10	implemented	Sets the formatted objective text read by the Pip-Boy and corner messages and by GetObjectiveText. Changes are not saved with the game.
 setocsettings	nvse_small	partial	Session map only. No Overcharge settings are loaded or applied to gameplay.
@@ -3205,12 +3205,12 @@ setradiostatic	nvse_lu2	partial	Stores a nonnegative static percent (over 100 un
 setradius	nvse_lutana	partial	A reference radius reaches radiation markers, but a light base radius is only stored for readback and the drawn light keeps the record radius.
 setrandomizerseed	nvse_showoff3	implemented	Sets and resets the calling mod's MT19937 seed (0 or omitted is the default 5489. Values are clamped to 2^31-1).
 setreach	script	partial	Alias of SetWeaponReach. Stores the DNAM reach read by the getter, but live melee reach uses the authored reach in weapon stats.
-setrecipecategory	nvse_plugins	partial	Stores the category override read back by GetRecipeCategory, but with no RCPE or RCCT validation and no NVForever test. Crafting menus and recipe category listing use the authored category, so the change is getter-only.
-setrecipeinputcount	nvse_lutana	partial	Stores the first matching ingredient count for this session and for its getters, but the crafting menu still cooks from the authored recipe.
-setrecipeoutputcount	nvse_lutana	partial	Stores the first matching output count for this session and for its getters, but the crafting menu still cooks from the authored recipe.
-setreciperequiredskill	nvse_lutana	partial	Stores the required skill code for this session and for its getter, keeping the level when the skill is removed, but the crafting menu still checks the authored recipe skill.
-setreciperequiredskilllevel	nvse_lutana	partial	Stores the required skill level for this session, even with no skill, and for its getter, but the crafting menu still checks the authored recipe level.
-setrecipesubcategory	nvse_plugins	partial	Stores the recipe's subcategory for GetRecipeSubcategory to read, but the crafting menu still groups the recipe by its authored subcategory.
+setrecipecategory	nvse_plugins	implemented	Sets the category of a recipe (another form is ignored, the category is not checked to be an RCCT). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipeinputcount	nvse_lutana	implemented	Sets the first matching ingredient count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipeoutputcount	nvse_lutana	implemented	Sets the first matching output count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setreciperequiredskill	nvse_lutana	implemented	Sets the required skill, or removes it for a code below 0 and keeps the level. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setreciperequiredskilllevel	nvse_lutana	implemented	Sets the required skill level, kept even with no skill. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipesubcategory	nvse_plugins	implemented	Sets the subcategory of a recipe (another form is ignored, the subcategory is not checked to be an RCCT). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 setrefactivationpromptoverride	nvse_jg6	partial	Stores the prompt override for the session. The crosshair reads plugin prompts and ignores this override, and it is not saved.
 setrefcount	nvse_rest	partial	Sets a placed reference's stack count for positive values only (non-positive counts keep the prior count, as observed), but an inventory reference's stack is left unchanged.
 setrefencounterzone	nvse_jg2	implemented	Sets or clears the calling reference's zone in the world session map for any reference including the player, returning 1 when done and 0 without change for a non-zone argument. Zone_of and level_at consume it and fresh-game probes observed set and clear.
@@ -3297,7 +3297,7 @@ setuistringreveal	ui_more	review	Reveals string trait letter by letter over time
 setuitexoffset	nvse_itr1	implemented	Stores wrapped texture offsets for image and radial tiles, and the tile renderer applies them, refusing values that are not finite numbers and other tile kinds.
 setuitypewriter	nvse_small	review	Writes up to 260 letters to _TSn and animates _TAn alphas (duration <= 0 stops to 0), tested. Out-mode half-duration split is [hypothesis] and shuffle uses a fixed seed [decision].
 setuiupdatesound	nvse_jg7	implemented	Stores the SOUN form for sound types 1 to 4. Quest messages play it ahead of the default sounds.
-setvalue	script	partial	Alias of SetBaseItemValue in form value order. Stores the DATA/value session override (carried across same-session loads on loaded bases) read by GetItemValue, GetBaseItemValue and ammo traits, but inventory and shop worth still use the authored record value, ALCH keeps its value in ENIT, and no item-type check is made.
+setvalue	script	partial	Alias of SetBaseItemValue in form value order. Stores the DATA/value session override (carried across same-session loads on loaded bases) read by GetItemValue, GetBaseItemValue, ammo traits and inventory and shop worth; ALCH keeps its value in ENIT, and no item-type check is made.
 setvaluealt	nvse_gaps	implemented	Overrides a base item's value for the session, including across loads.
 setvariable	call	implemented	Writes a named numeric script variable on the target.
 setvariablefloat	nvse_lu3	implemented	Exact delegation to SetVariable: writes the named numeric script variable on the reference or quest parent (arg 2), 0 when no such variable. SetVariable is tested.
@@ -3595,7 +3595,7 @@ unlockrecipemenuquantity	nvse_unlisted2	stub	Shared fallback returns 0 without r
 unsetav	nvse_jg6	implemented	Restores the base actor value recorded before the first SetAV on that value. Modifiers and damage stay, and nothing happens without a prior SetAV.
 unwatchtilevalue	nvse_itr1	implemented	Removes a tile watch by id and reports whether one was removed, after which the tick no longer fires change events for that trait.
 update3d	nvse_amata	partial	Queues a live 3D model refresh via g.vheyes.rebuild for present non-player references (consumed by script_draw.rs::collect_refreshes and residents.rs, tested in both) and returns 0. Skips PlayerREF and does not enable AlternateUpdate3D; Update3DAlt has a separate handler.
-update3dalt	nvse_jg_nif	implemented	Returns 0 for flags 0 and 1 otherwise. Bits 1/2/4/8 queue an appearance redraw and 16/32/64 are left to per-frame engine updates.
+update3dalt	nvse_jg_nif	implemented	Returns 0 for flags 0 and 1 otherwise. On an actor bits 1/2/4/8 queue an appearance redraw; on any other reference bit 1 queues a model refresh as Update3D does. 16/32/64 are left to per-frame engine updates.
 updatecheckercheckforupdates	nvse_unlisted2	intentional	Returns 0 without invoking the plugin service or utility.
 updatecheckerreturnarray	nvse_unlisted2	intentional	Returns 0 without invoking the plugin service or utility.
 updatecrosshairprompt	nvse_jg10	review	Returns 0 and increments the refresh counter. [design] The reticle recomputes the prompt every frame and redraws only on change. The no-target probe cannot verify visible timing.

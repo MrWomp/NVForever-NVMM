@@ -1287,6 +1287,8 @@ pub struct GameData {
     /// Fast-path guard for Code Mods 0.2 runtime forms/patches/leveled-actor injections.
     has_runtime_overlay: std::sync::atomic::AtomicBool,
     runtime_overlay: std::sync::RwLock<GameDataRuntimeOverlay>,
+    /// How often a code mod's perk came, changed or went ([`GameData::perk_changes`]).
+    perk_changes: std::sync::atomic::AtomicU64,
     /// The decoded subrecords of the record types JIP's trait getters read
     /// ([`FIELD_SIGS`]; jip-records.md), enums as their numbers, decoded on first use.
     pub record_fields: RecordFields,
@@ -2459,6 +2461,7 @@ impl GameData {
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
+            perk_changes: std::sync::atomic::AtomicU64::new(0),
             ini_texts: Vec::new(),
             record_fields,
             scripted_by_cell: BTreeMap::new(),
@@ -3284,6 +3287,11 @@ impl GameData {
         self.perks.get(&id)
     }
 
+    /// A number that moves each time what [`Self::perk`] answers may have changed.
+    pub(crate) fn perk_changes(&self) -> u64 {
+        self.perk_changes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether `id` is a perk: a plugin's, or one a code mod registered.
     pub fn is_perk(&self, id: FormId) -> bool {
         self.perk(id).is_some()
@@ -3337,6 +3345,7 @@ impl GameData {
                 }
             };
             ov.perks.insert(id, kept);
+            self.perk_changes.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -3459,7 +3468,9 @@ impl GameData {
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
             ov.face_donors.remove(&id);
-            ov.perks.remove(&id);
+            if ov.perks.remove(&id).is_some() {
+                self.perk_changes.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             ov.coop_only_perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.sigs.is_empty()

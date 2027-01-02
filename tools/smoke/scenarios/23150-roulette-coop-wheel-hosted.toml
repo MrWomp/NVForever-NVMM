@@ -4,7 +4,7 @@ source = "docs/spec-notes/coop-shared-tables.md section 9: in a co-op session th
 areas = ["coop", "roulette", "menus"]
 paths = ["engine/nvf-minigames/src/roulette.rs", "engine/nvf-minigames/src/roulette/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-minigames/src/coop_tables/roulette.rs", "engine/nvforever/src/coop/casino_tables.rs"]
 note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the wheel; a guest at the wheel needs two games and is not covered here. The pocket is the host's test aid (pocket:17)."
-env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28011", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_ROULETTE = "12:chips:500,14:open,17:help,18:bet:25,18.2:at:D12,18.4:place,19:pocket:17,19.2:spin,36:exit" }
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28011", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_ROULETTE = "12:chips:500,14:open,18:bet:25,18.2:at:D12,18.4:place,19:pocket:17,19.2:spin,36:exit" }
 args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
 run_seconds = 44
 order = [[

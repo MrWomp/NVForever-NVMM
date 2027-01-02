@@ -2262,12 +2262,13 @@ impl Game<'_> {
 /// were seen in Dead Money's gear].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointGear {
-    /// Not an add-on checkpoint's: it goes anywhere.
+    /// Not a checkpoint's gear: it goes anywhere.
     Free,
     /// The checkpoint of this container holds this player's items now: it goes, and is
     /// taken away again when the checkpoint gives them back.
     In(FormId),
-    /// An add-on checkpoint's, and this player's items are not in it: it does not go.
+    /// Of the add-on that plays wholly inside its checkpoint, and this player's items are
+    /// not in it: it does not go.
     Out,
 }
 
@@ -2296,6 +2297,12 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
     out
 }
 
+/// The plugin whose whole story plays between its checkpoint's taking and giving back
+/// ([`Game::coop_checkpoint_of`]). By name, as the scripts do not tell it from a plugin with
+/// one such scene: Anchorage.esm has one such container too, and about as many scripts that
+/// give the player items [observed: both masters' scripts, `fnvtool script decompile`; design].
+const STORY_IN_CHECKPOINT: &str = "DeadMoney.esm";
+
 /// An add-on whose story takes the player's whole inventory into a container (Dead
 /// Money's Sierra Madre) owns the gear its story hands out there: its quests' hand-outs
 /// and the story gear of its own forms (the collar, the jumpsuit, the holorifle and its
@@ -2311,7 +2318,9 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
 /// checkpoint gives its items back, as the host does [design: the
 /// original wins]. A guest that joins later, or a host that set the stage outside (a
 /// console `SetStage NVDLC01MQ01 5` in Goodsprings), hands it to no guest.
-/// The base game's own such container (0x000E3669) makes no gear of its quests.
+/// The base game's own such container (0x000E3669) makes no gear of its quests, and neither
+/// does any other plugin's outside that scene ([`STORY_IN_CHECKPOINT`]): for Fallout3.esm or a
+/// mod it is one scene of many, and its quests hand out everywhere [design].
 impl Game<'_> {
     /// Where `form` (a hand-out's quest, or an item of the host's story gear) may go on
     /// this player ([`CheckpointGear`]).
@@ -2327,7 +2336,8 @@ impl Game<'_> {
         }
         match self.coop_checked.keys().find(|c| c.0 >> 24 == plugin && strip.contains(c)) {
             Some(c) => CheckpointGear::In(*c),
-            None => CheckpointGear::Out,
+            None if data.load_order.get(plugin as usize).is_some_and(|n| n.eq_ignore_ascii_case(STORY_IN_CHECKPOINT)) => CheckpointGear::Out,
+            None => CheckpointGear::Free,
         }
     }
 }

@@ -20,6 +20,9 @@ use fnv_game::functions::toggles::{switch, Toggle};
 /// The new run's argument: `--console-toggles=tgm,tcl`.
 pub const ARG: &str = "--console-toggles";
 
+/// The word for Hardcore mode a loaded save turned on ([`Switched::hardcore`]).
+const HARDCORE: &str = "SetHardcore";
+
 /// Each toggle's console word, and its settings row where it has one. Not `tscr`: a new run
 /// has its scripts' start still to do, which the original did long before, and what the
 /// original's `tscr` does over a load was not measured [design].
@@ -48,7 +51,7 @@ fn is_row(t: Toggle, key: &str) -> bool {
 
 /// The toggles in force: those switched an odd number of times in this run.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
-pub struct Switched(Vec<Toggle>);
+pub struct Switched(Vec<Toggle>, bool);
 
 impl Switched {
     /// `t` was switched once more.
@@ -65,8 +68,16 @@ impl Switched {
         self.0.retain(|&o| o != t);
     }
 
+    /// The game itself (a loaded save, a script) turned Hardcore mode on or off, not the
+    /// player's own setting (`crate::hardcore`). On, a new game after the main menu starts in
+    /// it [observed: docs/spec-notes/console-toggles.md].
+    pub fn hardcore(&mut self, on: bool) {
+        self.1 = on;
+    }
+
     /// The player set row `key` on the settings page, which is kept in the INI.
     pub fn page_took(&mut self, key: &str) {
+        self.1 &= key != crate::hardcore::KEY;
         self.0.retain(|&o| !is_row(o, key));
     }
 
@@ -77,7 +88,8 @@ impl Switched {
         for &t in waiting.map_or(&[][..], |c| &c.0) {
             all.flip(t);
         }
-        let words: Vec<&str> = TOGGLES.iter().filter(|(t, _, _)| all.0.contains(t)).map(|t| t.1).collect();
+        let hardcore = self.1 || waiting.is_some_and(|c| c.1);
+        let words: Vec<&str> = TOGGLES.iter().filter(|(t, _, _)| all.0.contains(t)).map(|t| t.1).chain(hardcore.then_some(HARDCORE)).collect();
         if words.is_empty() {
             Vec::new()
         } else {
@@ -88,21 +100,22 @@ impl Switched {
 
 /// The toggles the run before had in force, until the save is restored or a new game begins.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
-pub struct Carried(Vec<Toggle>);
+pub struct Carried(Vec<Toggle>, bool);
 
 impl Carried {
     /// As [`Switched::page_took`], for a row changed under the main menu.
     pub fn page_took(&mut self, key: &str) {
+        self.1 &= key != crate::hardcore::KEY;
         self.0.retain(|&o| !is_row(o, key));
     }
 
     /// From [`ARG`]'s value; a word that is no toggle is left out, with a warning.
     pub fn parse(text: &str) -> Carried {
         let find = |w: &str| TOGGLES.iter().find(|t| t.1.eq_ignore_ascii_case(w)).map(|t| t.0);
+        let words = || text.split(',').map(str::trim).filter(|w| !w.is_empty());
         Carried(
-            text.split(',')
-                .map(str::trim)
-                .filter(|w| !w.is_empty())
+            words()
+                .filter(|w| !w.eq_ignore_ascii_case(HARDCORE))
                 .filter_map(|w| {
                     let t = find(w);
                     if t.is_none() {
@@ -111,6 +124,7 @@ impl Carried {
                     t
                 })
                 .collect(),
+            words().any(|w| w.eq_ignore_ascii_case(HARDCORE)),
         )
     }
 }
@@ -121,6 +135,11 @@ pub(crate) fn new_game(world: &mut World) {
     let menu = world.contains_resource::<crate::main_menu::MainMenuStart>() || world.get_resource::<crate::main_menu::MainMenu>().is_some_and(|m| m.open);
     let ready = world.get_resource::<ScriptState>().is_some_and(|s| s.rt.is_some() && !s.pending_game_waiting());
     if !menu && ready && !crate::save::restoring(world) {
+        // A restored save brings its own mode; a new game keeps the one before it.
+        if world.get_resource::<Carried>().is_some_and(|c| c.1) {
+            crate::hardcore::follow(world, true);
+            info!("hardcore: Hardcore mode goes on from the game played before");
+        }
         switch_again(world);
     }
 }
@@ -129,7 +148,7 @@ pub(crate) fn new_game(world: &mut World) {
 /// (`console::replies` switches the engine's and prints them); god mode not under the God
 /// Mode Off on Load tweak.
 pub(crate) fn switch_again(world: &mut World) {
-    let Some(Carried(mut toggles)) = world.remove_resource::<Carried>() else { return };
+    let Some(Carried(mut toggles, _)) = world.remove_resource::<Carried>() else { return };
     if world.get_resource::<crate::tweaks::TweakSettings>().is_some_and(|t| t.game.god_mode_off_on_load) {
         toggles.retain(|&t| t != Toggle::GodMode);
     }
@@ -154,13 +173,13 @@ mod tests {
             s.flip(t);
         }
         assert_eq!(s.args(None), ["--console-toggles=tgm,tcl,tg"], "the sky was switched back");
-        assert_eq!(Carried::parse("tgm,tcl,tg"), Carried(vec![Toggle::GodMode, Toggle::Collision, Toggle::Grass]));
+        assert_eq!(Carried::parse("tgm,tcl,tg"), Carried(vec![Toggle::GodMode, Toggle::Collision, Toggle::Grass], false));
         // The page's own change is in the INI: not carried too, or the new run undoes it.
         s.page_took("grass");
         s.page_took("no-such-row");
         s.drop_toggle(Toggle::Collision);
         assert_eq!(s.args(None), ["--console-toggles=tgm"]);
-        assert_eq!(Carried::parse(" TGM , what,"), Carried(vec![Toggle::GodMode]));
+        assert_eq!(Carried::parse(" TGM , what,"), Carried(vec![Toggle::GodMode], false));
     }
 
     /// Only what the console switched is carried: the page's own change is in the INI.
@@ -180,6 +199,21 @@ mod tests {
         world.resource_mut::<Switched>().flip(Toggle::Sky);
         assert_eq!(flip(world, 0), Some(true));
         assert_eq!(world.resource::<Switched>().args(None), ["--console-toggles=ts"]);
+    }
+
+    /// A loaded save's Hardcore mode goes on to a new game, until the page's own change.
+    #[test]
+    fn a_saves_hardcore_mode_goes_to_the_next_new_game() {
+        let mut s = Switched::default();
+        s.hardcore(true);
+        assert_eq!(s.args(None), ["--console-toggles=SetHardcore"]);
+        let mut waiting = Carried::parse("tgm,SetHardcore");
+        assert_eq!(waiting, Carried(vec![Toggle::GodMode], true));
+        assert_eq!(Switched::default().args(Some(&waiting)), ["--console-toggles=tgm,SetHardcore"]);
+        waiting.page_took("hardcore");
+        assert_eq!(Switched::default().args(Some(&waiting)), ["--console-toggles=tgm"]);
+        s.hardcore(false);
+        assert!(s.args(None).is_empty(), "a save with it off after one with it on");
     }
 
     /// Toggles waiting under the main menu go on to the next run, unless the page took them.
@@ -235,7 +269,7 @@ mod tests {
             s.flip(t);
             let args = s.args(None);
             assert_eq!(args, [format!("{ARG}={word}")]);
-            assert_eq!(Carried::parse(args[0].split_once('=').unwrap().1), Carried(vec![t]));
+            assert_eq!(Carried::parse(args[0].split_once('=').unwrap().1), Carried(vec![t], false));
         }
     }
 }

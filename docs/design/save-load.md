@@ -390,8 +390,9 @@ restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-
   `--still-sky` its day stays the one it started on, with `--time-scale` its own clock
   counts on from there. Loading while playing (console `load`, F9, the pause and
   main menus) starts NVForever again with the same arguments and `--load` (those the save decides left out),
-  so a save always lands in a world built fresh from the plugins and nothing of the run
-  before carries over.
+  so a save always lands in a world built fresh from the plugins. Of the run before only what
+  scripts changed in the plugins' forms carries over, as in the original
+  (`docs/spec-notes/ext-save.md` §5, #11202).
 - **The change of run is hidden** (`engine/nvf-platform/src/handoff.rs`) [design, owner
   2026-10-16: the window closing and another opening was jarring; owner 2026-11-01,
   #1357: the two runs no longer overlap for the whole load]: the old run puts a loading

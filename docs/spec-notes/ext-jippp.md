@@ -14,8 +14,10 @@ NVForever keeps the same list (`Game::jippp.nodes`): every InsertNode and Attach
 call (`crate::nif_blocks`) adds its `"Target|Name"` spec, and removes it with modes 0 and
 2 [documented: AttachFormModel's addOrRemove table; InsertNode's], with the plugin whose
 script called. A spec without `|` is refused (0) and not kept. The scene mirror adds the
-node only with modes 1 and 3; a remove leaves the mirror as it is (mode 0 waits for the
-3D to load again; mode 2's instant removal of an inserted node is a follow-up).
+node with modes 1 and 3. Mode 2 takes the node out of the drawn models at once
+(`Game::remove_runtime_insert`): what it stood above goes back under its parent, and a
+node another entry still asks for, or one of the model's own, stays [design]. Mode 0
+leaves the drawn models as they are until the 3D loads again.
 A reference's InsertNode entries go into each of its drawn models that has the target
 and lacks the node, each frame (`Game::insert_runtime_nodes`): a model drawn after the
 call (a Script Runner file runs at a load before the player's 3D is told) and one drawn

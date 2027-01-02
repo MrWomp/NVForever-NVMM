@@ -194,6 +194,11 @@ impl NvseJip8Own for Game<'_> {
                 self.field_overrides.insert((clone, "ENIT/withdrawal_effect".into()), XVal::Ref(def.withdrawal.map_or(0, |f| f.0)));
                 self.field_overrides.insert((clone, "ENIT/sound_consume".into()), XVal::Ref(def.consume_sound.map_or(0, |f| f.0)));
                 self.field_overrides.insert((clone, "ENIT/value".into()), XVal::Num(f64::from(def.value)));
+                // The clone's own price; the rest of the source's overrides come with it, as
+                // an entry of its own hides them.
+                let live = self.world.item_override(source).copied().unwrap_or_default();
+                let value = self.world.effective_worth(source);
+                self.world.set_item_override(clone, fnv_sim::world::ItemOverride { value, ..live });
                 if def.equip_type >= 0 {
                     self.field_overrides.insert((clone, "ETYP/".into()), XVal::Num(def.equip_type as f64));
                 }

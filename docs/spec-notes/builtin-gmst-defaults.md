@@ -202,7 +202,8 @@ dump.
   in `fnv_combat::tuning::Rules`). `engine/nvf-play/src/combat/live_settings.rs` brings that
   copy in step with `World::setting_value` whenever `World::settings_generation` changed, and
   once at the start, so a script's change and a modular INI override reach the next hit,
-  spread, knockdown, VATS chance, mine fuse, dismemberment and grenade bounce `[design]`.
+  spread, knockdown, VATS chance, mine fuse, dismemberment, grenade bounce and the least
+  damage through armour `[design]`.
   What no setting covers (the tweaks, JIP's setters) stays as it was written.
 - With `FalloutNV.esm` and its add-ons loaded, 35 of the 71 settings `Rules` reads refused a
   `SetNumericGameSetting` in NVForever, as no record and no seeded default had them

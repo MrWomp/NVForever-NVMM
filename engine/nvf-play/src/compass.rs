@@ -379,9 +379,10 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
             }
         }
     }
-    // The rules hear which markers are found (GetMapMarkerVisible), also after a load.
+    // The rules hear which markers are found (GetMapMarkerVisible), also after a load. The
+    // handlers of the Locations Discovered statistic run here, in the played world.
     if rt.game.player.found_markers.len() != state.discovered().len() {
-        rt.game.set_found_markers(state.discovered().iter().map(|&f| FormId(f)));
+        with_world(rt, &mut sim, |rt| rt.game.set_found_markers(state.discovered().iter().map(|&f| FormId(f))));
     }
     let found = state.take_newly_found(Some(&rt.game));
     if found.is_empty() {
@@ -1150,6 +1151,27 @@ fn draw(
 pub(crate) mod tests {
     /// #3467: an actor with a moving body is looked at whatever its cell; one without a
     /// body only when its cell is loaded.
+    /// The handlers of the Locations Discovered statistic read the played world.
+    #[test]
+    fn a_found_markers_statistic_handler_reads_the_played_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut script = ScriptState::over_no_plugins();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let handler = r#"SetEventHandler "ShowOff:OnPCMiscStatChange" (Begin Function {int iCode, int iChange, int iTotal}
+PrintC "%g %g" iTotal (PlayerREF.GetPos X)
+End)"#;
+        game.run_source(handler, Default::default()).unwrap();
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let mut played = fnv_sim::World::new(forms, refs, Default::default());
+        played.get(FormId::PLAYER_REF).unwrap().pos[0] = 25.0;
+        let mut world = World::new();
+        world.insert_resource(script);
+        world.insert_resource(SimState { forms, refs, world: played });
+        DataState::restore_discovered(&mut world, BTreeSet::from([0x901]));
+        world.run_system_once(discover).unwrap();
+        assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.console_out, ["1 25"]);
+    }
+
     #[test]
     fn an_actor_with_a_body_is_looked_at_whatever_its_cell() {
         use super::chosen;

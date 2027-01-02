@@ -19,8 +19,6 @@
 //! - The status text at the top left, font 7: "Bet: …" and "Payout: … to 1" for the bet
 //!   point under the marker [observed: "Bet:" and "Payout:" at the top left of the
 //!   screenshot; hypothesis: what follows them], or a refusal, or the spin's result.
-//! - The help box the first time (`nvf_play::lockpick::help`), made smaller to keep clear of
-//!   the information box and the buttons (`casino_hud::help_clear`) [design].
 
 use super::{Phase, RouletteInput, RouletteScreen, RouletteView, Session};
 use nvf_play::interface::{amber, at, u};
@@ -28,7 +26,6 @@ use nvf_play::lockpick::screen::{Ctx, FontKind, Kit};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_play::ui_pointer::Button;
-use bevy::window::PrimaryWindow;
 use fnv_util::words::{tr, trf};
 use nvf_assets::GameData;
 
@@ -50,8 +47,6 @@ const HINT_GAP: f32 = 16.0;
 const STATUS: Vec2 = Vec2::new(120.0, 64.0);
 const STATUS_STEP: f32 = 40.0;
 const DIM: f32 = 110.0;
-/// Under the help box the table is drawn darker [as lockpicking's].
-const UNDER_HELP: f32 = 0.47;
 
 /// The menu's root node.
 #[derive(Component)]
@@ -61,9 +56,9 @@ pub struct RouletteRoot;
 #[derive(Component, Clone)]
 pub struct RouletteButton(pub RouletteInput);
 
-fn view_key(s: &Session, has_view: bool, view_w: f32) -> String {
+fn view_key(s: &Session, has_view: bool) -> String {
     format!(
-        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{}:{has_view}:{view_w:.0}:{:?}",
+        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{has_view}:{:?}",
         s.table_line().unwrap_or_default(),
         s.bet,
         s.table.total(),
@@ -72,15 +67,10 @@ fn view_key(s: &Session, has_view: bool, view_w: f32) -> String {
         s.cursor,
         (&s.status, s.coop.as_ref().map(|c| &c.wait_line)),
         std::mem::discriminant(&s.phase),
-        s.help.is_some(),
         s.can_place(),
         s.can_finish(),
         nvf_play::pad::labels(),
     )
-}
-
-fn view_width(window: Option<&Window>) -> f32 {
-    window.map_or(960.0 * 16.0 / 9.0, |w| 960.0 * w.width() / w.height().max(1.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,17 +79,14 @@ pub fn draw(
     screen: Res<RouletteScreen>,
     view: Option<Res<RouletteView>>,
     data: Option<Res<GameData>>,
-    window: Query<&Window, With<PrimaryWindow>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<nvf_play::pad::PadGlyphs>,
     roots: Query<Entity, With<RouletteRoot>>,
     (mut kit, mut shown): (Local<nvf_play::interface::Kept<Kit>>, Local<Option<String>>),
 ) {
-    let view_w = view_width(window.single().ok());
-    // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
-    // for them (`nvf_play::lockpick::help`).
-    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view.is_some(), view_w), nvf_play::interface::view_px()));
+    // The view's pixels too: the Sharp drawings are made for them.
+    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view.is_some()), nvf_play::interface::view_px()));
     if key == *shown {
         return;
     }
@@ -115,10 +102,10 @@ pub fn draw(
     }
     let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
     let mut c = Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    spawn(&mut commands, &mut c, s, view.as_deref(), view_w);
+    spawn(&mut commands, &mut c, s, view.as_deref());
 }
 
-fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&RouletteView>, view_w: f32) {
+fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&RouletteView>) {
     let bright = amber(255.0);
     let dim = amber(DIM);
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
@@ -126,16 +113,13 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
     let in_world = view.is_some_and(|v| v.image.is_none());
     let back = if !in_world {
         Color::BLACK
-    } else if s.help.is_some() {
-        Color::srgba(0.0, 0.0, 0.0, 1.0 - UNDER_HELP)
     } else {
         Color::NONE
     };
     let mut root = commands.spawn((RouletteRoot, full.clone(), GlobalZIndex(106), BackgroundColor(back)));
     if let Some(image) = view.and_then(|v| v.image.clone()) {
-        let light = if s.help.is_some() { UNDER_HELP } else { 1.0 };
         root.with_children(|r| {
-            r.spawn((full.clone(), ImageNode { color: Color::srgb(light, light, light), ..ImageNode::new(image) }));
+            r.spawn((full.clone(), ImageNode::new(image)));
         });
     }
     // The menu at the UI scale, in the middle of the view (`nvf_play::interface::menu_frame`, #1631).
@@ -160,8 +144,6 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                 c.text_in(b, FontKind::Menu, &line, 0.0, 0.0, false, bright);
             });
         }
-        // The widest button's label: the help box ends left of it.
-        let mut labels = 0.0;
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             // The information box.
@@ -194,7 +176,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                     c.text_in(b, FontKind::Menu, value, column, y, true, bright);
                 }
             });
-            let betting = s.phase == Phase::Betting && s.help.is_none();
+            let betting = s.phase == Phase::Betting;
             let any = !s.table.bets.is_empty();
             let h = |k: KeyCode| nvf_play::pad::hint(&[k], nvf_play::pad::at_menu(fnv_game::roulette::MENU_CODE));
             let buttons = [
@@ -208,7 +190,6 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
             m.spawn(column).with_children(|b| {
                 let (lw, hw) = buttons.iter().fold((0.0f32, 0.0f32), |(l, h), (label, hint, _, _)| (l.max(c.text_width(FontKind::Menu, label)), h.max(c.text_width(FontKind::Menu, hint))));
-                labels = lw;
                 if !buttons.is_empty() {
                     crate::casino_hud::glass(b, -lw, 4.0, lw + HINT_GAP + hw, buttons.len() as f32 * BUTTON_H - 8.0);
                 }
@@ -223,10 +204,6 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                 }
             });
         });
-        if let Some(h) = &s.help {
-            let clear = crate::casino_hud::help_clear(960.0 - EDGE - INFO_IN - INFO.y, view_w - EDGE - BUTTONS_RIGHT - labels);
-            nvf_play::lockpick::help::spawn_clear(r, c, h, view_w, clear);
-        }
     }));
 }
 
@@ -253,7 +230,6 @@ mod tests {
             luck: 5,
             earnings: 0,
             status: None,
-            help: None,
             last: None,
             banned: false,
             forced: None,
@@ -272,6 +248,6 @@ mod tests {
         let finished = session(100, Some(1.0));
         assert!(!at_limit.can_place() && at_limit.can_finish());
         assert!(finished.can_place() && !finished.can_finish());
-        assert_ne!(view_key(&at_limit, false, 1920.0), view_key(&finished, false, 1920.0), "the menu must be drawn again when only these two buttons swap");
+        assert_ne!(view_key(&at_limit, false), view_key(&finished, false), "the menu must be drawn again when only these two buttons swap");
     }
 }

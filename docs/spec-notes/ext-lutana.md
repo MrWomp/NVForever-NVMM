@@ -65,8 +65,7 @@ and slots read decks, payout, soft 17 and reel stops from the record (follow-up:
 | GetFormRecipeOutputs `item [category]` | those recipes' outputs, each once, returning `ar_Null` (`ar_Size == -1`) when none exist (while `GetFormRecipes` returns an empty array `0`) [documented: the page; observed: lutana1 rcpe.recipeoutputs.drained; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only probe; zero writes to game install or Saves), `w6d2p5_03_form_recipe_outputs_empty` (`tools/capture/nvse/catalogs/wave6d2_lutana_list_empty_arnull.json`): `PROBE\|w6d2p5_03_form_recipe_outputs_empty\|fr=0,fo=-1`; zero DLL, PDB, or third-party source consulted]; returning `ar_Null` on null arg `0` is [hypothesis]; the original's order is not the recipes' (lutana1 rcpe.recipeoutputs.spare: the FalloutNV.esm outputs mostly by FormID downwards, then others), no rule found; NVForever lists them in the recipes' order [hypothesis] |
 
 GetRecipeInputForms and GetRecipeOutputForms (`nvse_plugins`, `nvse_gaps`) read the
-changes. The engine's crafting menu (`engine/nvf-play/src/crafting.rs`) reads
-`GameData::recipes` (follow-up: read `nvse_lutana::recipe`).
+changes, and so does the crafting menu (docs/spec-notes/crafting.md §1).
 
 ## 4. Actors
 
@@ -123,7 +122,7 @@ changes. The engine's crafting menu (`engine/nvf-play/src/crafting.rs`) reads
 | CrosshairRefInList `list` | 1 the reference under the crosshair is in the list, 2 its base is, else 0 [documented] |
 | GetRadius, SetRadius `[radius] [light]` | a light base's DATA radius (whole, a negative one kept) [observed: lutana1 radius.set.base.frac, radius.set.base.neg]; else the calling reference's XRDS as given, -16.59 too [observed: lutana1 radius.ref.fire, radius.set.ref], else 0 — a placed Light reference without XRDS returns 0 and does NOT fall back to its base LIGH radius [documented: "a reference (any type) or Light BaseForm"; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe jip_06_radius_ref_fallback_base (GetRadius): 200.000,0.000; no DLL or source consulted]; live reference radii reach radiation markers (`Game::radiation_markers_in`: player and Character Radiation exposure, `GetRadiationLevelAlt`, and AI avoidance) and are carried across same-run loads in `Game::Session` [hypothesis] |
 
-## 8. Not built yet (53)
+## 8. Not built yet (49)
 
 Left because NVForever lacks the system or the data, or the page does not say enough:
 
@@ -133,8 +132,6 @@ Left because NVForever lacks the system or the data, or the page does not say en
   `PlacedRef`.
 - Radio references (9: GetRadioBroadcastType, …PosRef, …Radius, …Static, IsRadioRef and
   the four setters): the talking activator reference's radio data (XRDO) is not decoded.
-- Hotkeys (4: ClearAllHotkeys, SetHotkey, SaveHotkeys, RestoreHotkeys): hotkeys keep an
-  item only, not its health and mod flags; Save/Restore are deprecated (JIP keeps hotkeys).
 - INI writing (3: SetINISection, RemoveINIKey, RemoveINISection): the pages write into
   `Data\config`, and NVForever never writes into the game folder (install-layout.md);
   needs a decision on where NVForever's copy lives.

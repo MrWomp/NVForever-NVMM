@@ -9,8 +9,8 @@
 //! max winnings the player is banned: the menu closes after the spin. Payout List shows
 //! what each line pays.
 //!
-//! The first time the menu opens the help message `HelpSlots` comes up over it, as
-//! lockpicking's (`nvf_play::lockpick::help`).
+//! No help comes up over it, the first time either (#11272, slots.md) [observed: 1.4.0.525
+//! with its add-ons, 2027-01-01, the Atomic Wrangler].
 //!
 //! At a machine in the world (`seat`): the player sits on its stool or stands in
 //! front of it while the menu is open, and the spins, results and win celebrations go out
@@ -31,7 +31,7 @@
 //! that machine's did (the player sits or stands at it, `seat`), `seed:<n>` (before `open`), `bet:<n>`
 //! sets the bet, `up`, `down`, `max`, `reels:<a>-<b>-<c>` makes the next spin stop on those
 //! symbols (1 to 7, 7 the cherries W; slots.md §2), `spin`, `payout` shows or hides the
-//! payout list, `help` closes the help message, `exit` leaves. At exit, when the menu was
+//! payout list, `exit` leaves. At exit, when the menu was
 //! asked for: "slots summary: …". `open:<casino hex>:<machine hex>` names the machine
 //! (the reference whose script would ask); left out, the slot machine nearest the player.
 //!
@@ -50,7 +50,6 @@ pub mod seat;
 use nvf_play::casino_speed::CasinoSpeed;
 use crate::coop_tables::slots::{Intent, SlotsNet, Why};
 use crate::coop_tables::Tables;
-use nvf_play::lockpick::Help;
 use nvf_play::pause::{AidTime, Paused};
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, RatedSound};
@@ -227,7 +226,6 @@ pub struct Session {
     pub earnings: i64,
     /// The status line (slots.md §5).
     pub status: Option<String>,
-    pub help: Option<Help>,
     /// The payout list is shown.
     pub payouts: bool,
     /// Banned by the last spin: the menu closes when its result has shown.
@@ -275,7 +273,7 @@ impl Session {
     }
 
     pub fn betting(&self) -> bool {
-        self.phase == Phase::Betting && self.help.is_none()
+        self.phase == Phase::Betting
     }
 
     /// A win's sequence still holds the next spin at `now` ([`win_hold`]).
@@ -314,7 +312,6 @@ pub enum SlotsInput {
     Bet(u32),
     /// Test aid: the next spin's line (symbols 0 to 6).
     Line([u8; REELS]),
-    CloseHelp,
     Exit,
 }
 
@@ -381,9 +378,8 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "max" => AidStep::Input(SlotsInput::Max),
                 "payout" => AidStep::Input(SlotsInput::Payouts),
                 "spin" => AidStep::Input(SlotsInput::Spin),
-                "help" => AidStep::Input(SlotsInput::CloseHelp),
                 "exit" => AidStep::Input(SlotsInput::Exit),
-                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, up, down, max, reels:, spin, payout, help or exit")),
+                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, up, down, max, reels:, spin, payout or exit")),
             };
             Ok((t, step))
         })
@@ -530,11 +526,10 @@ pub struct Place<'w> {
     control: Option<ResMut<'w, nvf_play::control::PlayerControl>>,
 }
 
-/// What [`open`] reads besides its menu state: the run's stats, the corner lines, the bindings, the sounds and the tweaks.
+/// What [`open`] reads besides its menu state: the run's stats, the corner lines, the sounds and the tweaks.
 type OpenExtras<'w> = (
     ResMut<'w, SlotsStats>,
     Option<ResMut<'w, nvf_play::corner_messages::CornerMessages>>,
-    Res<'w, nvf_play::bindings::Bindings>,
     MessageWriter<'w, PlaySound>,
     Option<Res<'w, nvf_play::tweaks::TweakSettings>>,
 );
@@ -549,7 +544,7 @@ fn open(
     script: Option<ResMut<ScriptState>>,
     aid: Res<SlotsAid>,
     time: AidTime,
-    (mut stats, mut corner, bindings, mut sounds, tweaks): OpenExtras,
+    (mut stats, mut corner, mut sounds, tweaks): OpenExtras,
     play: Option<Res<nvf_play::PlayWorld>>,
     mut waiting: Local<Option<(rules::SlotsRequest, f32)>>,
     mut place: Place,
@@ -658,10 +653,9 @@ fn open(
     let reel = rules::reel(&def.reel_stops);
     let earnings = rt.game.player.casino_earnings.get(&asked.casino).copied().unwrap_or(0);
     rt.game.open_menu(MENU_SLOTS);
-    let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
     let casino_speed = tweaks.as_deref().map_or_else(CasinoSpeed::default, |t| t.casino_speed);
     info!(
-        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}{}, casino speed {}",
+        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}, casino speed {}",
         def.name,
         asked.casino,
         limits.min_bet,
@@ -670,7 +664,6 @@ fn open(
         reel.len(),
         def.symbols.len(),
         def.slot_model.as_deref().unwrap_or("(none)"),
-        if help.is_some() { "; help message shown (first use)" } else { "" },
         casino_speed.name()
     );
     sounds.write(PlaySound { sound: sounds::ACTIVATE, at: None });
@@ -704,7 +697,6 @@ fn open(
         chips,
         earnings,
         status: None,
-        help,
         payouts: false,
         banned: false,
         forced: None,
@@ -734,12 +726,6 @@ fn keys(
         out.write(SlotsInput::Spin);
         return;
     }
-    if s.help.is_some() {
-        if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab, KeyCode::Enter]) {
-            out.write(SlotsInput::CloseHelp);
-        }
-        return;
-    }
     if keys.any_just_pressed([KeyCode::KeyR, KeyCode::Escape, KeyCode::Tab]) {
         out.write(SlotsInput::Exit);
         // The game is back this same frame (the input runs before the state change): the
@@ -767,7 +753,6 @@ fn keys(
 fn buttons(
     screen: Res<SlotsScreen>,
     pressed: Query<(&PointerState, &screen::SlotsButton), Changed<PointerState>>,
-    help_close: Query<(&PointerState, &nvf_play::lockpick::screen::LockButton), Changed<PointerState>>,
     mut out: MessageWriter<SlotsInput>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
 ) {
@@ -782,9 +767,6 @@ fn buttons(
             }
             out.write(b.0.clone());
         }
-    }
-    if help_close.iter().any(|(i, _)| *i == PointerState::Pressed) {
-        out.write(SlotsInput::CloseHelp);
     }
 }
 
@@ -816,12 +798,6 @@ fn apply(
     for cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         match cmd.clone() {
-            SlotsInput::CloseHelp => {
-                if s.help.take().is_some() {
-                    info!("slots: help message closed");
-                }
-            }
-            _ if s.help.is_some() => {}
             SlotsInput::Line(l) => {
                 s.forced = Some(l);
                 net.force = Some(s.stops_of(l).map(|x| x as u16));
@@ -1188,7 +1164,6 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
         chips: 100,
         earnings: 0,
         status: None,
-        help: None,
         payouts: step >= 4,
         banned: false,
         forced: None,
@@ -1418,7 +1393,6 @@ mod tests {
                 chips: 100,
                 earnings: 0,
                 status: None,
-                help: None,
                 payouts: false,
                 banned: false,
                 forced: None,

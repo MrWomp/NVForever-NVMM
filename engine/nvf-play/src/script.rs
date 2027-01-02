@@ -343,6 +343,9 @@ pub struct ScriptState {
     pub observe_job: Option<crate::observe_job::ObserveJob>,
     /// A save to restore when the runtime is made (`crate::save`, nvforever `--load`).
     pending_game: Option<PendingGame>,
+    /// The form edits of the run before this one, until the runtime is made
+    /// (`crate::session_edits`).
+    pub session_edits: Option<crate::session_edits::SessionEdits>,
     /// The runtime is not made (nor the save put back) while this is set: a load while
     /// playing holds it until the old run has ended (nvforever `handoff`; owner
     /// 2026-11-01, #1357, #1651).
@@ -363,6 +366,19 @@ pub struct ScriptState {
 pub struct PendingGame(pub Box<fnv_game::game::GameSnapshot>, pub PathBuf, pub crate::codemod_hooks::SavedCodemods);
 
 impl ScriptState {
+    /// The form edits a new run is given: this run's, or those it was given itself while its
+    /// own scripts have not started (the main menu). None from a `guest` in a co-op host's
+    /// world: they stay there (`crate::session_edits`).
+    pub fn edits_to_carry(&self, world: &World<'_>, guest: bool) -> Option<crate::session_edits::SessionEdits> {
+        if guest {
+            return None;
+        }
+        match &self.rt {
+            Some(rt) => crate::session_edits::SessionEdits::of(&rt.game, world),
+            None => self.session_edits.clone(),
+        }
+    }
+
     /// The scripts are being loaded: not running yet, and not switched off.
     pub fn loading(&self) -> bool {
         self.rt.is_none() && self.off.is_none()
@@ -636,7 +652,7 @@ impl ScriptState {
             r.legacy = home.as_ref().map(fnv_install::EngineHome::mods);
         });
         let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
-        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), observe_job: crate::observe_job::ObserveJob::from_env(), pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
+        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), observe_job: crate::observe_job::ObserveJob::from_env(), pending_game: None, session_edits: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
     }
 
     /// The player answers the script's open menu: `Some(b)` picks button b (0 = first) of
@@ -1333,8 +1349,8 @@ impl Runtime {
         // The world's session edits (game settings, leveled lists, base containers, zone
         // overrides changed by script) last for the run, not in the save
         // (`fnv_sim::world::WorldSession`). Empty here as the game's session is: a load
-        // while playing starts a new run (`crate::save` module notes), where
-        // GetGameRestarted is true again and scripts make their session edits anew; kept
+        // while playing starts a new run (`crate::save` module notes), which is given the
+        // old run's edits after this (`crate::session_edits`); kept
         // for a restore within a run, and from start-menu frames. Handed over once the
         // snapshot is taken and before the game's session: `put_session` pins the loaded
         // actors the save has no leveled pins for at the levels this world reads (zone
@@ -1521,6 +1537,22 @@ impl Runtime {
             debug!("script: player in cell {:?}; {} cells loaded for scripts", cell, self.game.loaded_cells.len());
             self.crossed_into(c);
         }
+    }
+
+    /// Co-op, the host's: load the cells the guests stand in (`Game::set_coop_cells`) in the
+    /// played world. The game's own is a stand-in between script runs, in which what an OnLoad
+    /// block places, unlocks or moves, and the reset of a cell, would be lost. The inventory
+    /// is looked at before and after, as around the frame's scripts: an item such a block gives
+    /// the player runs its OnAdd once.
+    pub fn load_coop_cells(&mut self, sim: &mut SimState, cells: BTreeSet<FormId>) {
+        if self.game.coop_cells == cells {
+            return;
+        }
+        with_world(self, sim, |rt| {
+            rt.observe_inventory();
+            rt.game.set_coop_cells(cells);
+            rt.snapshot_inventory();
+        });
     }
 
     /// The player is in `cell` and `Game::player_entered` ran for it ([`Runtime::follow_player`],
@@ -3725,6 +3757,9 @@ pub fn run_scripts(
                             // restore takes the game's state, lambdas included, from the
                             // save): the game restart's, then the load's after LoadGame.
                             with_world(&mut rt, &mut sim, |rt| {
+                                if let Some(edits) = st.session_edits.take() {
+                                    edits.put(&mut rt.game);
+                                }
                                 rt.codemods = code_mods.as_deref().and_then(|cm| cm.0.start_session(saved_code_mods, &mut rt.game));
                                 if let Some(mods) = rt.codemods.as_deref_mut() {
                                     mods.begin_frame(&rt.game, &rt.game.world, frame.as_deref().map(|frame| frame.0));
@@ -3766,6 +3801,9 @@ pub fn run_scripts(
                     tiles.load(&mut rt.game, &sim.world, code_mods.as_deref());
                 }
                 if !restored {
+                    if let Some(edits) = st.session_edits.take() {
+                        with_world(&mut rt, &mut sim, |rt| edits.put(&mut rt.game));
+                    }
                     if code_mods.is_some() {
                         with_world(&mut rt, &mut sim, |rt| {
                             rt.codemods = code_mods.as_deref().and_then(|cm| cm.0.start_session(Default::default(), &mut rt.game));
@@ -4764,7 +4802,7 @@ impl ScriptState {
             choices_passed: None,
             activate_pick: None,
         };
-        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, observe_job: None, pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
+        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, observe_job: None, pending_game: None, session_edits: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
     }
 
     /// The player answered the open menu: it closes after this frame's scripts.

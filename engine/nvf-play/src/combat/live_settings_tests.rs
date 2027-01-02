@@ -91,6 +91,20 @@ fn mines_and_grenades_follow_and_another_setting_changes_nothing() {
     assert_eq!(combat(&app).settings_revision, 1, "combat does not read that one");
 }
 
+/// The least damage through armour is a setting of the masters, and follows a change.
+#[test]
+fn the_least_damage_through_armour_follows_its_setting() {
+    const LEAST: &str = "fMinDamMultiplier";
+    let mut app = app_over(state_with(&[(LEAST, 0.2)]));
+    app.update();
+    assert_eq!(combat(&app).tuning.dt_floor, 0.2);
+    for share in [0.0, 0.5] {
+        assert!(set(&mut app, LEAST, share));
+        app.update();
+        assert_eq!(f64::from(combat(&app).tuning.dt_floor), share);
+    }
+}
+
 /// The modular INI overrides are in the world's table, not in the one combat reads from the
 /// plugins; and what the tweaks wrote into the rules stays.
 #[test]

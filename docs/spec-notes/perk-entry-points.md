@@ -89,7 +89,7 @@ Not wired yet, with why:
 falloff and ShowOff:OnExplosionHit's handlers, takes the cause's entry 0 (Demolition Expert
 on a grenade, with the cause's weapon on tab 1 and the target on tab 2); then DT is the
 target's with its entry 56 (attacker and weapon on tabs 1 and 2) less the cause's entry 58,
-never below 0; then the DT floor and DR (a shot takes DR first, damage-armour.md §2). It does not pass the weapon formula:
+never below 0; then DR, DT and the floor, as for a shot (damage-armour.md §2). It does not pass the weapon formula:
 no skill, condition, critical or body part. A grenade that strikes an actor is two hits,
 the weapon's and the blast's, and each passes entry 0 once.
 
@@ -413,8 +413,9 @@ forward during Legion Assault's lunge."
   moved by the clip's own travel, key by key, as every melee clip whose root travels
   (actors.md §8.13, #1069; before, a fixed `combat::LUNGE` of 332 units over 1.6 s at an
   even speed): `player::Lunge` takes the third-person body's attack layer's root travel
-  each frame, at the swing's speed (the attack-speed perks), on top of walking; walls and
-  actors stop it as they stop walking [design]. Logged `combat: Legion Assault: the player
+  each frame, at the swing's speed (the attack-speed perks); the movement keys wait
+  meanwhile, walls stop it as they stop walking, and somebody in the way ends it where the
+  bodies touch (#11367) [design]. Logged `combat: Legion Assault: the player
   lunges with its clip`, `player: the body's attack clip carries the player` and, at its
   end, `player: lunge done: <d> units from where it started`.
 

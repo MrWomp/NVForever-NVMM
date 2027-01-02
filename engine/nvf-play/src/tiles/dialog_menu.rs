@@ -1193,7 +1193,7 @@ fn ask_for_menu(game: &mut fnv_game::Game<'_>, files: &super::MenuFiles, written
 /// runtime's, which the frame's own steps put right before anything is drawn. The menu is built
 /// here for a conversation just started. Nothing is decided here.
 pub(crate) fn boundary(game: &mut fnv_game::Game<'_>, written: &mut Written) {
-    let Some(who) = game.dialogue.as_ref().map(crate::dialogue::speaker_form) else { return };
+    let Some(who) = crate::dialogue::speaker_form(game) else { return };
     if game.ui_files.is_none() {
         return;
     }
@@ -1239,8 +1239,7 @@ pub(crate) fn install_hook(mut script: ResMut<crate::script::ScriptState>, switc
 
 /// Remember the speaker's name, worked out with the world at hand, for [`boundary`].
 fn keep_speaker(game: &fnv_game::Game<'_>, view: Option<&MenuView>, written: &mut Written) {
-    if let (Some(view), Some(c)) = (view, game.dialogue.as_ref()) {
-        let who = crate::dialogue::speaker_form(c);
+    if let (Some(view), Some(who)) = (view, crate::dialogue::speaker_form(game)) {
         if written.speaker.as_ref().is_none_or(|(form, name)| *form != who || *name != view.speaker) {
             written.speaker = Some((who, view.speaker.clone()));
         }

@@ -57,7 +57,7 @@ const ON_THE_SPOT: [u16; 7] = [0x9F, 0x31, 0xA0, 0xA2, 0xA3, 0x8F, 0x4D];
 /// have an object while fewer than [`Eligibility::users_at_once`] hold it: one for an
 /// idle marker, a chair or a bed, a seat each on a bench [design: furniture.md §5,
 /// question 3; the engine seats by the same rule].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Held(BTreeMap<FormId, BTreeSet<FormId>>);
 
 impl Held {

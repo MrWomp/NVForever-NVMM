@@ -458,6 +458,8 @@ pub struct PipelineManifest {
     /// NVForever (Metal): microseconds the render thread spent building the list's pipelines
     /// under loading screens (vendored `pipeline_cache.rs` `nvf_build_list_inline`).
     inline_us: core::sync::atomic::AtomicU64,
+    /// NVForever (Metal): of those, the microseconds spent while the player idled in a menu.
+    idle_us: core::sync::atomic::AtomicU64,
 }
 
 impl Default for PipelineManifest {
@@ -491,6 +493,7 @@ impl PipelineManifest {
             ray_claimed: AtomicU32::new(0),
             ray_dropped: AtomicU32::new(0),
             inline_us: core::sync::atomic::AtomicU64::new(0),
+            idle_us: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -642,8 +645,16 @@ impl PipelineManifest {
         self.inline_us.load(Relaxed) as f64 / 1000.0
     }
 
-    pub(crate) fn add_inline_time(&self, d: core::time::Duration) {
+    /// Milliseconds of [`Self::inline_ms`] spent while the player idled in a menu.
+    pub fn idle_ms(&self) -> f64 {
+        self.idle_us.load(Relaxed) as f64 / 1000.0
+    }
+
+    pub(crate) fn add_inline_time(&self, d: core::time::Duration, under_screen: bool) {
         self.inline_us.fetch_add(d.as_micros() as u64, Relaxed);
+        if !under_screen {
+            self.idle_us.fetch_add(d.as_micros() as u64, Relaxed);
+        }
     }
 
     /// The list's entries left to try: what a loading screen waits for on Metal. Entries

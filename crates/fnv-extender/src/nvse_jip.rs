@@ -158,17 +158,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let q = num(args, 2, 0.0) as i32;
             let n = if q <= 0 { have } else { q.min(have) };
             let clear_owner = num(args, 3, 0.0) != 0.0;
-            if n > 0 && g.world.inventory_mut(to).is_ok() {
-                let units = g.world.inventory_mut(from).map(|inv| inv.take(item, n)).unwrap_or_default();
-                g.world.prune_equip_locks(from);
-                if let Ok(inv) = g.world.inventory_mut(to) {
-                    for (mut extra, count) in fnv_sim::inventory::unequipped(units) {
-                        if clear_owner {
-                            extra.owner = None;
-                        }
-                        inv.add_extra(item, count, extra);
-                    }
-                }
+            let moved = crate::nvse_items::move_units(g, from, to, item, n, None, clear_owner);
+            if moved > 0 {
+                g.note_script_take(from, to, item, moved);
             }
             XVal::Num(0.0)
         }

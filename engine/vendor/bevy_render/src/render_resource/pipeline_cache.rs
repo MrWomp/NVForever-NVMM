@@ -704,6 +704,10 @@ impl PipelineCache {
         let state = &mut self.pipelines[id.id()].state;
         if let CachedPipelineState::Creating(task) = state {
             let _inside = crate::nvf_waits::PIPELINE_WAIT.enter();
+            // NVForever: still in the compile queue, it is made here and now. Waiting for its turn
+            // held the frame until everything asked before it was compiled [observed: M5 Pro, an
+            // empty Metal cache: the first screen's blit pipeline, 50 ms to make, 4-7 s in line].
+            nvf_compile_queue().run_now(id.id());
             *state = match bevy_tasks::block_on(task).into_inner() {
                 Ok(p) => CachedPipelineState::Ok(p),
                 Err(e) => CachedPipelineState::Err(e),
@@ -1264,10 +1268,16 @@ impl PipelineCache {
         }
 
         self.pipelines = pipelines;
-        // Then the pipeline list, in what is left of the frame's budget (`nvf_build_list_inline`).
-        if paced && let Some(manifest) = self.nvf_manifest.clone() {
-            let left = NVF_SCREEN_FRAME_BUDGET.saturating_sub(began.elapsed());
-            self.nvf_build_list_inline(&manifest, left);
+        // Then the pipeline list, in what is left of the frame's budget (`nvf_build_list_inline`):
+        // under a loading screen, or while the player idles in a menu (`nvf_set_list_idle`).
+        if let Some(manifest) = self.nvf_manifest.clone() {
+            if paced {
+                let left = NVF_SCREEN_FRAME_BUDGET.saturating_sub(began.elapsed());
+                self.nvf_build_list_inline(&manifest, left, true);
+            } else if let Some(budget) = nvf_list_idle_budget() {
+                let left = budget.saturating_sub(began.elapsed());
+                self.nvf_build_list_inline(&manifest, left, false);
+            }
         }
     }
 
@@ -1291,6 +1301,17 @@ impl PipelineCache {
                 .map(PipelineTaskOutput::into_inner)
             {
                 Some(Ok(pipeline)) => {
+                    if nvf_timing::enabled() {
+                        bevy_log::info!(
+                            "pipeline ready: {}",
+                            match &cached_pipeline.descriptor {
+                                PipelineDescriptor::RenderPipelineDescriptor(d) => d.label.as_deref(),
+                                PipelineDescriptor::ComputePipelineDescriptor(d) => d.label.as_deref(),
+                                PipelineDescriptor::MeshPipelineDescriptor(d) => d.label.as_deref(),
+                            }
+                            .unwrap_or("(no label)")
+                        );
+                    }
                     cached_pipeline.state = CachedPipelineState::Ok(pipeline);
                     return;
                 }
@@ -1394,8 +1415,15 @@ impl PipelineCache {
     /// left of [`NVF_SCREEN_FRAME_BUDGET`] after the game's own, and for at most
     /// [`NVF_LIST_SCREEN_BUDGET`] a screen. With Metal's own shader cache
     /// warm a listed pipeline takes about 0.2 ms; with it cold (a new build) tens to hundreds.
-    fn nvf_build_list_inline(&self, manifest: &Arc<PipelineManifest>, budget: core::time::Duration) {
-        let budget = budget.min(nvf_list_screen_left());
+    ///
+    /// Also while the player idles in a menu (`under_screen` false, `nvf_set_list_idle`): the
+    /// same build, in what is left of the idle frame's budget after the game's own pipelines
+    /// (which are not paced there), with no per-screen cap. The game's own pipelines, and with
+    /// them the GPU preprocessing chain's, are made as on any frame, so the chain gate
+    /// (bevy_pbr `gpu_preprocess.rs`, `pipelines_are_loaded`) holds as it does in play; a
+    /// listed pipeline is handed to the game only when it asks for it.
+    fn nvf_build_list_inline(&self, manifest: &Arc<PipelineManifest>, budget: core::time::Duration, under_screen: bool) {
+        let budget = if under_screen { budget.min(nvf_list_screen_left()) } else { budget };
         if !manifest.loaded() || manifest.queued() == 0 || budget.is_zero() {
             return;
         }
@@ -1427,8 +1455,10 @@ impl PipelineCache {
                 job.build(entry);
             }
         }
-        manifest.add_inline_time(began.elapsed());
-        NVF_LIST_SCREEN_US.fetch_add(began.elapsed().as_micros() as u64, core::sync::atomic::Ordering::Relaxed);
+        manifest.add_inline_time(began.elapsed(), under_screen);
+        if under_screen {
+            NVF_LIST_SCREEN_US.fetch_add(began.elapsed().as_micros() as u64, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn process_pipeline_queue_system(mut cache: ResMut<Self>) {
@@ -1750,11 +1780,7 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn create_pipeline_task(
     id: CachedPipelineId,
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
@@ -1771,6 +1797,8 @@ fn create_pipeline_task(
             .unwrap_or_else(PoisonError::into_inner);
         PipelineTaskOutput(Some(bevy_tasks::block_on(task)))
     };
+    #[cfg(target_os = "macos")]
+    let sync = sync || !nvf_metal_async();
     if !sync {
         if let Some(pool) = nvf_compile_pool() {
             // NVForever compile order: the task waits in our own queue, and one turn on the
@@ -1800,7 +1828,7 @@ struct NvfWaiting<T> {
     first: Vec<CachedPipelineId>,
 }
 
-#[allow(dead_code, reason = "only the compile pool queues tasks; macOS and wasm have none")]
+#[allow(dead_code, reason = "only the compile pool queues tasks; wasm has none")]
 impl<T> NvfCompileQueue<T> {
     /// An empty queue.
     pub const fn new() -> Self {
@@ -1831,6 +1859,13 @@ impl<T> NvfCompileQueue<T> {
         let at = if first.is_empty() { 0 } else { tasks.iter().position(|(id, _)| first.contains(id)).unwrap_or(0) };
         tasks.remove(at).map(|(_, task)| task)
     }
+
+    /// This pipeline's task, if it still waits: out of its turn, for a thread that waits for it.
+    pub fn take(&self, id: CachedPipelineId) -> Option<T> {
+        let mut waiting = self.waiting();
+        let at = waiting.tasks.iter().position(|(waits, _)| *waits == id)?;
+        waiting.tasks.remove(at).map(|(_, task)| task)
+    }
 }
 
 #[allow(dead_code, reason = "as above")]
@@ -1839,6 +1874,15 @@ impl NvfCompileQueue<async_task::Runnable> {
         // Taken before it runs: the lock is not held while the driver compiles.
         let next = self.next();
         if let Some(runnable) = next {
+            runnable.run();
+        }
+    }
+
+    /// Run this pipeline's task on the calling thread, if no thread of the pool has it yet. The
+    /// turn asked for with it then runs another task, or none.
+    fn run_now(&self, id: CachedPipelineId) {
+        let taken = self.take(id);
+        if let Some(runnable) = taken {
             runnable.run();
         }
     }
@@ -1858,11 +1902,7 @@ fn nvf_compile_queue() -> &'static NvfCompileQueue<async_task::Runnable> {
 /// quarter of the logical cores, from 2 to 8 threads; `NVF_PIPELINE_THREADS=<n>` sets it,
 /// and 0 compiles on the async compute pool as upstream does. Its threads sleep when nothing
 /// compiles; with the driver's cache warm a pipeline takes them a few milliseconds.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn nvf_compile_pool() -> Option<&'static bevy_tasks::TaskPool> {
     static POOL: std::sync::OnceLock<Option<bevy_tasks::TaskPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -1930,6 +1970,42 @@ pub fn nvf_list_screen_time_left() -> bool {
     !nvf_list_screen_left().is_zero()
 }
 
+/// NVForever (macOS): the player idles in a menu that holds the game (set by nvforever,
+/// `pipeline_disk_cache.rs` `list_idle`): the main menu, the pause menu, and optionally the
+/// Pip-Boy and the other tile menus. The render thread then builds the pipeline list in what
+/// is left of [`nvf_list_idle_frame_budget`] a frame (`process_queue`).
+static NVF_LIST_IDLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// NVForever: tell the pipeline cache whether the player idles in a menu (macOS: the pipeline
+/// list is built then, `nvf_build_list_inline`; elsewhere it does nothing, the list's pool
+/// builds it from the start of the run).
+pub fn nvf_set_list_idle(idle: bool) {
+    NVF_LIST_IDLE.store(idle, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// NVForever (macOS): the render thread's time a frame for the pipeline list while the player
+/// idles in a menu: `NVF_LIST_IDLE_MS` (0: never at idle), else 50 ms, as under a loading screen
+/// ([`NVF_SCREEN_FRAME_BUDGET`]) [design 2026-12-17: about 20 frames a second for a menu that
+/// holds the game; one cold pipeline can still take 0.5-1 s alone].
+pub fn nvf_list_idle_frame_budget() -> core::time::Duration {
+    static BUDGET: std::sync::OnceLock<core::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| nvf_parse_idle_ms(std::env::var("NVF_LIST_IDLE_MS").ok().as_deref()))
+}
+
+fn nvf_parse_idle_ms(setting: Option<&str>) -> core::time::Duration {
+    let ms = setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(NVF_SCREEN_FRAME_BUDGET.as_millis() as u64, |ms| ms.min(1000));
+    core::time::Duration::from_millis(ms)
+}
+
+/// NVForever (macOS): this frame's budget for the pipeline list at idle, if the player idles
+/// in a menu and no loading screen is up.
+fn nvf_list_idle_budget() -> Option<core::time::Duration> {
+    let idle = cfg!(target_os = "macos")
+        && NVF_LIST_IDLE.load(core::sync::atomic::Ordering::Relaxed)
+        && !NVF_LOADING_SCREEN.load(core::sync::atomic::Ordering::Relaxed);
+    idle.then(nvf_list_idle_frame_budget).filter(|b| !b.is_zero())
+}
+
 /// NVForever: whether the render thread paces pipeline creates now (macOS, a loading screen
 /// up). The screen then also waits for the pipeline list (nvforever `pipeline_gate::count`).
 pub fn nvf_screen_paced() -> bool {
@@ -1981,11 +2057,26 @@ fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
     None
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    not(feature = "multi_threaded")
-))]
+/// NVForever (macOS): pipelines are created on the compile pool (`nvf_compile_pool`), as on
+/// other platforms, not on the render thread, where each new one held up a frame. In November
+/// 2026 (v0.8.1) async creation faulted the GPU ("BIF0 page fault"); December's faults with
+/// that signature came from GPU preprocessing passes running with only part of their pipeline
+/// chain created, gated since #5899, and with that gate none was seen again [observed: M5 Pro,
+/// 34 runs to 2026-12-18 and every run since; other Macs not tried]. `NVF_ASYNC_PIPELINES=0`
+/// goes back to the render thread.
+#[cfg(all(target_os = "macos", feature = "multi_threaded"))]
+pub fn nvf_metal_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("NVF_ASYNC_PIPELINES").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            bevy_log::info!("pipeline compile: on the render thread (NVF_ASYNC_PIPELINES=0)");
+        }
+        on
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
 fn create_pipeline_task(
     _id: CachedPipelineId,
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
@@ -2049,6 +2140,25 @@ mod task_output_tests {
         assert_eq!((bevy_tasks::block_on(a), bevy_tasks::block_on(c)), (0, 2));
     }
 
+    #[test]
+    fn a_task_waited_for_runs_out_of_its_turn_and_once() {
+        let queue: &'static super::NvfCompileQueue<async_task::Runnable> = Box::leak(Box::new(super::NvfCompileQueue::new()));
+        let spawn = |id: usize| {
+            let (runnable, task) = async_task::spawn(async move { id }, move |r| queue.push(id, r));
+            runnable.schedule();
+            task
+        };
+        let (a, b) = (spawn(0), spawn(1));
+        queue.run_now(1);
+        assert!(b.is_finished() && !a.is_finished(), "the last in line, before the first");
+        queue.run_now(1);
+        assert!(!a.is_finished(), "gone from the queue: nothing else is taken for it");
+        queue.run_next();
+        queue.run_next();
+        assert!(queue.next().is_none());
+        assert_eq!((bevy_tasks::block_on(a), bevy_tasks::block_on(b)), (0, 1));
+    }
+
     // NVForever compile pool.
     #[test]
     fn the_compile_pool_has_a_quarter_of_the_cores_within_two_to_eight() {
@@ -2059,5 +2169,16 @@ mod task_output_tests {
         assert_eq!(nvf_compile_threads(Some("12"), 4), 12, "the setting wins");
         assert_eq!(nvf_compile_threads(Some("0"), 32), 0, "0: the async compute pool");
         assert_eq!(nvf_compile_threads(Some("many"), 32), 8, "not a number: the default");
+    }
+
+    #[test]
+    fn the_idle_budget_reads_its_setting() {
+        use super::nvf_parse_idle_ms;
+        use core::time::Duration;
+        assert_eq!(nvf_parse_idle_ms(None), Duration::from_millis(50), "as under a screen");
+        assert_eq!(nvf_parse_idle_ms(Some("0")), Duration::ZERO, "off");
+        assert_eq!(nvf_parse_idle_ms(Some(" 25 ")), Duration::from_millis(25));
+        assert_eq!(nvf_parse_idle_ms(Some("5000")), Duration::from_millis(1000), "capped");
+        assert_eq!(nvf_parse_idle_ms(Some("lots")), Duration::from_millis(50), "not a number: the default");
     }
 }
