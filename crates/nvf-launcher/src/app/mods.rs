@@ -144,7 +144,7 @@ impl App {
         if let Some(name) = switch_to {
             self.profile_pick = Some(name.clone());
             self.profile_name = name;
-            self.profile_delete_ask = false;
+            self.profile_delete_ask = None;
             self.load_chosen_profile();
         }
     }

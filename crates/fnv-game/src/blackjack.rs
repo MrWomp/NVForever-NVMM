@@ -4,7 +4,6 @@
 //! engine draws the table and moves the chips (nvf-minigames `blackjack`).
 
 use crate::casino::Feel;
-use crate::game::Game;
 use fnv_sim::FormId;
 
 pub use crate::casino::{add_earnings, bans_at_max, opening, winnings_level, CasinoDef, Closed};
@@ -14,9 +13,6 @@ use rand_core::RngCore;
 
 pub mod shared;
 
-/// The help message shown the first time the menu opens (blackjack.md §5) [observed:
-/// FalloutNV.esm MESG `HelpBlackjack`, flags Message Box and Auto Display].
-pub const HELP_MESSAGE: FormId = FormId(0x0017_2094);
 /// The menu's code to scripts (blackjack.md §1) [documented: GECK wiki MenuMode /
 /// `fnv_ui::value::MENU_CLASSES`, `BlackJackMenu = 1081`].
 pub const MENU_CODE: u16 = 1081;
@@ -727,18 +723,6 @@ fn natural_wins(bet: u32, payout: f32) -> u32 {
 pub fn dealer_stands(cards: &[Card], stay_soft17: bool) -> bool {
     let (t, soft) = total(cards);
     t > 17 || (t == 17 && (!soft || stay_soft17))
-}
-
-/// The help message to show as the menu opens, the first time only (as lockpicking's).
-pub fn first_help(g: &mut Game) -> Option<(String, String)> {
-    // The player's tweak: no first-time help [design: docs/design/tweaks.md].
-    if g.player.blackjack_help_shown || g.tweaks.no_tutorials {
-        return None;
-    }
-    let m = g.data.messages.get(&HELP_MESSAGE)?;
-    let text = m.text.clone()?;
-    g.player.blackjack_help_shown = true;
-    Some((m.title.clone().unwrap_or_default(), text))
 }
 
 /// A request from ShowBlackJackMenuParams (blackjack.md §1); the engine opens the menu.

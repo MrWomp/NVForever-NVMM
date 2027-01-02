@@ -1,7 +1,7 @@
 //! The blackjack menu's text and buttons as `menus\black_jack_menu.xml` sets them out
 //! [documented, unless tagged], over the table's picture ([`super::BlackjackView`], drawn
 //! by the engine). Lengths are the interface's units (960 to the view's height); the
-//! fonts, lines and help box are the lockpicking menu's (`nvf_play::lockpick::screen`), whose
+//! fonts and lines are the lockpicking menu's (`nvf_play::lockpick::screen`), whose
 //! file lays out its information box the same way.
 //!
 //! - The information box: 400 × 175, 10 in from the main rectangle's left and bottom, the
@@ -23,7 +23,6 @@ use nvf_play::pause::AidTime;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_play::ui_pointer::Button;
-use bevy::window::PrimaryWindow;
 use fnv_util::words::{tr, trf};
 use nvf_assets::GameData;
 
@@ -51,8 +50,6 @@ const LINE_H: f32 = 30.0;
 /// How dark the world is behind the table's picture [design: as the lockpicking menu].
 const SHADE: f32 = 1.0;
 const SHADE_WITHOUT_VIEW: f32 = 0.88;
-/// The table under the help box [observed: lockpicking's help, as bright].
-const UNDER_HELP: f32 = 0.47;
 
 #[derive(Component)]
 pub struct BlackjackRoot;
@@ -66,10 +63,10 @@ pub struct BlackjackButton(pub BlackjackInput);
 pub struct DrawnAlpha(f32);
 
 /// What the screen shows; drawn again when it changes.
-fn view_key(s: &Session, now: f32, has_view: bool, view_w: f32) -> String {
+fn view_key(s: &Session, now: f32, has_view: bool) -> String {
     let labels: Vec<&str> = s.buttons().iter().map(|b| b.as_ref().map_or("-", |b| b.0)).collect();
     format!(
-        "{}:{}:{}:{:?}:{}:{}:{}:{}:{view_w:.0}:{:?}:{:?}",
+        "{}:{}:{}:{:?}:{}:{}:{}:{:?}:{:?}",
         shown_bet(s),
         s.chips,
         s.earnings,
@@ -77,7 +74,6 @@ fn view_key(s: &Session, now: f32, has_view: bool, view_w: f32) -> String {
         labels.join("|"),
         s.busy(now),
         has_view,
-        s.help.is_some(),
         nvf_play::pad::labels(),
         s.table_lines(),
     )
@@ -103,17 +99,12 @@ fn shown_bet(s: &Session) -> u32 {
     }
 }
 
-fn view_width(window: Option<&Window>) -> f32 {
-    window.map_or(960.0 * 16.0 / 9.0, |w| 960.0 * w.width() / w.height().max(1.0))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     mut commands: Commands,
     screen: Res<BlackjackScreen>,
     view: Option<Res<BlackjackView>>,
     data: Option<Res<GameData>>,
-    window: Query<&Window, With<PrimaryWindow>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<nvf_play::pad::PadGlyphs>,
@@ -122,12 +113,10 @@ pub fn draw(
     (mut kit, mut shown): (Local<nvf_play::interface::Kept<Kit>>, Local<Option<String>>),
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
 ) {
-    let view_w = view_width(window.single().ok());
     let now = time.elapsed_secs();
     let total = tweaks.is_some_and(|t| t.blackjack_total);
-    // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
-    // for them (`nvf_play::lockpick::help`).
-    let key = screen.0.as_ref().map(|s| format!("{}:{:?}:{:?}", view_key(s, now, view.is_some(), view_w), total.then(|| hand_line(s)).flatten(), nvf_play::interface::view_px()));
+    // The view's pixels too: the Sharp drawings are made for them.
+    let key = screen.0.as_ref().map(|s| format!("{}:{:?}:{:?}", view_key(s, now, view.is_some()), total.then(|| hand_line(s)).flatten(), nvf_play::interface::view_px()));
     if key == *shown {
         return;
     }
@@ -143,24 +132,23 @@ pub fn draw(
     }
     let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
     let mut c = Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    spawn(&mut commands, &mut c, s, view.as_deref(), view_w, now, total);
+    spawn(&mut commands, &mut c, s, view.as_deref(), now, total);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&BlackjackView>, view_w: f32, now: f32, total: bool) {
+fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&BlackjackView>, now: f32, total: bool) {
     let bright = amber(255.0);
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     let mut root = commands.spawn((BlackjackRoot, full.clone(), GlobalZIndex(106)));
     match view.map(|v| v.image.clone()) {
-        // The table in the world: the room shows through, dimmed under the help box.
+        // The table in the world: the room shows through.
         Some(None) => {
-            root.insert(BackgroundColor(if s.help.is_some() { Color::srgba(0.0, 0.0, 0.0, 1.0 - UNDER_HELP) } else { Color::NONE }));
+            root.insert(BackgroundColor(Color::NONE));
         }
         Some(Some(image)) => {
             root.insert(BackgroundColor(Color::srgba(0.0, 0.0, 0.0, SHADE)));
-            let light = if s.help.is_some() { UNDER_HELP } else { 1.0 };
             root.with_children(|r| {
-                r.spawn((full.clone(), ImageNode { color: Color::srgb(light, light, light), ..ImageNode::new(image) }));
+                r.spawn((full.clone(), ImageNode::new(image)));
             });
         }
         None => {
@@ -244,9 +232,6 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Blackj
                 });
             }
         });
-        if let Some(h) = &s.help {
-            nvf_play::lockpick::help::spawn(r, c, h, view_w);
-        }
     }));
 }
 

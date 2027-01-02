@@ -130,10 +130,12 @@ impl NvseJip11Game for Game<'_> {
         self.other.jip11.penetrated.insert(target, penetrated);
     }
 
-    /// Compatibility wrapper comparing `(raw - dt)` against `0.2 * raw` when no DR is
-    /// supplied (`GetArmourPenetrated`).
+    /// Compatibility wrapper comparing `(raw - dt)` against the least share armour lets
+    /// through (`fMinDamMultiplier`, 0.2 in the game) when no DR is supplied
+    /// (`GetArmourPenetrated`).
     fn note_armour_hit(&mut self, target: FormId, raw: f64, dt: f64) {
-        self.note_armour_penetrated(target, (raw - dt) > raw * 0.2);
+        let least = self.world.setting_f32("fMinDamMultiplier").map_or(0.2, f64::from).max(0.0);
+        self.note_armour_penetrated(target, (raw - dt) > raw * least);
     }
 
     /// The player's breath for GetActorDiveBreath: the seconds left, and whether under

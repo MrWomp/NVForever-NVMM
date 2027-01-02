@@ -135,14 +135,14 @@ const WEAPON_MELEE: u32 = 22;
 const BUY_BASE: f32 = 1.55;
 const BUY_MULT: f32 = -0.45;
 
-/// What `buyer` pays a vendor for one `item`, whole caps: the item's value (SetItemValue's,
-/// else the record's) times `fBarterBuyBase + Barter × fBarterBuyMult / 100` at the
+/// What `buyer` pays a vendor for one `item`, whole caps: the item's value (a script's,
+/// else the record's, `World::effective_worth`) times `fBarterBuyBase + Barter × fBarterBuyMult / 100` at the
 /// buyer's Barter skill, never under the value, rounded to the nearest cap, halves up
 /// [documented: the player's buying price, GECK wiki "Barter System Formula",
 /// barter-menu.md §4; hypothesis: an actor buying on its package pays as the player
 /// would, at its own skill, and condition is not counted].
 pub fn buying_price(game: &mut Game, buyer: FormId, item: FormId) -> u32 {
-    let value = game.forms.item_values.get(&item).copied().or_else(|| game.world.forms.item(item).and_then(|i| i.value)).unwrap_or(0).max(0);
+    let value = game.world.effective_worth(item).unwrap_or(0).max(0);
     let skill = fnv_game::functions::actor_value(game, buyer, fnv_game::actor_values::BARTER).unwrap_or(0.0) as f32;
     let base = game.world.setting_f32("fBarterBuyBase").unwrap_or(BUY_BASE);
     let mult = game.world.setting_f32("fBarterBuyMult").unwrap_or(BUY_MULT);
@@ -997,7 +997,8 @@ impl Ai {
         self.log(game, actor, AiEvent::AmbushWaits { package, hidden: a.hide });
     }
 
-    /// Lying in wait: the first detected enemy inside the trigger location sets it off.
+    /// Lying in wait: the first detected enemy inside the trigger location sets it off, and so
+    /// does a hostile player who comes near ([`Game::ambush_near`]).
     fn ambush_watch(&mut self, game: &mut Game, actor: FormId, package: FormId, a: &Ambush) {
         let feet = self.feet(actor);
         let base = |game: &Game, r: FormId| fnv_game::functions::base_of(game, r);
@@ -1014,7 +1015,12 @@ impl Ai {
         let mut enemy = None;
         for c in candidates {
             let Some(at) = goal::place_of_ref(game, c) else { continue };
-            if at.space != feet.space || !a.trigger.holds_actor(game, feet, c, at) {
+            if at.space != feet.space {
+                continue;
+            }
+            let away = hdist(at.pos, feet.pos).hypot(at.pos[2] - feet.pos[2]);
+            let inside = a.trigger.holds_actor(game, feet, c, at);
+            if !inside && away > fnv_game::awareness::AMBUSH_NEAR {
                 continue;
             }
             let counts = match a.target {
@@ -1022,7 +1028,14 @@ impl Ai {
                 Wanted::Base(b) => base(game, c) == Some(b) || fnv_game::functions::faction_rank(game, c, b) >= 0,
                 _ => game.would_attack(actor, c),
             };
-            if counts && game.spring_ambush(actor, c, anchor, |game, cell, pos| {
+            if !counts {
+                continue;
+            }
+            if game.ambush_near(actor, c, away) {
+                enemy = Some((c, hdist(at.pos, feet.pos)));
+                break;
+            }
+            if inside && game.spring_ambush(actor, c, anchor, |game, cell, pos| {
                 let measured = Place { space: goal::space_of_cell(game.world.placed, cell), pos };
                 measured.space == feet.space && a.trigger.holds_actor(game, feet, c, measured)
             }) {
@@ -1202,6 +1215,15 @@ pub(crate) fn cells_around(game: &Game, centre: Place, radius: f32) -> Vec<FormI
         }
     }
     let mut out: Vec<FormId> = cells.iter().flat_map(|c| refs.by_cell.get(c).into_iter().flatten().copied()).collect();
-    out.extend(game.world.created().filter(|(_, s)| s.cell.is_some_and(|c| cells.contains(&c)) && !s.deleted()).map(|(id, _)| id));
+    // Those created at run time, in FormID order, from the world's index by cell, without
+    // looking through all that were ever made [design].
+    let mut here = Vec::new();
+    for &c in &cells {
+        game.world.changed_in_cell(c, &mut here);
+    }
+    here.retain(|id| id.is_dynamic() && game.world.peek(*id).is_some_and(|s| !s.deleted()));
+    here.sort_unstable();
+    here.dedup();
+    out.extend(here);
     out
 }

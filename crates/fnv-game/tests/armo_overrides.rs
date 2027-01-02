@@ -413,6 +413,9 @@ fn temp_clone_form_armo_is_isolated_in_both_directions_and_equippable() {
     assert!((g.world.effective_armor_dt(clone).unwrap() - 30.0).abs() < 1e-4, "later source DT edit did not leak to clone");
     assert!(!g.world.effective_non_playable(clone), "later source playable edit did not leak to clone");
     assert!((g.world.effective_weight(clone).unwrap() - 2.0).abs() < 1e-4, "later source weight edit did not leak to clone");
+    q(&mut g, "SetValueAlt TestArmorA 5");
+    assert_eq!(g.world.effective_worth(FormId(ARMOR_A)), Some(5));
+    assert_eq!(g.world.effective_worth(clone), Some(1000), "later source price edit did not leak to clone");
 
     // Equip BOTH original (slot 4) and clone (slot 2048, power armor) simultaneously!
     q(&mut g, "SetPCCanUsePowerArmor 1");

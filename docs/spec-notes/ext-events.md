@@ -198,6 +198,15 @@ type-check filters on them [documented: User-Defined Event].
   ignored.** The player is given as `playerref`. Whether an argument is a reference or a
   base form matters (the filter must be the same kind) [documented: SetEventHandler].
   Filtering in the registration is cheaper than inside the handler.
+- **An empty form as a filter** (a reference variable nothing was put in) is no filter
+  here: `"first"` empty with `"second"` set ran for every one hit by that attacker, and
+  either one empty alone for every hit. With SetEventHandlerAlt (§4) it blocks the handler,
+  which still registers with `1` [observed: #11308, 2027-01-01, Fallout: New Vegas
+  1.4.0.525 with the extenders, a test plugin of our own; `OnHit`, one attacker, nine hits
+  on two people, the table is in the issue]. A B42 Quickthrow grenade relies on it. That
+  other events do the same is [hypothesis]; a reference to something deleted was not
+  tried. NVForever keeps the empty filter with the handler, so RemoveEventHandler with the
+  same filters finds it [design].
 - **Priority** (xNVSE 6.2.9): default 1; higher runs first; equal priorities run in
   registration order; any number but **0**, which is reserved as "no priority" and
   refused here; negative numbers allowed, from **-9999 (min) to 9999 (max)**; not
@@ -556,6 +565,10 @@ original game.
 `Game::set_crosshair_ref` performs no type lookup or argument allocation, leaving
 unmodded gameplay unchanged. No third-party mod DLL or extender source code was
 consulted.
+
+[design] The crosshair events run as the frame's scripts do (`script::with_script_world`):
+their handlers read and change the played world (a lock opened in play, a container's
+items), and their ray functions meet the physics world.
 
 ## Named key and gamepad button events (`OnKeyDown`, `OnKeyUp`, `OnButtonDown`, `OnButtonUp`)
 

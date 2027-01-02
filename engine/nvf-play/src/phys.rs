@@ -173,6 +173,9 @@ pub struct PhysState {
     /// Destroyed references whose destruction stage names a model (DSTD's DMDL as stored,
     /// a car's hulk): their collision is built from it ([`destruction_models`]).
     pub destruction_models: HashMap<u32, String>,
+    /// The models scripts gave base forms: collision built from now on is theirs
+    /// ([`PhysState::edited_model_of`]), as the drawing's cells show them.
+    pub base_models: crate::script_draw::EditedModels,
     /// The destruction model each reference was last given collision from.
     built_models: HashMap<u32, String>,
     /// The pose (position, Euler angles) each placed reference's collision was last built
@@ -341,6 +344,7 @@ impl PhysState {
             doors: BTreeMap::new(),
             animated: BTreeMap::new(),
             destruction_models: HashMap::new(),
+            base_models: Default::default(),
             built_models: HashMap::new(),
             built_at: HashMap::new(),
             repose_pending: BTreeMap::new(),
@@ -1852,6 +1856,30 @@ impl PhysState {
         Job { cell, refs, land, lands, surface: crate::smooth_terrain::spec(), poses: Vec::new(), scales: Vec::new(), models }
     }
 
+    /// The model a script gave the base of placed reference `r`, when its collision is built
+    /// from it: not an actor's skeleton, not an item's (whose record can name another model
+    /// for the world), and not a door's, whose bodies follow its own model's sequences
+    /// [design].
+    fn edited_model_of(&self, sim: &SimState, r: u32) -> Option<&str> {
+        if self.base_models.is_empty() {
+            return None;
+        }
+        let base = sim.refs.get(FormId(r))?.base;
+        let path = self.base_models.get(base.0)?;
+        sim.forms.sig(base).is_some_and(|s| !matches!(&s, b"NPC_" | b"CREA" | b"ARMO" | b"WEAP" | b"DOOR")).then_some(path)
+    }
+
+    /// `job` with the models scripts gave its references' bases, for those without a
+    /// destruction model.
+    fn with_edited_models(&self, mut job: Job, sim: &SimState) -> Job {
+        let edited: Vec<(u32, String)> = job.refs.iter().filter(|&&r| job.model_of(r).is_none()).filter_map(|&r| Some((r, self.edited_model_of(sim, r)?.to_string()))).collect();
+        if !edited.is_empty() {
+            job.models.extend(edited);
+            job.models.sort_unstable();
+        }
+        job
+    }
+
     fn source(&self, ctx: &LoadCtx) -> Source {
         Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
     }
@@ -1861,9 +1889,12 @@ impl PhysState {
         let job = with_poses(self.job(ctx.d, cell), ctx.sim);
         #[cfg(test)]
         if let Some(fake) = self.fake {
-            let job = Job { models: self.fake_models(), ..job };
+            let refs = ctx.sim.refs.refs.keys().map(|r| r.0).collect();
+            let models = self.with_edited_models(Job { refs, models: self.fake_models(), ..job.clone() }, ctx.sim).models;
+            let job = Job { models, ..job };
             return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
+        let job = self.with_edited_models(job, ctx.sim);
         let src = self.source(ctx);
         Box::new(move || prepare::guarded_cell(cell, || prepare::cell(&src, &job)))
     }
@@ -2008,6 +2039,8 @@ impl PhysState {
                 return false;
             }
         };
+        // The model its base has now is no destruction model: built as the base's own.
+        let model = model.filter(|m| self.destruction_models.contains_key(&pl.form_id) || self.edited_model_of(ctx.sim, pl.form_id) != Some(m.as_str()));
         match model {
             Some(m) => {
                 self.built_models.insert(pl.form_id, m);
@@ -2059,6 +2092,7 @@ impl PhysState {
         #[cfg(test)]
         if let (Some(fake), Some(&cell)) = (self.fake, self.ref_cell.get(&r)) {
             let job = with_poses(Job { refs: vec![r], models: self.fake_models(), ..self.job(ctx.d, cell) }, ctx.sim);
+            let job = self.with_edited_models(job, ctx.sim);
             let Some(e) = fake(&job).refs.into_iter().find(|e| e.form_id == r) else { return false };
             let shapes = e.shapes;
             return self.apply(ctx, e.placement, |_| shapes.expect("made up with its placement"));
@@ -2076,7 +2110,7 @@ impl PhysState {
             p.scale = s;
         }
         times.records += ms_since(t);
-        let model = self.destruction_models.get(&r).cloned();
+        let model = self.destruction_models.get(&r).map(String::as_str).or_else(|| self.edited_model_of(ctx.sim, r)).map(str::to_string);
         let added = self.apply(ctx, pl, |pl| prepare::reference(&src, pl, model.as_deref(), &mut times));
         self.stats.times.add(&times);
         added
@@ -3126,6 +3160,14 @@ impl PhysState {
         self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?))))
     }
 
+    /// [`PhysState::npc_reach`] from a place `from` where the body itself may not fit
+    /// ([`PhysWorld::character_way_out`]): the ground under one that lies against a wall.
+    pub fn npc_way_out(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
+        let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
+        let &(_, first) = spots.first()?;
+        self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way_out(c, from, s)?))))
+    }
+
     /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way
     /// where the collision is not loaded or it has no character.
     pub fn npc_way(&mut self, id: u32, from: [f32; 3], to: [f32; 3]) -> Result<[f32; 3], Vec<fnv_phys::world::Owner>> {
@@ -3591,6 +3633,7 @@ impl PhysState {
             models: self.models.clone(),
             reach_by_world: self.reach_by_world.clone(),
             destruction_models: self.destruction_models.clone(),
+            base_models: self.base_models.clone(),
             sneak_bounding_box_fix: self.sneak_bounding_box_fix,
             #[cfg(test)]
             fake: self.fake,
@@ -4126,7 +4169,9 @@ fn ref_changed(
 /// `destroyed.rs` swaps the drawn model].
 const DESTRUCTION_LOOK_EVERY: f32 = 0.25;
 
-/// Destroyed references collide as their destruction model ([`PhysState::set_destruction_models`]).
+/// Destroyed references collide as their destruction model ([`PhysState::set_destruction_models`]),
+/// and collision built from now on is of the models scripts gave base forms
+/// ([`PhysState::base_models`]: two numbers compared while none changed).
 fn destruction_models(
     time: Res<Time>,
     mut wait: Local<f32>,
@@ -4136,12 +4181,23 @@ fn destruction_models(
     data: Option<Res<GameData>>,
     (mut phys, mut staged): (ResMut<PhysState>, ResMut<StagedPhys>),
 ) {
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    if let Some(game) = game {
+        if phys.base_models.stale(game) {
+            phys.base_models.sync(game);
+        }
+        if staged.0.as_deref().is_some_and(|s| s.base_models.stale(game)) {
+            if let Some(s) = staged.0.as_deref_mut() {
+                s.base_models.sync(game);
+            }
+        }
+    }
     *wait -= time.delta_secs();
     if *wait > 0.0 {
         return;
     }
     *wait = DESTRUCTION_LOOK_EVERY;
-    let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
+    let Some(game) = game else { return };
     let want: HashMap<u32, String> = game.damaged_refs().filter_map(|r| game.destruction_model(r).map(|m| (r.0, m.to_string()))).collect();
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // The staged place's references too (seamless doors, #5771): its cells hold what door

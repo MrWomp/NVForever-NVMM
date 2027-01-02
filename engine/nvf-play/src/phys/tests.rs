@@ -456,6 +456,55 @@ fn a_destroyed_reference_collides_as_its_destruction_model_and_back() {
     assert_eq!(p.built_model(far), None);
 }
 
+/// Collision built after a script gave a static's base another model is that model's, and is
+/// not taken for a destruction model's; one built from a model the script took back
+/// meanwhile is built again. A door keeps its own.
+#[test]
+fn collision_is_built_from_the_model_a_script_gave_the_base() {
+    use crate::script_draw::EditedModels;
+    let (lamp, wall, gate) = (fake_ref(0, 0, 1), fake_ref(0, 0, 2), fake_ref(0, 0, 3));
+    let (mut forms, mut refs) = (FormStore::default(), RefTable::default());
+    for (id, base, sig) in [(lamp, 0x10, b"STAT"), (wall, 0x11, b"STAT"), (gate, 0x12, b"DOOR")] {
+        forms.sigs.insert(FormId(base), *sig);
+        refs.refs.insert(FormId(id), fnv_sim::refs::PlacedRef { base: FormId(base), ..crate::sim::placed_ref(id) });
+    }
+    let (forms, refs): (&'static FormStore, &'static RefTable) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)));
+    let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+    let d = play_data();
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let cell = PhysCell::Exterior(0, 0);
+    let edits = || EditedModels::new(HashMap::from([(0x10, "lit.nif".to_string()), (0x12, "gate.nif".to_string())]));
+    let job = |models: Vec<(u32, String)>| Job { cell, refs: vec![lamp, wall, gate], land: None, lands: Default::default(), surface: fnv_world::land_surface::SurfaceSpec::Stored, poses: Vec::new(), scales: Vec::new(), models };
+
+    let mut p = state(true);
+    assert!(p.with_edited_models(job(Vec::new()), &sim).models.is_empty());
+    p.base_models = edits();
+    assert_eq!(p.with_edited_models(job(Vec::new()), &sim).models, [(lamp, "lit.nif".to_string())]);
+    let hulk = vec![(lamp, "hulk.nif".to_string())];
+    assert_eq!(p.with_edited_models(job(hulk.clone()), &sim).models, hulk, "a destruction model comes first");
+
+    p.load(&ctx, cell);
+    assert!(p.has_collision(lamp));
+    assert_eq!(p.built_model(lamp), None);
+    let built = p.refs_built;
+    p.set_destruction_models(&ctx, HashMap::new());
+    assert_eq!(p.refs_built, built, "nothing to build again");
+    p.set_destruction_models(&ctx, hulk.iter().cloned().collect());
+    assert_eq!(p.built_model(lamp), Some("hulk.nif"));
+    p.set_destruction_models(&ctx, HashMap::new());
+    assert_eq!((p.built_model(lamp), p.refs_built), (None, built + 2));
+
+    // Taken back while the cell was being prepared.
+    let mut p = state(true);
+    p.base_models = edits();
+    let ready = p.work(&ctx, cell)();
+    p.base_models = EditedModels::default();
+    p.insert(&ctx, ready);
+    assert_eq!(p.built_model(lamp), Some("lit.nif"));
+    p.set_destruction_models(&ctx, HashMap::new());
+    assert_eq!(p.built_model(lamp), None);
+}
+
 #[test]
 fn a_job_knows_its_references_destruction_models() {
     let job = Job { cell: PhysCell::Exterior(0, 0), refs: vec![1, 5, 9], land: None, lands: Default::default(), surface: fnv_world::land_surface::SurfaceSpec::Stored, poses: Vec::new(), scales: Vec::new(), models: vec![(5, "a.nif".into()), (9, "b.nif".into())] };

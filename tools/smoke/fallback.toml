@@ -76,8 +76,8 @@ why = "#6949: the launcher's styles and button pictures. No scenario starts the 
 paths = [
   "crates/nvf-launcher/src/motion.rs",
   "crates/nvf-launcher/src/app/parts.rs", "crates/nvf-launcher/src/app/styles.rs", "crates/nvf-launcher/src/blend.rs",
-  "crates/nvf-launcher/src/button_look.rs", "crates/nvf-launcher/src/skin.rs", "crates/nvf-launcher/src/skin_geometry.rs",
-  "crates/nvf-launcher/src/skin_paint.rs",
+  "crates/nvf-launcher/src/button_look.rs", "crates/nvf-launcher/src/skin.rs", "crates/nvf-launcher/src/skin_anim.rs",
+  "crates/nvf-launcher/src/skin_geometry.rs", "crates/nvf-launcher/src/skin_paint.rs",
 ]
 scenarios = ["settings-launcher-menu"]
 

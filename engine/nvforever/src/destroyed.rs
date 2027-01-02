@@ -6,6 +6,11 @@
 //!   model drawn in their place under its cell, and the streamer keeps the model for it
 //!   (`Streamer::model_overrides`), so the cell drawn again later draws the hulk too, as
 //!   does a loaded save. ClearDestruction brings the intact model back the same way.
+//! - **Models scripts gave base forms** (SetModelPath): the streamers keep them
+//!   ([`sync_base_models`], `Streamer::base_models`), so what is drawn from then on shows
+//!   them, the place a load during play starts in included ([`carry_base_models`]); a
+//!   reference drawn already is drawn again when a script asks for it (Update3D,
+//!   Update3DAlt: `nvf_play::script_draw::ModelRefresh`, docs/spec-notes/update3d.md).
 //! - **Shapes below a damage-stage node** (`BSDamageStage`, `nvf_assets::model::
 //!   damage_stages_of`) are drawn only while the reference's model damage stage is in the
 //!   node's range ([`StagedShape`]) [hypothesis: as the add-on nodes below it,
@@ -16,14 +21,15 @@
 //! again`; `damage stage: <ref> shape <name> shown/hidden at model stage <n>`.
 
 use fnv_extender::traits::*;
-use crate::world::{base_object_with_model, ref_affine, spawn_model, CellEntity, SpawnMode, Streamer, WorldData};
+use crate::world::{base_object_with_model, ref_affine, spawn_model, CellEntity, SpawnMode, StagedStreamer, Streamer, WorldData};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_world::placed::base_object;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
+use nvf_play::script_draw::EditedModels;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// How often the damaged references' models are looked at, seconds [design].
 const LOOK_EVERY: f32 = 0.25;
@@ -47,12 +53,78 @@ pub struct DestroyedPlugin;
 
 impl Plugin for DestroyedPlugin {
     fn build(&self, app: &mut App) {
+        // Before the frame's travels and streaming.
+        app.add_systems(PreUpdate, sync_base_models);
         // After the full-detail ring streams its cells and before fade_ring gives its
         // cells' new meshes their range (#5047). The swap comes after the intact model's
         // smoke is switched off: the look that finds the wreck can fall in the very frame
         // the stage changes, and the model would go with its smoke still on (#10204).
         app.add_systems(Update, (staged_shapes, swap_models.after(crate::particles::staged_addons)).after(crate::world::stream).after(crate::full_detail::stream).before(crate::full_detail::fade_ring));
     }
+}
+
+/// Give the streamers the model paths scripts set on base forms when they changed, and have
+/// the cells read ahead wait for the new models too. Two numbers compared while nothing
+/// changed.
+fn sync_base_models(script: Option<Res<ScriptState>>, world: Res<WorldData>, mut streamer: ResMut<Streamer>, staged: Option<ResMut<StagedStreamer>>, ring: Option<ResMut<crate::full_detail::FullDetailRing>>) {
+    let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
+    if !streamer.base_models.stale(game) {
+        return;
+    }
+    let streamer = &mut *streamer;
+    let Some(before) = streamer.base_models.sync(game) else { return };
+    let now = streamer.base_models.clone();
+    let changed = now.changed(&before);
+    debug!("models: scripts changed the model of {} base form(s)", changed.len());
+    let mut instead: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for &b in &changed {
+        let Some(own) = base_object(world.lo, world.schema, b) else { continue };
+        let Some(to) = now.apply(own.clone()).world_model_path() else { continue };
+        for from in [own.world_model_path(), before.apply(own).world_model_path()].into_iter().flatten() {
+            if from != to {
+                instead.entry(fnv_vfs::normalize(&from)).or_default().insert(to.clone());
+            }
+        }
+    }
+    streamer.ahead.remodel(&instead);
+    if let Some(mut ring) = ring {
+        ring.remodel(&instead);
+    }
+    if let Some(mut staged) = staged {
+        staged.0.ahead.remodel(&instead);
+        staged.0.base_models = now;
+    }
+}
+
+/// Give the streamer and the collision the model paths scripts set before the load
+/// (`nvf_play::session_edits`) at the start: the place the save is in can be drawn before the
+/// scripts' data is in, and nothing draws it again once [`sync_base_models`] has the same
+/// paths.
+pub fn carry_base_models(world: &mut World, models: EditedModels) {
+    if models.is_empty() {
+        return;
+    }
+    if let Some(mut phys) = world.get_resource_mut::<nvf_play::phys::PhysState>() {
+        phys.base_models = models.clone();
+    }
+    if let Some(mut streamer) = world.get_resource_mut::<Streamer>() {
+        streamer.base_models = models;
+    }
+}
+
+/// The entities `drawn` lists (entity, reference, parent) of each reference in `ids` whose
+/// parent `keep` takes, in one pass and in the order listed.
+fn drawn_by_reference(ids: &BTreeSet<u32>, drawn: impl Iterator<Item = (Entity, u32, Entity)>, keep: impl Fn(Entity) -> bool) -> HashMap<u32, Vec<(Entity, Entity)>> {
+    let mut out: HashMap<u32, Vec<(Entity, Entity)>> = HashMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    for (e, r, parent) in drawn.filter(|(_, r, _)| ids.contains(r)) {
+        if keep(parent) {
+            out.entry(r).or_default().push((e, parent));
+        }
+    }
+    out
 }
 
 /// Show and hide staged shapes as their references' model damage stages change.
@@ -113,7 +185,7 @@ fn swap_models(
     mut refresh: Option<ResMut<nvf_play::script_draw::ModelRefresh>>,
 ) {
     *wait -= time.delta_secs();
-    let requests = refresh.as_ref().into_iter().flat_map(|b| b.ids()).collect::<std::collections::BTreeSet<_>>();
+    let requests = refresh.as_ref().into_iter().flat_map(|b| b.ids()).collect::<BTreeSet<_>>();
     if *wait > 0.0 && requests.is_empty() {
         return;
     }
@@ -126,7 +198,7 @@ fn swap_models(
             want.insert(r.0, m.clone());
         }
     }
-    let changed: std::collections::BTreeSet<u32> = want
+    let changed: BTreeSet<u32> = want
         .keys()
         .chain(streamer.model_overrides.keys())
         .copied()
@@ -136,16 +208,18 @@ fn swap_models(
         streamer.model_overrides = want.clone();
     }
     let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
-    for &r in changed.union(&requests) {
+    let due: BTreeSet<u32> = changed.union(&requests).copied().collect();
+    // Their entities directly under a cell (a static model's shapes, a rig's root).
+    let mut in_cells = drawn_by_reference(&due, drawn.iter().map(|(e, v, c)| (e, v.0, c.parent())), |p| cells.contains(p));
+    for &r in &due {
         // The full-detail ring's copies are redrawn below, once their model is prepared.
         if let Some(ring) = ring.as_deref_mut().filter(|ring| ring.radius > 0 || !ring.cells.is_empty()) {
             ring.pending_swaps.insert(r);
         }
-        // Its entities directly under a cell (a static model's shapes, a rig's root).
-        let mine: Vec<(Entity, Entity)> = drawn.iter().filter(|(_, v, c)| v.0 == r && cells.contains(c.parent())).map(|(e, _, c)| (e, c.parent())).collect();
+        let mine = in_cells.remove(&r).unwrap_or_default();
         let Some(&(_, cell_e)) = mine.first() else { continue };
         let (Ok(cell), Some(mut p)) = (cells.get(cell_e), world.index.placement(world.lo, world.schema, r)) else { continue };
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| streamer.base_models.apply(b)) else { continue };
         if matches!(&base.sig, b"NPC_" | b"CREA") {
             continue;
         }
@@ -179,12 +253,13 @@ fn swap_models(
     // empty) leaves the old copy in place (`full_detail::swap_outcome`).
     let Some(ring) = ring.as_deref_mut().filter(|r| !r.pending_swaps.is_empty()) else { return };
     let started = std::time::Instant::now();
-    for r in std::mem::take(&mut ring.pending_swaps) {
+    let swaps = std::mem::take(&mut ring.pending_swaps);
+    let mut in_ring = drawn_by_reference(&swaps, drawn.iter().map(|(e, v, c)| (e, v.0, c.parent())), |p| ring_cells.contains(p) && ring.owns(p));
+    for r in swaps {
         let Some(p) = world.index.placement(world.lo, world.schema, r) else { continue };
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
-        // A ring swap may span frames. Resolve a live MODL again after preparation.
-        let base = match streamer.model_overrides.get(&r).map(String::as_str)
-            .or_else(|| nvf_play::script_draw::edited_model(game, fnv_sim::FormId(r))) {
+        // A ring swap may span frames: the base's model is the one scripts set by now.
+        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| streamer.base_models.apply(b)) else { continue };
+        let base = match streamer.model_overrides.get(&r) {
             Some(m) => base_object_with_model(base, m),
             None => base,
         };
@@ -192,8 +267,8 @@ fn swap_models(
         // ring cells where its model spawned no shape before. A reference of a type the
         // ring never draws (an actor) has neither: a swap never draws it there.
         let mut targets: HashMap<Entity, Vec<Entity>> = HashMap::new();
-        for (e, _, c) in drawn.iter().filter(|(_, v, c)| v.0 == r && ring_cells.contains(c.parent()) && ring.owns(c.parent())) {
-            targets.entry(c.parent()).or_default().push(e);
+        for (e, parent) in in_ring.remove(&r).unwrap_or_default() {
+            targets.entry(parent).or_default().push(e);
         }
         for e in ring.retry_holders(r) {
             targets.entry(e).or_default();
@@ -228,8 +303,168 @@ fn swap_models(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::outfits::tests::{asset_fixture, empty_world_data, TestFiles};
+    use crate::water::{WaterCache, WaterCtx, WaterMaterial};
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::render::storage::ShaderBuffer;
+    use fnv_sim::{FormId, FormStore, RefTable, SimConfig};
+    use nvf_play::script::with_world;
+    use nvf_play::script_draw::{collect_refreshes, tests::{play_over, record, sub, top}, ModelRefresh};
+    use nvf_play::sim::SimState;
+
+    pub(crate) const LAMP: u32 = 0x100;
+    /// Two references of the lamp.
+    pub(crate) const LAMP_REF: u32 = 0x301;
+    pub(crate) const OTHER_REF: u32 = 0x302;
+
+    /// One static ("TestLamp", drawn from `bare.nif`) with two references, the assets to
+    /// draw it and `pack.nif`, the game over the same plugin, and the systems that follow
+    /// what its scripts do to models.
+    pub(crate) fn lamp_app() -> (App, TestFiles) {
+        const CELL: u32 = 0x200;
+        let group = |label: [u8; 4], kind: i32, body: &[u8]| [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat();
+        let refr = |id: u32| record(b"REFR", 0, id, &[sub(b"NAME", LAMP.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
+        let label = CELL.to_le_bytes();
+        let refs = group(label, 6, &group(label, 9, &[refr(LAMP_REF), refr(OTHER_REF)].concat()));
+        let cells = [record(b"CELL", 0, CELL, &[sub(b"EDID", b"TestCell\0".to_vec())]), refs].concat();
+        let play = play_over(&[
+            top(b"STAT", &record(b"STAT", 0, LAMP, &[sub(b"EDID", b"TestLamp\0".to_vec()), sub(b"MODL", b"bare.nif\0".to_vec())])),
+            top(b"CELL", &group([0; 4], 2, &group([0; 4], 3, &cells))),
+        ]);
+        let (lo, schema) = (play.0.lo, play.0.schema);
+        let forms: &'static FormStore = Box::leak(Box::new(FormStore::build(lo, schema)));
+        let refs: &'static RefTable = Box::leak(Box::new(RefTable::build(lo, schema)));
+        let (mut app, files) = asset_fixture();
+        app.insert_resource(WorldData { lo, schema, ..empty_world_data() })
+            .insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, SimConfig::default()) })
+            .insert_resource(ScriptState::over_plugins(lo.plugins))
+            .insert_resource(crate::distant_objects::tests::test_streamer())
+            .insert_resource(StagedStreamer(crate::distant_objects::tests::test_streamer()))
+            // As Bevy's VisibilityPlugin, not in this app, has it.
+            .register_required_components::<Mesh3d, Visibility>()
+            .init_resource::<Time>()
+            .init_resource::<ModelRefresh>()
+            .init_resource::<crate::emittance::EmittanceState>()
+            .init_resource::<crate::tree::TreeCache>()
+            .init_resource::<Assets<crate::tree::LeafMaterial>>()
+            .init_resource::<Assets<crate::tree::BarkMaterial>>()
+            .init_resource::<WaterCache>()
+            .init_resource::<Assets<WaterMaterial>>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .add_systems(PreUpdate, (collect_refreshes, sync_base_models))
+            .add_systems(Update, swap_models);
+        (app, files)
+    }
+
+    /// Run a script's lines on reference `on`.
+    pub(crate) fn run(app: &mut App, on: u32, lines: &str) {
+        app.world_mut().resource_scope(|world, mut scripts: Mut<ScriptState>| {
+            let mut sim = world.resource_mut::<SimState>();
+            let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(on)), ..Default::default() };
+            with_world(scripts.rt.as_mut().unwrap(), &mut sim, |rt| rt.game.run_query(&format!("Begin Function {{}}\n{lines}\nEnd"), ctx).unwrap());
+        });
+    }
+
+    /// The fixture's models reference `r` is drawn with under `cell`, one per shape.
+    pub(crate) fn models_drawn(app: &mut App, cell: Entity, r: u32) -> Vec<&'static str> {
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx, drawn: Query<(&RefVisual, &ChildOf, &Mesh3d)>| -> Vec<&'static str> {
+                let known = ["bare", "pack"].map(|name| (models.model(&format!("meshes\\{name}.nif")).unwrap().shapes[0].mesh.id(), name));
+                let of = |mesh: &Mesh3d| known.iter().find(|(id, _)| *id == mesh.0.id()).map_or("another", |(_, name)| *name);
+                drawn.iter().filter(|(v, parent, _)| v.0 == r && parent.parent() == cell).map(|(_, _, mesh)| of(mesh)).collect()
+            })
+            .unwrap()
+    }
+
+    /// A cell drawn now with reference `r` in it.
+    fn draw_cell(app: &mut App, r: u32) -> Entity {
+        let cell = app.world_mut().spawn((CellEntity, Transform::IDENTITY, Visibility::Inherited)).id();
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, world: Res<WorldData>, mut streamer: ResMut<Streamer>, mut models: ModelCtx, mut water: WaterCtx, mut trees: crate::tree::TreeCtx, mut emittance: ResMut<crate::emittance::EmittanceState>| {
+                crate::world::draw_in_cell(&mut commands, &world, cell, r, &mut models, &mut water, &mut trees, &mut emittance, &mut streamer);
+            })
+            .unwrap();
+        cell
+    }
+
+    /// The models scripts gave before a load are drawn from the first place on, before this
+    /// run's scripts are ready, and stay once those have them too.
+    #[test]
+    fn a_place_drawn_before_the_scripts_are_ready_has_the_carried_models() {
+        use nvf_play::phys::PhysState;
+        let (mut app, _files) = lamp_app();
+        app.init_resource::<PhysState>();
+        let rt = app.world_mut().resource_mut::<ScriptState>().rt.take();
+        carry_base_models(app.world_mut(), EditedModels::new(HashMap::from([(LAMP, "pack.nif".to_string())])));
+        let cell = draw_cell(&mut app, LAMP_REF);
+        app.update();
+        assert_eq!(models_drawn(&mut app, cell, LAMP_REF), ["pack"]);
+        assert_eq!(app.world().resource::<PhysState>().base_models.get(LAMP), Some("pack.nif"), "the collision too");
+
+        let first = app.world().resource::<Streamer>().base_models.clone();
+        app.world_mut().resource_mut::<ScriptState>().rt = rt;
+        run(&mut app, LAMP_REF, r#"SetModelPath "pack.nif" TestLamp"#);
+        app.update();
+        assert!(app.world().resource::<Streamer>().base_models.same(&first), "nothing changed");
+        assert_eq!(models_drawn(&mut app, cell, LAMP_REF), ["pack"]);
+    }
+
+    /// A script gives a static another model: what is drawn keeps its model until the script
+    /// asks for it again, a cell drawn afterwards shows the new one, and the record's model
+    /// comes back the same way.
+    #[test]
+    fn a_static_follows_the_model_path_a_script_sets() {
+        let (mut app, _files) = lamp_app();
+        let first = draw_cell(&mut app, LAMP_REF);
+        app.update();
+        assert_eq!(models_drawn(&mut app, first, LAMP_REF), ["bare"]);
+
+        run(&mut app, LAMP_REF, r#"SetModelPath "pack.nif" TestLamp"#);
+        app.update();
+        assert_eq!(models_drawn(&mut app, first, LAMP_REF), ["bare"], "not asked for again yet");
+        let later = draw_cell(&mut app, OTHER_REF);
+        app.update();
+        assert_eq!(models_drawn(&mut app, later, OTHER_REF), ["pack"], "drawn after the script");
+        assert!(app.world().resource::<StagedStreamer>().0.base_models.same(&app.world().resource::<Streamer>().base_models), "the place behind a door too");
+
+        run(&mut app, LAMP_REF, "Update3DAlt 1");
+        app.update();
+        assert_eq!(models_drawn(&mut app, first, LAMP_REF), ["pack"], "drawn again, once");
+
+        run(&mut app, LAMP_REF, "SetModelPath \"bare.nif\" TestLamp\nUpdate3DAlt 1");
+        app.update();
+        assert_eq!(models_drawn(&mut app, first, LAMP_REF), ["bare"], "switched back");
+        let last = draw_cell(&mut app, OTHER_REF);
+        app.update();
+        assert_eq!(models_drawn(&mut app, last, OTHER_REF), ["bare"]);
+        assert_eq!(models_drawn(&mut app, later, OTHER_REF), ["pack"], "another reference, not asked for");
+    }
+
+    /// The one pass over the drawn entities finds what a search per reference finds, in the
+    /// same order.
+    #[test]
+    fn drawn_by_reference_is_the_search_of_each() {
+        let entity = |n: u32| Entity::from_raw_u32(n).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % below
+        };
+        for round in 0..200 {
+            let drawn: Vec<(Entity, u32, Entity)> = (0..next(60)).map(|i| (entity(100 + i), next(12), entity(1 + next(6)))).collect();
+            let ids: BTreeSet<u32> = (0..next(8)).map(|_| next(14)).collect();
+            let keep = |parent: Entity| parent != entity(3) && parent != entity(6);
+            let found = drawn_by_reference(&ids, drawn.iter().copied(), keep);
+            for r in 0..14 {
+                let each: Vec<(Entity, Entity)> = drawn.iter().filter(|d| ids.contains(&r) && d.1 == r && keep(d.2)).map(|d| (d.0, d.2)).collect();
+                assert_eq!(found.get(&r).cloned().unwrap_or_default(), each, "round {round}, reference {r}");
+            }
+        }
+    }
 
     #[test]
     fn empty_stage_retires_the_intact_model_but_failed_refresh_keeps_it() {

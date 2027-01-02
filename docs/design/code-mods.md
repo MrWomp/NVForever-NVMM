@@ -107,9 +107,15 @@ relative to the mod's folder. Both packagers (`fnvtool codemod package` and the
 source template's `generate_index.py`) include everything under `assets/`
 except hidden files and folders, OS clutter (`Thumbs.db`, `ehthumbs.db`,
 `desktop.ini`) and working files (`.blend`, `.blend1`, `.psd`, `.bak`); the
-packager reports what it left out. The existing size and file limits and path
-rules apply to the whole package, and an over-limit package stops with the
-largest files named.
+packager reports what it left out. `fnvtool codemod package` still enforces the
+64 MiB / 4,096-entry limit and stops with the largest files named. [design, #8481]
+The source template's `generate_index.py` splits larger packages into parts:
+Part 1 stays within 32 MiB and holds `codemod.toml`, Parts 2+ roll at 1.9 GiB by
+default (`--part-size`, max 128 parts, max 100,000 paths), `expanded_bytes` and
+`parts` are emitted under `schema_version: 1`, entries over 4 KiB compressing
+more than 100× are stored uncompressed, and any single file over the engine's
+64 MiB `read-package-file` cap (`MAX_PACKAGE_FILE_BYTES`) logs a warning (see
+`launcher.md`, **Large and multi-part packages**).
 
 [design, #8191, #8661] `fnvtool codemod package` also makes no ZIP when a packed
 file has the content (size, then SHA-256) of a file in an official game or add-on
@@ -558,6 +564,10 @@ extender functions listed here. It does not reach the rest of the extender libra
 answers `not-found`, "unknown gameplay function". The typed interfaces above are the fast
 and convenient path for the common verbs.
 
+Two host-only companion queries use the same gate [design]. `IsToldToWait`
+and `GetCoopLeader` are NVForever names outside the extender catalogue.
+See the [examples and argument rules](../codemods/api-0.3.md#gameplay-functions-through-scriptcall).
+
 Extender functions that `script.call` reaches [design; the test
 `script_call_reaches_the_extender_functions_that_the_design_lists` holds this table to
 the code]:
@@ -566,6 +576,10 @@ the code]:
 | Family | Functions |
 | --- | --- |
 | Pip-Boy | `TogglePipBoy` |
+| Player and HUD | `GetDebugModeState`, `IsAiming`, `GetIsActivationPromptShown` |
+| Controls | `GetControl`, `GetKeyName`, `IsControlPressed` |
+| Actors and idles | `GetIsRagdolled`, `StopIdle` |
+| Weapon records | `GetAttackDamage`, `GetWeaponNumProjectiles` |
 | Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
 | Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
 | References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |

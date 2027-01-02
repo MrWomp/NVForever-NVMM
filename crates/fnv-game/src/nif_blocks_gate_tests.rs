@@ -30,7 +30,7 @@ fn empty_game() -> (GameData, FormStore, RefTable) {
 }
 
 fn call(name: &str, args: Vec<XExpr>) -> XExpr {
-    XExpr::Call { call: XCall { on: None, func: FuncId::Name(name.into()), args } }
+    XExpr::Call { call: XCall { on: None, func: FuncId::Name(name.into()), args, cache: Default::default() } }
 }
 
 fn var() -> XExpr {
@@ -91,7 +91,7 @@ fn finder_reaches_calls_in_loops_lambdas_and_aliases() {
     assert!(finder.program(&program_letting(call("GetNifTrans", vec![XExpr::Str { s: "Bip01 Head".into() }]))));
     // A call as another call's argument, and on a calling reference expression.
     assert!(finder.program(&program_letting(call("Ar_Size", vec![call("getnibound", Vec::new())]))));
-    let on = XExpr::Call { call: XCall { on: Some(Box::new(call("GetSelf", Vec::new()))), func: FuncId::Name("ModelHasBlock".into()), args: Vec::new() } };
+    let on = XExpr::Call { call: XCall { on: Some(Box::new(call("GetSelf", Vec::new()))), func: FuncId::Name("ModelHasBlock".into()), args: Vec::new(), cache: Default::default() } };
     assert!(finder.program(&program_letting(on)));
     // A result script's top statements.
     let result = Program { top: program_letting(call("SetNifBlockScale", Vec::new())).blocks.remove(0).body, ..Default::default() };

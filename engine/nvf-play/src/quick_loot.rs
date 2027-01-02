@@ -887,6 +887,7 @@ type Overlays<'w> = (
     Option<Res<'w, crate::camera_hooks::KillCamState>>,
     Option<Res<'w, crate::control::ControlLocks>>,
     Option<Res<'w, crate::hud::HudHidden>>,
+    Option<Res<'w, crate::free_cam::MenusHidden>>,
 );
 
 type Out<'w> = (
@@ -961,7 +962,7 @@ pub(crate) fn follow(
     mut ql: ResMut<QuickLoot>,
     mut sim: ResMut<SimState>,
     script: Option<ResMut<crate::script::ScriptState>>,
-    (wheel, vats, creator, driven, kill_cam, locks, hud_hidden): Overlays,
+    (wheel, vats, creator, driven, kill_cam, locks, hud_hidden, menus_hidden): Overlays,
     (mut taken, mut stolen, mut changed, mut sounds, mut used): Out,
 ) {
     let mut script = script;
@@ -981,7 +982,8 @@ pub(crate) fn follow(
         || kill_cam.is_some_and(|k| k.active())
         || locks.is_some_and(|l| l.rollover || l.movement)
         // Not drawn, so not holding the keys either (module notes).
-        || hud_hidden.is_some_and(|h| h.on)
+        || hud_hidden.is_some_and(|h| h.hides_a_part())
+        || menus_hidden.is_some_and(|h| h.0)
         || mod_loot;
     let t = target.0.as_ref().filter(|_| ON.load(Ordering::Relaxed) && !busy);
     if ql.closed_on.is_some() && t.map(|t| t.form_id) != ql.closed_on {
@@ -1249,7 +1251,7 @@ fn draw(
     state: Res<State<PlayState>>,
     ql: Res<QuickLoot>,
     bindings: Option<Res<crate::bindings::Bindings>>,
-    (menu_font, mut fonts, hidden): (Option<ResMut<crate::pause::MenuFont>>, Option<ResMut<Assets<bevy::text::Font>>>, Option<Res<crate::hud::HudHidden>>),
+    (menu_font, mut fonts, hidden, menus_hidden): (Option<ResMut<crate::pause::MenuFont>>, Option<ResMut<Assets<bevy::text::Font>>>, Option<Res<crate::hud::HudHidden>>, Option<Res<crate::free_cam::MenusHidden>>),
     (data, mut images, formats): (Option<Res<GameData>>, ResMut<Assets<Image>>, Option<Res<CompressedImageFormatSupport>>),
     mut kit: Local<Kit>,
     mut drawn: Local<Drawn>,
@@ -1261,7 +1263,7 @@ fn draw(
     let size = scale();
     let units = crate::interface::units_at(size);
     let playing = *state.get() == PlayState::Playing;
-    let shown = ql.shown.as_ref().filter(|_| playing && !hidden.is_some_and(|h| h.on));
+    let shown = ql.shown.as_ref().filter(|_| playing && !hidden.is_some_and(|h| h.hides_a_part()) && !menus_hidden.is_some_and(|h| h.0));
     if kit.raster.is_none() {
         if shown.is_none() {
             return;
@@ -1368,7 +1370,7 @@ impl Plugin for QuickLootPlugin {
                 key: "quick-loot",
                 group,
                 label: "Enabled",
-                note: "On: a container, body or (sneaking) pocket under the crosshair lists its items without pausing. Activate takes, Ready Item takes all, Wait opens the menu.",
+                note: "Look at a container, body or (sneaking) pocket to list its items. Activate takes, Ready Item takes all, Wait opens the menu. Off while Hide HUD hides a part.",
                 switches: "",
                 get: |_| ON.load(Ordering::Relaxed),
                 set: |_, on| ON.store(on, Ordering::Relaxed),
@@ -1450,6 +1452,39 @@ impl Plugin for QuickLootPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_listed_by_quick_loot_still_qualifies_for_the_mod_prompt_query() {
+        use crate::activate::test_support::{scene, CHEST_REF, STIMPAK};
+        use crate::activate::{activate, find_target};
+        use crate::script::ScriptState;
+        use fnv_script::vm::XVal;
+
+        let mut app = scene(&[(CHEST_REF, 100.0)]);
+        // An empty container has no list.
+        app.world_mut().resource_mut::<SimState>().world.add_item(FormId(CHEST_REF), FormId(STIMPAK), 1).unwrap();
+        // Open the list between targeting and activation without changing global input flags.
+        let list = |target: Res<Target>, mut sim: ResMut<SimState>, mut script: ResMut<ScriptState>, mut loot: ResMut<QuickLoot>| {
+            let t = target.0.as_ref().unwrap();
+            let rt = script.rt.as_mut().unwrap();
+            let kind = crate::script::with_world(rt, &mut sim, |rt| wanted(t, true, &mut rt.game));
+            assert_eq!(kind, Some(Kind::Container));
+            loot.shown = open(t, Kind::Container, &mut sim, rt);
+        };
+        app.insert_resource(ScriptState::over_no_plugins())
+            .init_resource::<QuickLoot>()
+            .add_systems(Update, list.after(find_target).before(activate));
+        app.update();
+        assert_eq!(app.world().resource::<QuickLoot>().shown.as_ref().unwrap().target, CHEST_REF);
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let ctx = fnv_game::functions::Ctx {
+            unit: "mod".into(), opcode: 0, on: None, self_ref: None,
+            action_ref: None, quest: None, inst: None, in_condition: false,
+        };
+        assert_eq!(game.senses.any_prompt_shown, Some(true));
+        assert_eq!(game.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    }
 
     /// #5498: a take through the box raises no "X added" corner message, so the take path
     /// (`follow`) neither reads nor writes the corner messages at all.
@@ -2282,6 +2317,122 @@ End");
         app.add_systems(Update, leave_play);
         app.update();
         assert_eq!(app.world().resource::<QuickLoot>().empty_on, None);
+    }
+
+    /// #11212: with the HUD hidden by `tm`, ToggleMenus or the Show/Hide HUD key the list is
+    /// closed (no list, no keys held: [`follow`]); shown again, it is back.
+    #[test]
+    fn a_hidden_hud_closes_the_list_and_frees_its_keys() {
+        use crate::free_cam::MenusHidden;
+        use crate::script::ScriptState;
+        use crate::script_draw::tests::{play_over, record, sub, top};
+        let text = |sig: &[u8; 4], s: &str| sub(sig, [s.as_bytes(), &[0]].concat());
+        let play = play_over(&[
+            top(b"NPC_", &record(b"NPC_", 0, 7, &[text(b"EDID", "Player")])),
+            top(b"CONT", &record(b"CONT", 0, 0x810, &[text(b"EDID", "HiddenHudTrunk")])),
+            top(b"MISC", &record(b"MISC", 0, 0x812, &[text(b"EDID", "HiddenHudTin"), text(b"FULL", "Tin"), sub(b"DATA", vec![0; 8])])),
+        ]);
+        let mut scripts = ScriptState::over_plugins(play.lo.plugins);
+        let mut sim = SimState::new(play.lo, play.schema, play.index);
+        let placed = crate::script::with_world(scripts.rt.as_mut().unwrap(), &mut sim, |rt| {
+            rt.game.run_query("ref r\nBegin Function {}\nlet r := player.PlaceAtMe HiddenHudTrunk\nr.AddItem HiddenHudTin 1\nSetFunctionValue r\nEnd", default()).unwrap()
+        });
+        let fnv_script::vm::XVal::Ref(trunk) = placed else { panic!("trunk") };
+        let target = crate::activate::Targeted {
+            form_id: trunk,
+            name: "Trunk".into(),
+            action: Action::Open,
+            distance: 50.0,
+            source: crate::activate::pick::Source::Collision,
+            crime: false,
+            empty: false,
+            through: None,
+        };
+        switch_on_for_tests();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::bindings::Bindings>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<QuickLoot>()
+            .init_resource::<MenusHidden>()
+            .insert_resource(Target(Some(target)))
+            .insert_resource(sim)
+            .insert_resource(scripts)
+            .add_message::<crate::crime::ItemsTaken>()
+            .add_message::<crate::pickpocket::Pickpocketed>()
+            .add_message::<RefChanged>()
+            .add_message::<crate::ui_sounds::UiSound>()
+            .add_systems(Update, follow);
+        app.update();
+        assert!(app.world().resource::<QuickLoot>().shown.is_some());
+        app.world_mut().resource_mut::<MenusHidden>().0 = true;
+        app.update();
+        assert!(app.world().resource::<QuickLoot>().shown.is_none());
+        app.world_mut().resource_mut::<MenusHidden>().0 = false;
+        app.update();
+        assert!(app.world().resource::<QuickLoot>().shown.is_some());
+    }
+
+    /// #11172: Hidden After Loading with none of the key's parts chosen hides nothing, so the
+    /// list still opens after a load; with a part hidden it does not.
+    #[test]
+    fn hidden_after_loading_stops_the_list_only_when_a_part_is_hidden() {
+        use crate::hud::HudHidden;
+        use crate::script::ScriptState;
+        use crate::script_draw::tests::{play_over, record, sub, top};
+        use crate::tweaks::{TweakSettings, HIDE_HUD_SAVE_HOOK};
+        use bevy::input::mouse::AccumulatedMouseScroll;
+        use fnv_script::vm::XVal;
+        let edid = |s: &str| sub(b"EDID", [s.as_bytes(), &[0]].concat());
+        let play = play_over(&[
+            top(b"NPC_", &record(b"NPC_", 0, 7, &[edid("Player")])),
+            top(b"CONT", &record(b"CONT", 0, 0x810, &[edid("QuickLootHudTrunk")])),
+            top(b"MISC", &record(b"MISC", 0, 0x812, &[edid("QuickLootHudTin"), sub(b"FULL", b"Tin\0".to_vec()), sub(b"DATA", vec![0; 8])])),
+        ]);
+        let mut scripts = ScriptState::over_plugins(play.lo.plugins);
+        let mut sim = SimState::new(play.lo, play.schema, play.index);
+        let placed = crate::script::with_world(scripts.rt.as_mut().unwrap(), &mut sim, |rt| {
+            rt.game.run_query("ref r\nBegin Function {}\nlet r := player.PlaceAtMe QuickLootHudTrunk\nr.AddItem QuickLootHudTin 1\nSetFunctionValue r\nEnd", default()).unwrap()
+        });
+        let XVal::Ref(trunk) = placed else { panic!("trunk") };
+        let target = crate::activate::Targeted {
+            form_id: trunk,
+            name: "Trunk".into(),
+            action: Action::Open,
+            distance: 50.0,
+            source: crate::activate::pick::Source::Collision,
+            crime: false,
+            empty: false,
+            through: None,
+        };
+        let was = ON.swap(true, Ordering::Relaxed);
+        let mut app = App::new();
+        app.add_message::<crate::crime::ItemsTaken>()
+            .add_message::<crate::pickpocket::Pickpocketed>()
+            .add_message::<RefChanged>()
+            .add_message::<crate::ui_sounds::UiSound>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::bindings::Bindings>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<Time>()
+            .init_resource::<QuickLoot>()
+            .insert_resource(Target(Some(target)))
+            .insert_resource(sim)
+            .insert_resource(scripts)
+            .insert_resource(TweakSettings { hide_hud_on_load: true, ..default() })
+            .insert_resource(HudHidden::default())
+            .add_systems(Update, follow);
+        (HIDE_HUD_SAVE_HOOK.load)(app.world_mut(), &serde_json::Value::Bool(true));
+        app.update();
+        assert!(app.world().resource::<HudHidden>().on, "the load hides the key's parts");
+        assert!(app.world().resource::<QuickLoot>().shown.is_some(), "no part is chosen, so nothing is hidden");
+        app.world_mut().resource_mut::<HudHidden>().needs = true;
+        app.update();
+        assert!(app.world().resource::<QuickLoot>().shown.is_none(), "a part is hidden, and the list with it");
+        ON.store(was, Ordering::Relaxed);
     }
 
     #[test]

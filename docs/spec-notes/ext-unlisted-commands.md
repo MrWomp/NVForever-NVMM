@@ -97,6 +97,15 @@ NVForever fire without ammunition anyway (owner decision 2026-10-17,
 KillActor was not seen. NVForever kills as KillActor does, without its essential-actor
 knock-out [hypothesis].
 
+With the player as the killer [observed: #11308, 2027-01-01, a test plugin of our own; the
+tables are in the issue]:
+- on a living settler it costs karma (-50) and counts as a person killed;
+- on somebody already dead nothing changes, neither karma, nor the count, nor the killer;
+- called from an `OnHit` handler, which runs before the damage, it is the player's kill at
+  once, also when the hit would have killed;
+- called from an effect that handler casts, on people a blast kills outright, it gives no
+  karma loss and no kill.
+
 ### 2.5 MoveAwayFromPlayer, RefreshAnimData
 
 Both answer 0 [observed: cmd1.moveaway, cmd1.refreshanim.*]. After MoveAwayFromPlayer a

@@ -122,6 +122,9 @@ const P_FIND_CHAIR: u32 = 0x82D;
 const P_FIND_NPCS: u32 = 0x82E;
 const P_FIND_ACTORS: u32 = 0x82F;
 const P_ESCORT_PLAYER: u32 = 0x830;
+const P_ESCORT_NEAR: u32 = 0x831;
+const P_LED: u32 = 0x832;
+const P_GUARD: u32 = 0x833;
 // Bases.
 const N_LEADER: u32 = 0x840;
 const N_GUEST: u32 = 0x841;
@@ -192,6 +195,11 @@ fn plugin_bytes() -> Vec<u8> {
         pack(P_ESCORT, "EscortGuest", 0, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, R_GUEST, 0)), Some(200)),
         // The same, leading the player (given as a script package, #7047).
         pack(P_ESCORT_PLAYER, "EscortPlayer", flags::MUST_COMPLETE, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, 0x14, 0)), Some(200)),
+        // Leading the guest with 150 units between them, the guest along with the leader and
+        // a guard after the leader, both within 100 (#9336).
+        pack(P_ESCORT_NEAR, "EscortGuestNear", 0, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, R_GUEST, 0)), Some(150)),
+        pack(P_LED, "AlongWithTheLeader", 0, 7, 0, None, None, Some((0, R_LEADER, 100)), None),
+        pack(P_GUARD, "GuardTheLeader", 0, 1, 0, None, None, Some((0, R_LEADER, 100)), None),
         // Find one bottle within 1500 of where it stands.
         pack(P_FIND, "FindBottle", flags::MUST_COMPLETE, FIND, 0, Some((2, 0, 1500)), None, Some((1, BOTTLE, 1)), None),
         // Find meat, which only an owned stack is: left alone without Allow Stealing,
@@ -474,6 +482,40 @@ fn an_escort_waits_for_the_one_it_leads_and_goes_on_when_it_comes_up() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{ev:?}");
     assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0);
     assert!(s.goal_met(R_LEADER));
+}
+
+/// One that follows the actor that leads it comes up as near as its escort asks for, also
+/// with another follower nearer to the leader: the two do not stand and wait for each other
+/// (#9336: Zimmer, Harkness and Zimmer's bodyguard).
+#[test]
+fn an_escort_and_the_one_it_leads_do_not_wait_for_each_other() {
+    let f = fixture();
+    for guarded in [false, true] {
+        let mut s = sim(&f, &[R_LEADER, R_GUEST, R_CALM]);
+        for (r, p) in [(R_LEADER, P_ESCORT_NEAR), (R_GUEST, P_LED), (R_CALM, P_GUARD)] {
+            if r != R_CALM || guarded {
+                s.game.extra.entry(FormId(r)).or_default().script_package = Some(FormId(p));
+            }
+        }
+        let at = s.feet(R_LEADER);
+        s.put(R_GUEST, [at[0], at[1] + 160.0, 0.0]);
+        if guarded {
+            s.put(R_CALM, [at[0] + 80.0, at[1], 0.0]);
+        }
+        s.run(0.5);
+        // 60 seconds at 20 updates a second, as the walk is in the game.
+        for _ in 0..1200 {
+            s.game.time += 0.05;
+            s.ai.update(&mut s.game, &s.nav, 0.05);
+        }
+        let ev = s.events(R_LEADER);
+        assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "guarded {guarded}: {ev:?}");
+        assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0, "guarded {guarded}: {:?}", s.feet(R_LEADER));
+        assert!(dist(s.feet(R_GUEST), s.feet(R_LEADER)) < 150.0);
+        // It walks along, and does not start and stop all the way.
+        let starts = s.events(R_GUEST).iter().filter(|e| matches!(e, AiEvent::Follow { .. })).count();
+        assert!(starts <= 6, "guarded {guarded}: {starts} starts: {:?}", s.events(R_GUEST));
+    }
 }
 
 /// Put the player at `at` in the cell.

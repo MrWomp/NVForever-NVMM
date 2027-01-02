@@ -314,7 +314,7 @@ mod hex_bytes {
 }
 
 /// Every statement of `s` and of the bodies in it, in order.
-fn walk_body<'a>(s: &'a [Stmt], f: &mut impl FnMut(&'a Stmt)) {
+pub fn walk_body<'a>(s: &'a [Stmt], f: &mut impl FnMut(&'a Stmt)) {
     for st in s {
         f(st);
         match st {
@@ -370,6 +370,28 @@ pub struct XCall {
     pub on: Option<Box<XExpr>>,
     pub func: FuncId,
     pub args: Vec<XExpr>,
+    /// `Default::default()` in a new call, and again where `func` is changed.
+    #[serde(skip)]
+    pub cache: CallCache,
+}
+
+/// What the VM found out about a call by name the first time it ran it (the name in lower
+/// case, which stages take it), kept with the call so that it is looked up once and not at
+/// each run. No part of what the call says: it is not written out, prints alike whether
+/// filled or not, and two calls that differ only in it are equal.
+#[derive(Clone, Default)]
+pub struct CallCache(pub(crate) std::sync::OnceLock<std::sync::Arc<crate::vm::route::NamedCall>>);
+
+impl PartialEq for CallCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CallCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallCache")
+    }
 }
 
 /// Operators of the extender's expressions [documented: NVSE Expressions].

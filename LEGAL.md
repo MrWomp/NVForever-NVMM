@@ -103,7 +103,9 @@ may be:
   spelled as the data spells it and the record is cited where the label is defined;
 - a word or short phrase seen on the original's screen in the running game, tagged
   `[observed: …]` with where it was seen (a screenshot or capture of the running original,
-  kept privately) and checked in game (maintainer's decision, 2026-12-03, #5560);
+  kept privately) and checked in game (maintainer's decision, 2026-12-03, #5560). Whole
+  sentences are not covered, with one exception: the descriptions in the reputation boxes,
+  word for word as seen there (maintainer's decision, 2026-12-31, #10912);
 - otherwise the project's own wording.
 
 Where the original's wording names a brand from the game's fiction, NVForever uses its own

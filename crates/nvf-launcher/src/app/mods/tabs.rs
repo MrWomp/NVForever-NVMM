@@ -938,15 +938,15 @@ impl App {
         }
     }
 
-    /// Asks before the window closes while a Downloads copy runs (`keep_download`). The install
-    /// itself is done; quitting only loses the kept copy. The player's question goes away by
-    /// itself when the copies end; a held own close (`close_self`) then closes the window.
+    /// Confirm an interrupted copy or install. Wait for install cleanup before closing.
     pub(in crate::app) fn keep_quit_window(&mut self, ctx: &egui::Context) {
         // Quit anyway during an install: the window closes once the install has stopped (an
         // unpack waits at most QUIT_UNPACK_WAIT; a copy until its undo is done).
         if let Some(at) = self.install_quitting {
             let unpacking = self.install_job.as_ref().is_some_and(|job| !matches!(job.step, InstallStep::Place { .. }));
-            if self.install_job.is_none() || (unpacking && at.elapsed() >= QUIT_UNPACK_WAIT) {
+            // Only the ordinary archive unpacker can time out. The Code Mod worker
+            // owns staging and the home lock until its result arrives.
+            if !self.code_mods.install_running() && (self.install_job.is_none() || (unpacking && at.elapsed() >= QUIT_UNPACK_WAIT)) {
                 self.install_quitting = None;
                 self.drop_pending_install();
                 self.keep_quit_ok = true;
@@ -974,7 +974,11 @@ impl App {
             return;
         }
         let installing = self.install_running();
+        let code_summary = self.code_mods.install_summary();
         let progress = |ui: &mut egui::Ui, jobs: &[KeepJob], install: Option<&InstallJob>| {
+            if let Some(summary) = &code_summary {
+                ui.label(RichText::new(summary).small().color(theme::p().weak));
+            }
             if let Some(job) = install {
                 let (done, total) = (job.progress.done.load(Ordering::Relaxed), job.progress.total.load(Ordering::Relaxed));
                 let how = if total > 0 { format!("{:.0}%", done.min(total) as f64 * 100.0 / total as f64) } else { "under way".into() };
@@ -989,7 +993,9 @@ impl App {
             (true, false) => ("An install is still running", "An install is still running. A copy of an archive into Downloads is too."),
             _ => ("A copy is still running", "A copy into Downloads is still running."),
         };
-        let lost = if installing {
+        let lost = if code_summary.is_some() {
+            "The launcher asks the Code Mod installer to stop and waits for cleanup before closing."
+        } else if installing {
             "The install is stopped first: what it copied into the mods folder is removed, and a mod it was replacing is put back. A partly unpacked copy may stay in the system's temporary folder."
         } else {
             "The mod stays installed. Its archive is not kept in Downloads, and a partly copied file is left in the downloads folder."
@@ -1067,16 +1073,15 @@ impl App {
         if quit {
             self.keep_quit_ask = false;
             self.own_close = None;
-            match &self.install_job {
-                // The install is stopped first; the window closes once it has (see the top).
-                Some(job) => {
+            if installing {
+                if let Some(job) = &self.install_job {
                     job.progress.stop.store(true, Ordering::Relaxed);
-                    self.install_quitting = Some(std::time::Instant::now());
                 }
-                None => {
-                    self.keep_quit_ok = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                self.code_mods.stop_install();
+                self.install_quitting = Some(std::time::Instant::now());
+            } else {
+                self.keep_quit_ok = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }

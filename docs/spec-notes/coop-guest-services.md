@@ -190,6 +190,21 @@ Not sent: the load order's barter and condition settings, One111's value vectors
 HideItemBarterEx's hidden items and the Code Mods `barter-price` hook. Each game
 reads its own.
 
+[design] A price a script set (`World::effective_worth`, item-fields.md §4) can differ
+between the games, so at a shared vendor no game goes by its own. Optional feature 11187
+(`engine/nvf-coop/features/vendor-prices.wire`) sends the host's ahead of every stock:
+each item whose price is not its record's, wherever it is, so the guest's own items are
+covered. The guest's menu prices both sides by that list and every other item by its
+record. The host settles the order by the list it last sent that guest in full, not by its
+world, so a price is refused only once a newer one is on its way. Without the feature on
+either side there is no list, and both sides go by the records, as older builds do.
+What a script sets in the guest's game counts for nothing at a shared vendor. A price that
+changes while the shop is open sends the stock again and clears the guest's basket.
+Temporary clones are left out: each game numbers its own, and the host refuses an order
+that names one. With more than 8,192 such prices the host sends none (one warning in its
+log) and both sides go by the records. The host's own player, and single player, trade at
+their own game's prices.
+
 [design] Before sending an order the guest sets aside the exact offered groups,
 payment and repair units, out of reach of scripts. Each Repair All batch
 reserves its own units and payment before it goes out. A failed reservation
@@ -220,6 +235,12 @@ six for selling, then six for buying (armor, weapon, aid, ammo, misc, weapon
 mod), and the script's follow. Every number is a little-endian finite f32. The
 usual stock fields come next. `Session::send_reliable` turns this item into
 the plain one (0) for a guest without feature 10692.
+Script-set prices (8, host to guest, feature 11187) are a count byte (1 to 128) and as many
+pairs of an item's base FormID (u32, not 0) and its price (i32, 0 or more), little-endian.
+All parts come before the first part of the stock they belong to. A stock with none before
+it has none. A guest that is sent more than 8,192 drops that whole snapshot.
+`Session` sends the item only to a guest that agreed, and a guest drops one it did not
+agree to.
 Positive trade counts buy, negative counts sell. Stock can span messages. A
 basket or repair order fits one message, up to 48 lines of at most 20 bytes each.
 Orders use shared loot's per-line count bound and total put bound for sales.

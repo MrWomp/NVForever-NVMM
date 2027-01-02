@@ -377,8 +377,18 @@ fn calculated_item_value_includes_weapon_mods_and_live_barter_multipliers() {
     q(&mut g, "TestRifle.SetItemValue 100");
     // 50% of 100: 100 * 0.0316 * 5^1.5 = 35.33 -> 35 + 300 = 335.
     assert_eq!(on(&mut g, dropped, "GetCalculatedItemValue"), 335.0);
+    // SetValueAlt's price is the same one, whichever came last: 50% of 200 is 70.66 -> 71.
+    q(&mut g, "SetValueAlt TestRifle 200");
+    assert_eq!(on(&mut g, dropped, "GetCalculatedItemValue"), 371.0);
     q(&mut g, "TestRifle.SetItemValue 75");
     assert_eq!(on(&mut g, dropped, "GetCalculatedItemValue"), 326.0);
+    // SetItemValue's is kept in the save.
+    q(&mut g, "TestRifle.SetItemValue 150");
+    let snapshot: fnv_game::game::GameSnapshot = serde_json::from_slice(&serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+    let later = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    assert_eq!(later.world.effective_worth(FormId(RIFLE)), Some(150));
+    q(&mut g, "TestRifle.SetItemValue 75");
 
     // Barter closed: accountForBarter=1 does not apply barter multiplier.
     assert_eq!(on(&mut g, player_rifle, "SetItemRefCurrentHealth 0.5 1"), 1.0);

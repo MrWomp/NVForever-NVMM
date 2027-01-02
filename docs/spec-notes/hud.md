@@ -948,7 +948,10 @@ site's shack (`coc SLNuclearTestShackINT`).
   to 42.9 over 5 samples as the rads add up; `radiation_text_value` 50 wide, then 49.
 - **The prompt** (the settler under the crosshair): `Info/justify_center_hotrect` moves
   from x 72 to 123 and from 176 to 74 wide (box, top and bottom with it; `button_text` x
-  84 to 33, 156 to 54 wide); `visible` 0 to 2 on the hotrect; the code-made children
+  84 to 33, 156 to 54 wide), so its middle stays at 160, where the name's is (§14.8): the
+  file's `x` is `_x` less half the width with `_x` 0 [documented: text_box.xml], and the
+  code sets `_x` to 160 [hypothesis: the trait; the places are observed] (#11194);
+  `visible` 0 to 2 on the hotrect; the code-made children
   `Info/*:1`-`*:4` change width (13 to 45, 14, 32, 14), `*:5` and `*:6` go visible 1 with
   alpha 0, `*:7` (y 2, 269 wide) visible 1. The prompt's sizes stay after it goes;
   `PCShortcutLabel` showed (visible 1, x -18 to -28) in the shack with nothing under the
@@ -1166,13 +1169,25 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   these strings also gives the numeric 0 observed in §14.4.
 - [hypothesis] Except for `compass_window` and `reticle_center` (§14.4), the captures
   record indices but do not confirm copy names. Retain the template names. Under
-  `HitPoints`, use compass, left text, meter, left bracket in indices 0–3 (§14).
+  `HitPoints`, use compass, right text, meter, left bracket in indices 0–3 (§14).
   Under `ActionPoints`, use background, condition meter, three right texts (CND,
   ammo, AP), AP meter, right bracket in indices 0–6 (§14–§14.3). The condition
   copy uses `template_meter` with the captured VATS picture (§14.2).
 - [observed: private jobs hud_prompt, hud_prompt2 p0-p8] Info's actual copy set,
   places and showing rules supersede T5's provisional six-left/two-centre set: §14.8.
-  [hypothesis] HP's left-text copy uses visible 1/alpha 255, as in T5.
+  [hypothesis] HP's copy uses visible 1/alpha 255, as in T5.
+- "HP" is a copy of the **right**-justified text, `HitPoints/justify_right_text:0`, its right
+  end at 53 [documented: The HUD Editor 2.7.3, `Supported/Vanilla.xml`, names it so in each
+  of the label's five paths, for VATS too, and its right-text template has a case for
+  `HitPoints` where the left one has none; 53: the captured start 23 and width 30]. Until
+  #11230 it was a left-justified copy, which a mod's writes to the label did not reach.
+- A template that is a box round its text or picture, with the brightness copied from the
+  box, gets `brightness` 255 on the box when it gives none (`give_box_brightness`, the
+  notices' copies too, #11230). The box has none of its own [observed: menu-xml.md §4.2] and
+  the copy was 0: "HP", the ammo count and the quest texts were black with The HUD Editor.
+  [documented: its editor's pictures of these texts have no brightness, so full, and those
+  of the two bars 175, which the original's bars read (§4)]; that the original gives the
+  copies one, and when, is a [hypothesis]: observer check 11230-boxed-hud-texts.
 - [hypothesis] Compass group 0 holds actor ticks, group 1 player/quest icons, group 2
   places. §14.4 settles the first group and the other two groups' y, but not the split
   between the latter. Start with ten hidden actor slots and one hidden player icon;
@@ -1232,7 +1247,7 @@ hidden only where the tree's tiles are filled enough to draw it. Off, nothing ch
 
 | Hand-built (nvf-play) | HUDMainMenu piece | With the switch on |
 |---|---|---|
-| `hud.rs` left corner: bracket, "HP", health bar, compass strip and marks (`compass.rs`) | `HitPoints` (`left_bracket`, `justify_left_text`, `meter`, `compass_window` and its icon groups, §14.4-§14.6) | tiles; hand-built hidden |
+| `hud.rs` left corner: bracket, "HP", health bar, compass strip and marks (`compass.rs`) | `HitPoints` (`left_bracket`, `justify_right_text`, `meter`, `compass_window` and its icon groups, §14.4-§14.6) | tiles; hand-built hidden |
 | `hud.rs` right corner: bracket, AP bar, "AP", "CND", condition ground and fill, jam arrows, ammo counter and its abbreviation | `ActionPoints` (§14.3, §14.6), `CNDArrows`, `AmmoTypeLabel` | tiles; hand-built hidden |
 | `hud.rs` sneak word | `SneakMeter/sneak_nif` (§14.1-§14.2) | tiles; hand-built hidden |
 | `reticle.rs` crosshair (plain/filled, spread, gun cross) | `ReticleCenter/reticle_center` (§14.4) | tiles; hand-built hidden |
@@ -1740,7 +1755,7 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   scenarios that quote the start line now expect `hand-built HUD hidden` with nothing
   after it.
 
-### 14.3 Script relocation of `HUDMainMenu/Info` and `ReticleCenter` (#6842)
+### 14.3 Script relocation of `HUDMainMenu/Info`, `ReticleCenter` and the other pieces (#6842)
 
 - [design] **Write-on-change layout traits**: `HUDMainMenu/Info` (and its `InfoWrap`
   wrapper when present) and `HUDMainMenu/ReticleCenter` seed their engine-owned `x`/`y`
@@ -1755,6 +1770,12 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   `JLMGrabShow.txt`], which toggles `HUDMainMenu/Info/visible` and
   `HUDMainMenu/InfoWrap/Info/visible`) therefore
   persist across steady frames while still updating on resolution or UI-scale changes.
+- [design] **The other pieces**: every piece with a place in §14's table but `Subtitles` is
+  written the same way, so a mod that moves one once keeps it there: Smooth Notifications moves
+  `Messages`, Modern Minimap `RadiationMeter` (its own read-out takes the meter's place)
+  [observed: the mods' files]. Only `Info`, `InfoWrap`, `ReticleCenter` and `Messages` are
+  seeded at build time: another piece moved before the HUD's first write gets its own place at
+  that write. That the original leaves a moved piece alone is [hypothesis].
 - [design] **Suppression of hand-built prompt and crosshair**: in `reticle::draw`, the
   hand-built crosshair prompt is suppressed whenever `hud_info_hide` sees `Info` or
   `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or

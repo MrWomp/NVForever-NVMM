@@ -14,6 +14,7 @@ pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
+pub(super) const WHISPER: u32 = 6648;
 pub(super) const CHAT: u32 = 8124;
 pub(super) const MECHANISMS: u32 = 9023;
 /// Listen to Conversation (#5218). A peer without it is told nothing of it: it is no
@@ -28,8 +29,15 @@ pub(super) const PARTY_BOX_VARS: u32 = 8621;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+/// A guest's terminal choice (#9684). Revision 4 names the item by its original TERM slot.
+/// Nested script XP stays with the host, and the choice carries no payment.
+pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
+/// (#9950, `nvf_play::coop_party::Msg::Show`, party message 11). A guest without it is never
+/// sent one.
+pub(super) const PARTY_USE: u32 = 9950;
 /// What the host's quests lend and take back ([`crate::progress::Progress::Loan`],
 /// #10934). A guest without it keeps what it was lent, as before.
 pub(super) const QUEST_LOANS: u32 = 10934;
@@ -63,10 +71,20 @@ pub(super) const VENDOR_TERMS: u32 = 10692;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
+/// A guest's hit on the weapon an NPC holds ([`super::HitView::WEAPON`], #11002), guest to host
+/// only. A host without it is sent none: that weapon takes no harm from the guest.
+pub(super) const WEAPON_HITS: u32 = 11002;
 /// A guest's item through a trap's volume (#10904): [`crate::repl::Trap::Crossed`], guest to
 /// host only. Neither side sends it without the feature: a guest's item then sets off no
 /// tripwire, as before.
 pub(super) const CROSSINGS: u32 = 10904;
+/// The body parts an actor has lost, as state ([`crate::repl::Value::Gone`], #11126), host to
+/// guest. A guest without it hears of a part only as it comes off, as before.
+pub(super) const PARTS_GONE: u32 = 11126;
+/// The prices scripts set in the host's game, before each vendor's stock (#11187,
+/// [`crate::vendor::Body::Prices`]), host to guest only. Without it both sides of a shared
+/// vendor price every item by its record, as before.
+pub(super) const VENDOR_PRICES: u32 = 11187;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -104,16 +122,20 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         7779 => Some("Perk Triggers"),
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
+        WEAPON_HITS => Some("Hits on Held Weapons"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
         MECHANISMS => Some("Shared Mechanisms"),
+        WHISPER => Some("Whisper Addresses"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        PARTY_USE => Some("Party Talks From Objects"),
+        TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         QUEST_LOANS => Some("Quest Loans"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
@@ -124,7 +146,9 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         OWN_LOCKS => Some("Reference Lock Ownership"),
         LINE_SOURCES => Some("Spatial Subtitles"),
         VENDOR_TERMS => Some("Vendor Price Settings"),
+        VENDOR_PRICES => Some("Vendor Script Prices"),
         CLOAK => Some("Player Cloaks"),
+        PARTS_GONE => Some("Lost Body Parts"),
         CROSSINGS => Some("Items Through Traps"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
@@ -255,6 +279,12 @@ impl Offer {
         self.features.retain(|f| f.id != id);
     }
 
+    pub(crate) fn terminal_revision(&mut self, revision: u16) {
+        let terminal = self.features.iter_mut().find(|f| f.id == TERMINAL_CHOICE).unwrap();
+        assert_eq!((terminal.id, terminal.revision, terminal.required), (9684, 4, false));
+        terminal.revision = revision;
+    }
+
     pub(crate) fn bump_revision(&mut self, id: u32) {
         if let Some(f) = self.features.iter_mut().find(|f| f.id == id) {
             f.revision = f.revision.saturating_add(1);
@@ -279,6 +309,17 @@ mod tests {
     fn spatial_subtitles_use_the_issue_id_in_packets_and_offers() {
         assert_eq!(LINE_SOURCES, 10723);
         assert!(LOCAL.contains(&Feature { id: LINE_SOURCES, revision: 1, required: false }));
+    }
+
+    #[test]
+    fn an_older_chat_link_keeps_public_chat_without_whisper_addresses() {
+        let current = Offer::default();
+        let mut old = current.clone();
+        old.without(6648);
+        assert!(current.select(&current).unwrap().has(6648));
+        for agreed in [old.select(&current).unwrap(), current.select(&old).unwrap()] {
+            assert!(agreed.has(CHAT) && !agreed.has(6648));
+        }
     }
 
     #[test]

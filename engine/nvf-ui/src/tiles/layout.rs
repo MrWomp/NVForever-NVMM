@@ -29,6 +29,8 @@ pub const HOTRECT_FILL: &str = "_NVFHotrectFill";
 /// it and a file naming it would be read too. Only mark_zoom_scaled_texts writes it, and
 /// only under a ConditionInfo carrying the mod-only ConditionLabel runs, so no stock
 /// file, whose zoom the original does not apply (menu-xml.md T12e), can trigger scaling.
+/// With UIO installed every text's zoom counts and no mark is needed
+/// ([`Ui::text_zoom_scale`]).
 pub const ZOOM_SCALE_TEXT: &str = "_NVFZoomScaleText";
 
 /// Whether text_scale may scale this tile: it carries the engine mark above.
@@ -226,11 +228,13 @@ struct Context {
     window: Option<Rect>,
     t15: bool,
     locus: Locus,
+    /// A `<rect>` keeps its `alpha` to itself ([`children_context`]).
+    rect_own_alpha: bool,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive }
+        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive, rect_own_alpha: false }
     }
 }
 
@@ -281,16 +285,16 @@ pub fn mark_zoom_scaled_texts(ui: &mut Ui, texts: &[TileId]) {
 }
 
 /// Resolve a marked text tile's scale from its zoom trait (100 = 1.0, non-positive or
-/// omitted = 1.0). Unmarked tiles return 1.0 whatever their zoom: stock text ignores
-/// zoom in the original (menu-xml.md T12e: the Hardcore HUD words at zoom 75 draw full
-/// size), and only the engine mark above, which no stock file triggers, opts a mod tile
-/// in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
+/// omitted = 1.0). An unmarked tile's zoom counts only with UIO installed
+/// ([`Ui::text_zoom_scale`]): without it text ignores zoom in the original (menu-xml.md
+/// T12e: the Hardcore HUD words at zoom 75 draw full size), and only the engine mark
+/// above, which no stock file triggers, opts a mod tile in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
 /// group uniformly to the ConditionMeter backing width so the last glyph stays inside
 /// the meter [design].
 pub fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
     let tile = ui.tile(id);
     if !zoom_scaled_text(tile) {
-        return 1.0;
+        return ui.text_zoom_scale(id);
     }
     let zoom = text_zoom(tile);
     let Some(parent) = tile.parent.map(|parent| ui.tile(parent)).filter(|parent| is_condition_run(tile) && parent.name.eq_ignore_ascii_case("ConditionInfo")) else {
@@ -409,6 +413,7 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
         window: parent.window,
         t15: parent.t15,
         locus: parent.locus,
+        rect_own_alpha: parent.rect_own_alpha,
     }
 }
 
@@ -423,9 +428,10 @@ fn children_context(tile: &Tile, is_rect: bool, mut context: Context, above: Con
     // `#61723`, `menus\prefabs\lootmenu\text_box.xml`, no DLL or source consulted) here
     // rather than in `place`, so a colored `<rect>`'s own `DrawItem.alpha` keeps its own
     // alpha (an `alpha=0` colored `<rect>` does not paint a solid box) while its children
-    // inherit `above.alpha`. Standard `layout()` (`Locus::Additive`) and
+    // inherit `above.alpha`. The HUD's own file is laid out so too
+    // (`layout_hud_file`, #11194). Standard `layout()` (`Locus::Additive`) and
     // `layout_by_locus()` (`Locus::Full`) vanilla menus remain unchanged.
-    if is_rect && matches!(context.locus, Locus::ExplicitFalse) {
+    if is_rect && context.rect_own_alpha {
         context.alpha = above.alpha;
     }
     context.clip_above = context.clip;
@@ -494,7 +500,15 @@ pub fn layout_by_locus_visible(ui: &Ui, root: TileId, measure: &Measure<'_>, t15
 /// [design] The HUD mod overlay keeps additive placement unless a tile explicitly
 /// turns off its locus. Its children then use the same origin as that tile.
 pub fn layout_hud_overlay(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
-    layout_in(ui, root, measure, Context { t15, locus: Locus::ExplicitFalse, ..Default::default() }, true)
+    layout_in(ui, root, measure, Context { t15, locus: Locus::ExplicitFalse, rect_own_alpha: true, ..Default::default() }, true)
+}
+
+/// [`layout_visible`] for the HUD's own file, whose `<rect>`s keep their `alpha` to
+/// themselves as the mods' do in [`layout_hud_overlay`] [observed: menu-xml.md §3.1.1, rects
+/// put into `HUDMainMenu`]. The crosshair prompt's box is a rect over a text button's prefab
+/// (`text_box.xml`, `alpha` 0) with its key and word inside; the alpha 0 hid both (#11194).
+pub fn layout_hud_file(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
+    layout_in(ui, root, measure, Context { t15, rect_own_alpha: true, ..Default::default() }, true)
 }
 
 /// [design] Lay out an isolated live subtree rooted at `root` without inheriting ancestor
@@ -1249,6 +1263,30 @@ mod tests {
         let sub_items = layout_hud_overlay(&ui, child_root, &measure, false);
         assert_eq!(sub_items.len(), 1);
         assert_eq!(sub_items[0].alpha, 255.0);
+    }
+
+    /// #11194: the crosshair prompt's box in the HUD's own file, a rect that takes a text
+    /// button's prefab in (`alpha` 0): its texts draw, its own box and a hidden child do not,
+    /// and places add as in [`layout_visible`].
+    #[test]
+    fn the_hud_files_rects_keep_their_alpha_to_themselves() {
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <rect name="Prompt"><x>30</x><alpha>0</alpha><locus>1</locus>
+                <text name="Word"><x>6</x><string>Open</string><alpha>255</alpha></text>
+                <text name="Faint"><string>Key</string><alpha>128</alpha></text>
+                <rect name="Inner"><alpha>0</alpha><visible>0</visible><image name="Line"><filename>solid.dds</filename></image></rect>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (40.0, 20.0);
+        let items = layout_hud_file(&ui, root, &measure, false);
+        let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name);
+        assert_eq!((at("Word").unwrap().alpha, at("Word").unwrap().rect.left), (255.0, 36.0));
+        assert_eq!(at("Faint").unwrap().alpha, 128.0);
+        assert_eq!(at("Prompt").unwrap().alpha, 0.0);
+        assert!(at("Line").is_none_or(|i| !i.visible));
+        assert_eq!(layout_visible(&ui, root, &measure, false).iter().find(|i| ui.tile(i.tile).name == "Word").unwrap().alpha, 0.0, "the other menus as before");
     }
 
     #[test]

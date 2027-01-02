@@ -11,7 +11,8 @@
 //!
 //! The checks here, each [design]:
 //! - **Hit** ([`check_hit`]): `dealt` finite, at least 0 and at most [`HIT_DEALT_MAX`];
-//!   `location` -1 (no part), [`HitView::OBJECT`] or a body part, 0 to [`HIT_PART_MAX`];
+//!   `location` -1 (no part), [`HitView::OBJECT`], [`HitView::WEAPON`] (with no limb, blast or
+//!   poison) or a body part, 0 to [`HIT_PART_MAX`];
 //!   a limb's values finite, its health 0 to 100 percent; `weapon` 0 or one the host's
 //!   [`crate::guard::FormCheck::carriable`] takes; and `weapon` the guest's weapon in hand by its last
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
@@ -178,13 +179,17 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
     if !(hit.dealt.is_finite() && (0.0..=HIT_DEALT_MAX).contains(&hit.dealt)) {
         return rule(why::HIT_DEALT);
     }
-    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || (0..=HIT_PART_MAX).contains(&hit.location)) {
+    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || hit.location == HitView::WEAPON || (0..=HIT_PART_MAX).contains(&hit.location)) {
         return rule(why::HIT_LOCATION);
     }
     if let Some(l) = hit.limb {
         if !(l.damage.is_finite() && l.health_percent.is_finite() && (0.0..=100.0).contains(&l.health_percent)) {
             return rule(why::HIT_LIMB);
         }
+    }
+    // A held weapon takes a shot or a blow, and nothing else of the hit counts (#11002).
+    if hit.location == HitView::WEAPON && (hit.limb.is_some() || hit.blast != 0 || hit.poison != 0) {
+        return rule(why::HIT_LOCATION);
     }
     let (gas, spark) = (hit.flags & hit_flag::GAS != 0, hit.flags & hit_flag::SPARK != 0);
     if (spark && !gas) || (gas && (hit.location != HitView::OBJECT || hit.dealt != 0.0 || hit.limb.is_some())) {
@@ -636,9 +641,21 @@ mod tests {
     fn a_hits_location_must_be_known() {
         let now = Instant::now();
         let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
-        for location in [-2, -999, -1001, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
+        for location in [-2, -999, -1002, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
             assert_eq!(check_hit(&c, &HitView { location, ..hit() }), refused(why::HIT_LOCATION), "{location}");
         }
+    }
+
+    /// #11002: a hit on a held weapon names no limb, blast or poison.
+    #[test]
+    fn a_hit_on_a_held_weapon_is_that_alone() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
+        let on = HitView { location: HitView::WEAPON, limb: None, blast: 0, poison: 0, ..hit() };
+        assert_eq!(check_hit(&c, &on), Verdict::Accept);
+        let limb = Some(LimbView { condition: 25, health_percent: 50.0, damage: 1.0, points: false });
+        assert_eq!(check_hit(&c, &HitView { limb, ..on }), refused(why::HIT_LOCATION));
+        assert_eq!(check_hit(&c, &HitView { dealt: HIT_DEALT_MAX * 2.0, ..on }), refused(why::HIT_DEALT));
     }
 
     #[test]
@@ -1025,6 +1042,7 @@ mod tests {
         assert!(vendor::unpack(&order(vec![line; vendor::LINES + 1])).is_none());
         assert!(vendor::unpack(&order(vec![Line { count: i32::MIN, ..line }])).is_none());
         assert_eq!(g.admit_item(1, &item(Body::Granted(vec![line])), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Prices(vec![(GUN, 1)])), now), Verdict::Drop(Reason::HostOnly));
         assert_eq!(g.admit_item(1, &item(Body::Stock { repair: None, barter: None, caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
     }
 

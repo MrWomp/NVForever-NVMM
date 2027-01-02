@@ -135,6 +135,27 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   character (at most 12 s), wrapped and at most 6 lines, ending in "..."; the name tag
   stands above it while it shows. The sender has no stand-in on their own screen, so
   their copy appears above the crosshair once the host returns the accepted text [design].
+- [design] **Whisper** (X) on the Social tab addresses the selected player. The host sends
+  the whisper to both participants. Other chat peers overhear it once if the host places them
+  within 210 units (about 3 m) of either participant in the same cell or worldspace.
+- [design] Optional feature 6648 adds addresses for whispers over chat actions. The host
+  reliably sends a roster (tag 255, one-byte count, then a slot byte, nonzero random
+  little-endian u64 address and byte-length-prefixed wire name per chat player).
+  Rotate the address on slot reuse or a new game run and resend on stream reset.
+  A guest prefixes every whisper part with 254 and the selected address. The host
+  checks both slot and address. Public deliveries to updated guests carry 253, the
+  author's address (zero for a retired sender), and the same name format before
+  the part. A delayed goodbye keeps its author. Links with 8124 alone retain public
+  chat and host deliveries in their original format. Guest requests for whispers
+  require both features. On Social, X and left click belong to the page even when
+  rebound to Chat. The public Chat button remains clickable.
+- [design] Each game logs every message its player receives, including whispers and overheard
+  lines, under `logs/chat-YYYY-MM-DD.txt` in its own home, by local date. Controls and line
+  separators cannot start another entry. Append each line with its newline, without a file
+  size limit or a lock. Keep earlier days. Only the in-memory history stops at 1,000 lines.
+- [design] The reliable stream delivers parts once and in order. A sender can reuse a number
+  after a message is complete. When a player leaves, keep queued public lines and discard
+  unfinished or queued whispers and overheard copies involving that slot.
 - Negotiated per link as optional feature `8124` (`engine/nvf-coop/features/coop-chat.wire`):
   unpatched peers still join and play normally; `game::CHAT` is gated per peer on agreement.
 
@@ -227,7 +248,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   fatigue), the effects' areas, the push on the body part struck (a kill's ragdoll falls
   the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
   `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
-  player carry their effects.
+  player carry their effects, including a spent weapon poison. The host locates
+  [NPC blows and shots without a posed part](../spec-notes/coop-npc-hits.md)
+  on the guest's hit volume [design].
 - [design] A blast's knockdown and its limb damage (the torso and the legs) are decided by
   the game that applies the hit, as for a blast of its own: by its own EXPL record's flags,
   the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
@@ -242,13 +265,29 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
   target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
   is dropped; a point that is too far off is dropped and the hit still lands.
-  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds.
+  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds and
+  loses the ammunition effects.
+  [design] A hit may deal 12 times its weapon's damage (times its projectiles and critical
+  multiplier), and no weapon's limit is below 400. A melee or unarmed hit may deal more by what
+  a sneak attack and the strongest power attack multiply it by in the combat rules, over the 2
+  the 12 holds for a gun's sneak attack: 7.5 times with the usual settings, so 90 times its
+  weapon's damage and at least 3000 (`checks::blow_raise`, #10437).
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).
 - Not carried [design]: the hit's projectile, the base weapon damage the scripts' getter
   reads, and an unarmed effect that needs a power attack. Those hits still land with their
   damage and their other effects.
+- [design] A guest's hit on the weapon an NPC holds (#11002, `HitView::WEAPON`) goes to the
+  host the same way, with the damage that comes off the weapon, and the guest's own game wears
+  and drops nothing. The host checks it as any hit (the target an actor in reach, the damage
+  within what the guest's weapon can do), wears the weapon its NPC holds, and drops it once
+  when it breaks. For an NPC the host does not draw it is the weapon its simulation has
+  equipped. A weapon that falls out of a living hand on the host, broken by anyone or let go
+  with a crippled arm, is then every player's, as a death drop is (`RefState::player_drop`),
+  and the guests near the NPC are told whose hand it left (coop-anim-sync.md, "A weapon out of
+  the hand"). Another player's weapon is that player's own: a hit on it, a guest's,
+  the host's player's or an NPC's in the host's world, does nothing, with Friendly Fire on or off.
 - [design] The host tells a guest who hit it: a player by its puppet's reference (its id,
   the host's 0, added to 0xFE00C000; `attacker_out`), since the host's own number for a player, or for a
   stand-in, means another or nobody in the guest's game; anyone else by reference; 0 for
@@ -380,6 +419,14 @@ ends. Issue #7762 (superseding #6567).
   `Loot::Request`; any excess of a legitimate larger stack is returned to the guest's pockets via
   `Loot::Result` (`Fix::Player`), so nothing is silently lost. What the host's own player or a script
   takes goes to the guests looking at it too.
+- **A take a guest's mod makes by script** (`RemoveItemTarget` into the player, near the player) is
+  asked of the host in the same way: the container is opened as it was before the take, the take is
+  read as the player's, and it is closed again. Refused, the items go back. What the guest's own
+  scripts had put there is not asked for. Which scripts count, and how fast the takes go out:
+  coop-quest-sync.md §6.2.
+- **What a refused take takes back** is counted, not marked: never more than was taken, the unworn
+  units with the fewest mods first, then those in the worst condition [design]. So a guest keeps a
+  better one it carried before; it can be left with the one it took if that is the better one.
 - **Two players taking the last item**: the host decides in the order the requests reach it. The
   loser's take is applied for nothing and its own game gives the item back, so nothing is doubled or
   lost. A take for more than is there is applied for what is there.

@@ -95,6 +95,25 @@ fn follow_linked(fid: u32, edid: &str) -> Vec<u8> {
     )
 }
 
+/// A Travel package with the condition "GetRandomPercent == 200", which never holds.
+fn never_by_roll(fid: u32, edid: &str) -> Vec<u8> {
+    const GET_RANDOM_PERCENT: u16 = 77;
+    let mut d = vec![0u8, 0, 0, 0];
+    d.extend(200.0f32.to_le_bytes());
+    d.extend(GET_RANDOM_PERCENT.to_le_bytes());
+    d.extend([0u8; 18]);
+    record(
+        b"PACK",
+        fid,
+        &[
+            sub(b"EDID", z(edid)),
+            sub(b"PKDT", [&0u32.to_le_bytes()[..], &[TRAVEL, 0], &[0; 6]].concat()),
+            sub(b"PSDT", [&[0xFF, 0xFF, 0, 0xFF][..], &0u32.to_le_bytes()].concat()),
+            sub(b"CTDA", d),
+        ],
+    )
+}
+
 fn npc(fid: u32, edid: &str, packages: &[u32]) -> Vec<u8> {
     let mut subs = vec![sub(b"EDID", z(edid))];
     subs.extend(packages.iter().map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
@@ -135,6 +154,8 @@ const P_GUARD_REACH: u32 = 0x831;
 const P_GUARD_MUST: u32 = 0x832;
 const P_FOLLOW_LINKED: u32 = 0x833;
 const P_MIDNIGHT: u32 = 0x834;
+const P_TRAVEL_REACH: u32 = 0x835;
+const P_RANDOM: u32 = 0x836;
 // Actor bases and references.
 const NPC_A: u32 = 0x840;
 const NPC_B: u32 = 0x841;
@@ -152,6 +173,8 @@ const NPC_L: u32 = 0x84B;
 const NPC_NLLP: u32 = 0x84C;
 const NPC_M: u32 = 0x84D;
 const NPC_N: u32 = 0x84E;
+const NPC_O: u32 = 0x84F;
+const NPC_P: u32 = 0x851;
 const STAT: u32 = 0x850;
 const CELL: u32 = 0x860;
 const CELL_FAR: u32 = 0x861;
@@ -174,6 +197,8 @@ const REF_NLLP_HERE: u32 = 0x87F;
 const REF_NLLP_FAR: u32 = 0x880;
 const REF_M: u32 = 0x881;
 const REF_N: u32 = 0x882;
+const REF_O: u32 = 0x883;
+const REF_P: u32 = 0x884;
 
 const FOLLOW: u8 = 1;
 const TRAVEL: u8 = 6;
@@ -218,6 +243,8 @@ fn plugin_bytes() -> Vec<u8> {
         p(P_GUARD_MUST, "GuardMustCompleteAndReach", flags::MUST_COMPLETE | flags::MUST_REACH_LOCATION, GUARD, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
         follow_linked(P_FOLLOW_LINKED, "FollowLinkedClose"),
         p(P_MIDNIGHT, "Midnight0x0", 0, TRAVEL, NEAR_EDITOR, 0, 0, -1, Some(G_SWITCH)),
+        p(P_TRAVEL_REACH, "TravelMustReach", flags::MUST_REACH_LOCATION, TRAVEL, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
+        never_by_roll(P_RANDOM, "RandomNever"),
     ]
     .concat();
     let npcs = [
@@ -246,6 +273,8 @@ fn plugin_bytes() -> Vec<u8> {
         ),
         npc(NPC_M, "M", &[P_FOLLOW_LINKED, P_PATROL, P_DEFAULT]),
         npc(NPC_N, "N", &[P_MIDNIGHT, P_MORNING]),
+        npc(NPC_O, "O", &[P_TRAVEL_REACH, P_DEFAULT]),
+        npc(NPC_P, "P", &[P_TRAVEL_REACH, P_RANDOM, P_DEFAULT]),
     ]
     .concat();
     let stat = record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))]);
@@ -265,6 +294,8 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", REF_K, "KRef", NPC_K, None),
         placed(b"ACHR", REF_L, "LRef", NPC_L, None),
         placed(b"ACHR", REF_N, "NRef", NPC_N, None),
+        placed(b"ACHR", REF_O, "ORef", NPC_O, None),
+        placed(b"ACHR", REF_P, "PRef", NPC_P, None),
         placed(b"ACHR", REF_NLLP_HERE, "NoLowLevelHereRef", NPC_NLLP, None),
         placed(b"ACHR", REF_M, "MRef", NPC_M, None),
     ]
@@ -292,6 +323,8 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    // For the tests that use the script runner, which installs nothing (#11259).
+    fnv_extender::install();
     let plugins = vec![Plugin::parse(&plugin_bytes(), "Packages.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
@@ -2010,6 +2043,131 @@ fn must_reach_location_holds_against_a_failed_condition_until_evaluate_package()
     g.frames(60 * 45);
     assert_eq!(g.extra[&k].current_package, Some(id(P_GUARD_REACH)));
     assert_eq!(g.evaluate_package(k), Some(id(P_DEFAULT)));
+}
+
+/// At the end of a Travel package with Must Complete an actor looks for another all the time
+/// too, and under way the flag holds [observed: job p536, #5333].
+#[test]
+fn a_finished_must_complete_travel_looks_for_a_package_at_once() {
+    let f = fixture();
+    let e = id(REF_E);
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)));
+    set(&mut g, G_SWITCH, 0.0);
+    g.frames(60 * 23);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)), "held under way, past a turn");
+    let ended = g.time;
+    g.package_goal_met(e);
+    while g.extra[&e].current_package == Some(id(P_MUST)) && g.time < ended + 60.0 {
+        g.tick();
+    }
+    assert!(g.time - ended < 0.3, "{}", g.time - ended);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_DEFAULT)));
+}
+
+/// At the end of a Travel package with Must Reach Location an actor looks for another all the
+/// time; at the end of one without the flag it waits for its turn, and under way the flag holds
+/// [observed: jobs p380 to p384, #11069, and p536, #5333: the flag decides].
+#[test]
+fn a_finished_must_reach_travel_looks_for_a_package_at_once() {
+    let f = fixture();
+    let (o, a) = (id(REF_O), id(REF_A));
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_HOUR, 12.0);
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    let began = g.time;
+    assert_eq!(g.extra[&o].current_package, Some(id(P_TRAVEL_REACH)));
+    assert_eq!(g.extra[&a].current_package, Some(id(P_COND)), "a Travel without the flag");
+    g.frames(60 * 3);
+    g.package_goal_met(o);
+    g.package_goal_met(a);
+    g.frames(60 * 4);
+    assert_eq!(g.extra[&o].current_package, Some(id(P_TRAVEL_REACH)), "its condition still passes");
+    set(&mut g, G_SWITCH, 0.0);
+    let changed = g.time;
+    while g.extra[&o].current_package == Some(id(P_TRAVEL_REACH)) && g.time < changed + 60.0 {
+        g.tick();
+    }
+    assert!(g.time - changed < 0.3, "{}", g.time - changed);
+    assert_eq!(g.extra[&o].current_package, Some(id(P_DEFAULT)));
+    assert_eq!(g.extra[&a].current_package, Some(id(P_COND)), "the other waits for its turn");
+    while g.extra[&a].current_package == Some(id(P_COND)) && g.time < began + 60.0 {
+        g.tick();
+    }
+    assert!((19.5..=20.5).contains(&(g.time - began)), "{}", g.time - began);
+}
+
+/// With a random roll among the conditions of its packages an actor at the end of a Must Reach
+/// travel waits for its turn: a look five times a second would roll every time [design, #11069].
+#[test]
+fn a_finished_must_reach_travel_with_a_random_package_in_the_list_waits_for_its_turn() {
+    let f = fixture();
+    let (o, p) = (id(REF_O), id(REF_P));
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_HOUR, 12.0);
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    let began = g.time;
+    for a in [o, p] {
+        assert_eq!(g.extra[&a].current_package, Some(id(P_TRAVEL_REACH)));
+        g.package_goal_met(a);
+    }
+    g.frames(60 * 3);
+    set(&mut g, G_SWITCH, 0.0);
+    g.frames(60);
+    assert_eq!(g.extra[&o].current_package, Some(id(P_DEFAULT)), "no roll in its list");
+    while g.extra[&p].current_package == Some(id(P_TRAVEL_REACH)) && g.time < began + 60.0 {
+        g.tick();
+    }
+    assert!((19.5..=20.5).contains(&(g.time - began)), "{}", g.time - began);
+}
+
+/// A random package that another of its conditions rules out rolls nothing, and holds nobody
+/// to their turn (The Pitt's steelyard slave has one for his corpse, #5333).
+#[test]
+fn a_random_package_ruled_out_by_another_condition_does_not_hold_its_actor_to_the_turn() {
+    let mut f = fixture();
+    let p = id(REF_P);
+    // P_COND's condition: the switch is on.
+    let switch = f.data.package_defs[&id(P_COND)].conditions.clone();
+    f.data.package_defs.get_mut(&id(P_RANDOM)).unwrap().conditions.extend(switch);
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    assert_eq!(g.extra[&p].current_package, Some(id(P_TRAVEL_REACH)));
+    g.package_goal_met(p);
+    g.frames(60 * 3);
+    // Off: the walk's condition fails and the random one cannot be rolled for.
+    set(&mut g, G_SWITCH, 0.0);
+    let changed = g.time;
+    while g.extra[&p].current_package == Some(id(P_TRAVEL_REACH)) && g.time < changed + 60.0 {
+        g.tick();
+    }
+    // The turn it was given while the roll still counted comes first.
+    assert!(g.time - changed < 20.0, "{}", g.time - changed);
+    assert_eq!(g.extra[&p].current_package, Some(id(P_DEFAULT)));
+}
+
+/// Still on its way, the same package does not change; nor does one given up, which would
+/// be taken up again at every look.
+#[test]
+fn a_must_reach_travel_under_way_or_given_up_does_not_look() {
+    let f = fixture();
+    let o = id(REF_O);
+    for given_up in [false, true] {
+        let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+        set(&mut g, G_SWITCH, 1.0);
+        g.frames(60 * 3);
+        if given_up {
+            g.finish_invalidated_package(o, id(P_TRAVEL_REACH));
+        }
+        set(&mut g, G_SWITCH, 0.0);
+        g.frames(60 * 10);
+        assert_eq!(g.extra[&o].current_package, Some(id(P_TRAVEL_REACH)), "given up: {given_up}");
+    }
 }
 
 /// #9505: when an actor's package began is known for a change of package (game hours since

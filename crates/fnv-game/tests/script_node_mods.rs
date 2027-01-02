@@ -72,6 +72,68 @@ fn insert_node_on_the_player_goes_into_each_model_with_the_target() {
     });
 }
 
+fn removals(edits: &[SceneEdit]) -> usize {
+    edits.iter().filter(|e| matches!((*e).clone().into_model().1, SceneEdit::RemoveInserted { .. })).count()
+}
+
+/// Mode 2 takes the node out of each of the player's drawn models, and what it stood above
+/// hangs where it did before; it can be put in again.
+#[test]
+fn insert_node_mode_2_takes_the_node_out_at_once() {
+    with_game(|g| {
+        g.scene.use_separate_player_models();
+        for view in [ModelView::FirstPerson, ModelView::ThirdPerson] {
+            g.scene.set_tree_for(FormId::PLAYER_REF, view, nodes(&["Scene Root", "Bip01 Spine", "Bip01 Head"]));
+        }
+        query(g, "InsertNode PlayerREF 3 \"Bip01 Spine|^OwnedAbove\"\nInsertNode PlayerREF 3 \"Bip01 Head|OwnedUnder\"");
+        assert_eq!(inserts(&g.scene.take_edits()), 4);
+        query(g, "InsertNode PlayerREF 2 \"Bip01 Spine|^OwnedAbove\"");
+        for view in [ModelView::FirstPerson, ModelView::ThirdPerson] {
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "OwnedAbove").is_none(), "{view:?}");
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "Bip01 Spine").is_some_and(|n| n.parent == Some(0)), "{view:?}: under the root again");
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "OwnedUnder").is_some(), "{view:?}: the other node stays");
+        }
+        g.tick();
+        let edits = g.scene.take_edits();
+        assert_eq!((removals(&edits), inserts(&edits)), (2, 0), "taken out of both models and not put in again");
+        query(g, "InsertNode PlayerREF 3 \"Bip01 Spine|^OwnedAbove\"");
+        assert_eq!(inserts(&g.scene.take_edits()), 2);
+    });
+}
+
+/// Mode 0 waits for the model to be drawn anew.
+#[test]
+fn insert_node_mode_0_leaves_the_drawn_model_until_it_is_drawn_anew() {
+    with_game(|g| {
+        g.scene.set_tree(FIRST, tree("OwnedRoot"));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Added\"");
+        g.scene.take_edits();
+        query(g, "InsertNode OwnedRefA 0 \"OwnedRoot|Added\"");
+        g.tick();
+        assert_eq!(removals(&g.scene.take_edits()), 0);
+        assert_eq!(has(g, "OwnedRefA", "Added"), XVal::Num(1.0));
+        g.scene.set_tree(FIRST, tree("OwnedRoot"));
+        g.tick();
+        assert_eq!(inserts(&g.scene.take_edits()), 0);
+        assert_eq!(has(g, "OwnedRefA", "Added"), XVal::Num(0.0));
+    });
+}
+
+/// Only what InsertNode put there goes, and only once nothing else asks for it.
+#[test]
+fn insert_node_mode_2_leaves_the_models_own_nodes_and_shared_ones() {
+    with_game(|g| {
+        g.scene.set_tree(FIRST, nodes(&["OwnedRoot", "Native"]));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Native\"\nInsertNode OwnedRefA 2 \"OwnedRoot|Native\"");
+        assert_eq!(has(g, "OwnedRefA", "Native"), XVal::Num(1.0));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Shared\"\nInsertNode OwnedRefA 3 \"Native|Shared\"\nInsertNode OwnedRefA 2 \"OwnedRoot|Shared\"");
+        assert_eq!(has(g, "OwnedRefA", "Shared"), XVal::Num(1.0), "the second entry asks for it");
+        query(g, "InsertNode OwnedRefA 2 \"Native|Shared\"");
+        assert_eq!(has(g, "OwnedRefA", "Shared"), XVal::Num(0.0));
+        assert_eq!(removals(&g.scene.take_edits()), 1);
+    });
+}
+
 #[test]
 fn reticle_range_is_minus_one_with_nothing_under_the_crosshair() {
     with_game(|g| {

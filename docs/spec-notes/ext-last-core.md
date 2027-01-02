@@ -190,6 +190,22 @@ probe `w6d4p3_10b_uifloat_inherited_and_copyir` (`tools/capture/nvse/catalogs/wa
 Returning `0` when the inventory reference has no remaining items (`gone == 0`) or the
 target transfer fails remains [hypothesis].
 
+What moves is the items themselves (#8301; `move_units`, shared with `RemoveItemTarget`):
+
+- `RemoveMeIRAlt [count] [clearOwnership] [target]` keeps "all its stats/attributes (health,
+  script, mods, etc.)"; the owner is cleared unless `clearOwnership` is 0 [documented: GECK
+  wiki RemoveMeIRAlt].
+- `RemoveMeIR target` keeps condition and mods the same way, and the owner too [hypothesis:
+  its page names no parameter that clears it].
+- `CopyIR` and `CopyIRAlt` add one unit with the condition, mods and owner of the first unit
+  the reference stands for, not equipped [hypothesis: the page names only the equipped state
+  as not copied].
+- An inventory reference of ours stands for every unit of an item in its container. In the
+  original it is one stack of identical units [documented: GECK wiki Inventory Reference], so
+  a weapon carried both plain and modded gives two references there and one here. Reading
+  the mods (`GetWeaponRefModFlags`), `CopyIR` and a move of a count all use the same first
+  unit here, and a move of the whole stack takes every unit as it is [design].
+
 ## 5e. Wave 6D-4 clean-room `[observed]` confirmations (`wave6d4_promote_observed.json`)
 
 All probes below ran in Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only `PrintToConsole` probes; zero writes to game install or Saves); zero DLL, PDB, or third-party source consulted:

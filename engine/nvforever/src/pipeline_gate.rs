@@ -766,4 +766,16 @@ mod tests {
         queue.set_first(&[]);
         assert_eq!((queue.next(), queue.next(), queue.next()), (Some(3), Some(5), None));
     }
+
+    /// A pipeline the frame waits for (`block_on_render_pipeline`) is taken out of its turn, once.
+    #[test]
+    fn a_pipeline_waited_for_leaves_the_queue_before_its_turn() {
+        let queue = bevy::render::render_resource::NvfCompileQueue::new();
+        for id in 0..4 {
+            queue.push(id, id);
+        }
+        assert_eq!(queue.take(3), Some(3), "the last in line");
+        assert_eq!(queue.take(3), None, "a thread has it already");
+        assert_eq!((queue.next(), queue.next(), queue.next(), queue.next()), (Some(0), Some(1), Some(2), None));
+    }
 }

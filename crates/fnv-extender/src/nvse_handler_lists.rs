@@ -98,7 +98,7 @@ fn by_priority(g: &mut Game, hs: &[Handler]) -> XVal {
 
 /// The registered handlers, in running order.
 fn sorted(g: &Game) -> Vec<Handler> {
-    let mut hs = g.handlers.clone();
+    let mut hs = g.handlers.to_vec();
     hs.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.seq.cmp(&b.seq)));
     hs
 }

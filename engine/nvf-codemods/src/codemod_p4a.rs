@@ -620,6 +620,8 @@ pub struct MotionFrame {
     states: HashMap<(String, u32), Vec<u8>>,
     /// Skeleton id last sent per (mod, actor).
     sent_skeleton: HashMap<(String, u32), u32>,
+    /// The pose claims per (mod, actor) last frame: a new one is sent the skeleton again.
+    pose_claims: HashMap<(String, u32), Vec<(OwnerScope, HandleToken)>>,
     /// Published by `nvforever::codemod_motion` from the live skeleton.
     pub skeletons: HashMap<u32, SkeletonInfo>,
     /// Actors' root position when prepare ran, for `actual-displacement`.
@@ -808,8 +810,25 @@ impl MotionFrame {
         self.budget.saturating_sub(self.spent)
     }
 
-    /// Skeleton info to send to `mod_id` for `actor`: only when it changed since
-    /// the last frame sent to that mod.
+    /// A claim that was not there last frame is sent the skeleton, also when its mod had
+    /// it for an earlier claim on that actor (#11304).
+    fn note_pose_claims(&mut self, claims: &[PoseClaimInfo]) {
+        let mut now: HashMap<(String, u32), Vec<(OwnerScope, HandleToken)>> = HashMap::new();
+        for c in claims {
+            let key = (c.owner.mod_id.to_string(), c.actor);
+            now.entry(key).or_default().push((c.owner.clone(), c.token));
+        }
+        for (key, held) in &now {
+            let before = self.pose_claims.get(key);
+            if held.iter().any(|c| !before.is_some_and(|b| b.contains(c))) {
+                self.sent_skeleton.remove(key);
+            }
+        }
+        self.pose_claims = now;
+    }
+
+    /// Skeleton info to send to `mod_id` for `actor`: with the first frame sent after a
+    /// claim ([`Self::note_pose_claims`]) and when it changed since.
     fn skeleton_for(&mut self, mod_id: &str, actor: u32) -> (u32, Option<SkeletonInfo>) {
         let Some(info) = self.skeletons.get(&actor) else {
             return (0, None);
@@ -1635,6 +1654,7 @@ pub fn motion_prepare(
         return;
     }
     let mut claims = bridge.pose_claims();
+    frame.note_pose_claims(&claims);
     let movement = bridge.movement_claims();
     let guest = coop.is_some_and(|p| p.role == nvf_play::coop_progress::Role::Guest);
     let driven = if guest {
@@ -2869,6 +2889,48 @@ mod tests {
         assert!(frame.skeleton_for("m", PLAYER).1.is_some());
         frame.forget_mod("m");
         assert!(frame.skeleton_for("m", PLAYER).1.is_some());
+    }
+
+    #[test]
+    fn a_second_claim_on_the_same_actor_is_sent_the_skeleton_again() {
+        let bridge = Phase4aBridge::default();
+        let act = |command| {
+            bridge.apply_actions(&[Phase4aAction::Command {
+                owner: owner("mod-a"),
+                command,
+            }]);
+        };
+        let mut frame = MotionFrame::default();
+        let info = SkeletonInfo {
+            skeleton_id: 5,
+            ..Default::default()
+        };
+        frame.skeletons.insert(PLAYER, info);
+        let mut sent = || {
+            frame.note_pose_claims(&bridge.pose_claims());
+            frame.skeleton_for("mod-a", PLAYER).1.is_some()
+        };
+        act(claim(1, PLAYER, 1));
+        assert!(sent(), "the first claim");
+        assert!(!sent() && !sent(), "it goes on");
+        // Released and claimed again between two frames.
+        let release = |token| Phase4aCommand::ReleasePose {
+            token: HandleToken::new(token).unwrap(),
+        };
+        act(release(1));
+        act(claim(2, PLAYER, 1));
+        assert!(sent(), "a new claim");
+        assert!(!sent(), "it goes on");
+        // Claimed again while the earlier one is still held, which then ends.
+        act(claim(3, PLAYER, 1));
+        assert!(sent(), "one more claim");
+        act(release(2));
+        assert!(!sent(), "the one that goes on does not get it twice");
+        // With no claim left nothing runs here until the next one.
+        act(release(3));
+        assert!(!bridge.has_claims());
+        act(claim(4, PLAYER, 1));
+        assert!(sent(), "after a pause");
     }
 
     #[test]

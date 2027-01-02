@@ -482,9 +482,10 @@ engine if needed, and delete the item here.
     ([animation §9.8](../spec-notes/animation.md), [ragdoll §4](../spec-notes/ragdoll.md),
     [physics §4.3.1, §6.8, §6.10–§6.11](../spec-notes/physics.md))
 18. **NPC odds and ends.**
-    - Doors stay open behind NPCs.
+    - Doors stay open behind NPCs. (Answered: they do, doors.md §3.1.)
     - No ledge links.
-    - Locked doors are closed to NPCs unless they carry the key.
+    - Locked doors are closed to NPCs unless they carry the key. (Answered: or own the door;
+      they unlock it for good, doors.md §3.1.)
     - Idle conditions ignored for PlayIdle.
     - Sitting is instant for the player and holsters the weapon.
     - Followers arrive 160 units to your left (captured) and every teammate follows
@@ -3122,36 +3123,6 @@ already talking takes over at once, same topic or another; nothing is queued or 
      unrelated-worldspace object and a sibling-worldspace actor target (neither
      receives this projection). Pacer's cover pose is outside this check.
 
-## Added 2026-11-15 (old-head hair outside the race list, #2714)
-
-210. **Which hair does the original use when an NPC's HAIR is outside its race's
-     list?** (P3; #2714; actors.md section 4.4.) [documented: #2714, spooknik's
-     2026-11-15 record/archive audit at main 1790ab94a] Roy, VFSRoyREF
-     0x0011365D / base VFSLocalVictim03 0x00113649, is CaucasianOldAged
-     0x000987DF (`headold.nif`) with HairAfricanAmericanBase 0x000306BE
-     (`hairbase.nif`, `hairafricanamericanbase.dds`, HCLR 192,192,192, no hat).
-     This hair is outside the race's old-hair-only HNAM list; the default male
-     hair is HairBaldingOld. Old-head alternatives exist: HairBaseOld 0x00044528
-     (`hairbaseold.nif`, `hairbaseoldnohat.egm` / `hairbaseoldhat.egm`) and
-     HairAfricanAmericanBaseOld 0x000987D9 (`hairafricanamericanbaseold.nif`).
-     The second case, VNovacDoctorMerc2, uses `hairraiderspike.nif` on an old
-     head and has no old version [documented: the same audit]. In the original,
-     at Old Mormon Fort courtyard during VMS19 objective 60, capture Roy from
-     behind and from the side, close enough to compare the scalp/hair seam;
-     also capture VNovacDoctorMerc2 from those angles. Does Roy retain the
-     record's hair with the same gap, wear the old-head version, or wear the
-     race default? Does the second case retain its hair or use a default when
-     no old version exists? [hypothesis, #2714] NVForever provisionally keeps
-     the record's model and its own EGM; a young-head model on an old head
-     could explain the reported gap. Resolve this before changing hair selection.
-     [hypothesis, actors.md section 4.4: a one-off look at the model files, tool
-     not kept] Roy's head and hair follow Bip01 Head alike on the chair, and
-     `hairbase.nif` fits `headhuman.nif` while `hairbaseold.nif` fits `headold.nif`,
-     so the young hair on his old head sinks into the scalp in places. Smoke
-     `roy-hair-seated` frames him (and Arcade Gannon as a seated control) for a side by
-     side with the original's capture. In the original, look for scalp showing through
-     the buzz cut at the back and sides.
-
 ## Added 2026-11-15 (Mick secret door, #2716)
 
 206. **Does an NPC path through an open locked door in the original?** (P2;
@@ -3887,25 +3858,16 @@ already talking takes over at once, same topic or another; nothing is queued or 
 266. **What does the Pip-Boy radio do to the music?** (P2; #3311, audio.md §13.2 item 9,
      radio.md §8.) A player's report says the place's music should stop while the radio
      is on. Ours: while the Pip-Boy plays its station (a line or song sounding now or
-     within 8 s) the place's music and battle music are turned down to silence over 0.5 s
-     and play on unheard, in the Esc menu too, a placed radio leaves the music alone, and
-     the music fades back in over 3 s where it has got to when the radio is turned off
-     (#10983). **Partly answered 2026-12-30** [observed: p320], Goodsprings, two rounds
-     with the radio off and two with it on: under the radio only the station is heard,
-     before, in and after a fight (no battle loop, no opening or closing sound) and in and
-     after the Esc menu, as in ours; the station itself goes on in the Esc menu, where
-     ours is paused. With the radio off the place's track started again from its beginning
-     about 3 s later (seen once: at 4 s, where it would have been at about 34 s), where
-     ours goes on from where it has got to. Still open: how fast the music goes as the
-     radio comes on, the radio turned off in the middle of a fight, and the last cases
-     below (static, out of reception, the Radio volume at 0). As asked: in Goodsprings at noon
+     within 8 s) the place's music is turned down to silence over 3 s and plays on
+     unheard, battle music keeps its level over the radio, a placed radio leaves the
+     music alone, and the place's music fades back in over 3 s where it has got to when
+     the radio is turned off [hypothesis]. In Goodsprings at noon
      (`player.setpos x -69000`, `y 3500`, `z 8900`), with the music playing, turn the
      Pip-Boy radio on to Mojave Music Radio: does the music fade or cut, and how fast?
      Turn the radio off: does the music come back at once, after a wait, or only on the
      next place, and does it resume or start its track again? With the radio on, let
      Violet's dogs see the player (north of town): does the battle music play over the
-     radio, and does the radio go quiet under it? Open and close the Esc menu: is any other
-     music heard in it or after it? Then two cases apart, which ours
+     radio, and does the radio go quiet under it? Then two cases apart, which ours
      treats differently: (a) at the edge of a Radius station's range, where the station
      is still received but heard as nearly all static (Black Mountain Radio near
      `x -47300`, `y 5300`, `z 9000`, radio.md §8), does the music stay away (ours: yes

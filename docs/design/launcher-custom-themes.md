@@ -541,12 +541,14 @@ decision (2026-12-30), implementation splits into two follow-up code phases:
 
 **Player control and OS reduced-motion:**
 
-- **One master switch:** `[Launcher] Animations=0|1`, exposed as a single tick box in the theme
-  dropdown covering both built-in styles and custom themes.
-- **Default = auto:** when the key is missing, animations are on by default only if 6a's
-  measured cost is small, and off when Windows `SPI_GETCLIENTAREAANIMATION` is disabled (Linux
-  defaults on under the same condition; no `zbus`/D-Bus per `deny.toml`). Explicit `0` or `1`
-  always overrides the OS setting.
+- **One master switch:** the theme dropdown shows the Animations checkbox only when the
+  displayed style has animated parts. Switching styles leaves the player's choice intact.
+- **Phase 6a is opt-in:** a missing `[Launcher] Animations` key means off and stays unwritten.
+  The checkbox saves an explicit `0` or `1`.
+- **Future automatic default:** only after the performance gate above and a separate decision
+  may a missing key enable playback. Windows must then respect `SPI_GETCLIENTAREAANIMATION`
+  and Linux may default on under the same cost gate (no `zbus`/D-Bus per `deny.toml`).
+  An explicit choice continues to override the automatic default.
 - **Android untouched:** all new code stays behind the `desktop` feature.
 
 ### Tests

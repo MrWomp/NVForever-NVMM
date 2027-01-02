@@ -2476,6 +2476,17 @@ fn walk_inner(
                                 w.seen = (p.now, back.pos);
                                 return Walked::Going;
                             }
+                            // No such place, as after a fast travel onto it (the Villa's
+                            // fountain, whose trigger's middle is on top of it, #5175
+                            // [observed]): down to the ground beside it.
+                            if let Some(down) = beside_scrap(&nav.graph, here, w.goal, &forced) {
+                                w.stranded = true;
+                                p.finding("stranded", format!("no way on from ({:.0}, {:.0}, {:.0}) in {:?} ({e:?}): put down beside it at ({:.0}, {:.0}, {:.0})", feet[0], feet[1], feet[2], here.space, down.pos[0], down.pos[1], down.pos[2]));
+                                p.headless("move_player (back off a scrap of navmesh)");
+                                h.put(down);
+                                w.seen = (p.now, down.pos);
+                                return Walked::Going;
+                            }
                         }
                         let tried = if w.tried.is_empty() { "locked doors or not".to_string() } else { format!("the doors tried: {}", w.tried.iter().map(|(d, l)| format!("{d:08X} ({l})")).collect::<Vec<_>>().join(", ")) };
                         let why = format!("no way from ({:.0}, {:.0}, {:.0}) in {:?} to ({:.0}, {:.0}, {:.0}) in {:?} ({e:?}), {tried}: a player could not get there; the player stays where it is", feet[0], feet[1], feet[2], here.space, w.goal.pos[0], w.goal.pos[1], w.goal.pos[2], w.goal.space);
@@ -2825,6 +2836,27 @@ fn walk_inner(
 
 /// The steps after this one (past notes) deal with a conversation: a talk begun on the
 /// way to this step's place is theirs to answer.
+/// The nearest ground beside a scrap of navmesh the player stands on, from where a way
+/// leads to `goal`: at most 384 units off and 200 up or down, in eight directions
+/// [design]. Each walkable area is tried once.
+fn beside_scrap(graph: &fnv_nav::NavGraph, here: Place, goal: Place, params: &fnv_nav::PathParams) -> Option<Place> {
+    let area = |t: u32| graph.area[t as usize];
+    let mut tried: Vec<_> = graph.locate(here.space, here.pos, 96.0).map(area).into_iter().collect();
+    for ring in [128.0_f32, 256.0, 384.0] {
+        for k in 0..8 {
+            let (sin, cos) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            let at = [here.pos[0] + ring * cos, here.pos[1] + ring * sin, here.pos[2]];
+            let Some(t) = graph.locate(here.space, at, 200.0).filter(|&t| !tried.contains(&area(t))) else { continue };
+            tried.push(area(t));
+            let down = Place { space: here.space, pos: [at[0], at[1], graph.height_on(t, at[0], at[1])] };
+            if graph.find_path(down, goal, params).is_ok() {
+                return Some(down);
+            }
+        }
+    }
+    None
+}
+
 /// Try the ordinary ground placement, and check the actual feet the ray left us on.
 fn try_off_mesh_snap(
     here: Place,
@@ -5475,6 +5507,49 @@ fn read_reference(game: &mut Game<'_>, name: &str, fields: Option<&[String]>) ->
     }
 }
 
+/// How far past a trigger the player goes to bring a teammate into it: a follower stops
+/// short of the player (Christine 177 units away, within her 180 [observed in
+/// NVForever, 2027-01-02]), so from here it stands about in the middle [design].
+const LEAD_PAST: f32 = 200.0;
+/// Seconds a teammate has to come up before the player goes past the trigger again [design].
+const LEAD_WAIT: f64 = 5.0;
+
+/// Where the player goes for a follower at `mate` to walk into the trigger at `centre`:
+/// on past it, in line with the two. One that stands on the spot is led along x.
+fn lead_point(mate: [f32; 3], centre: [f32; 3]) -> [f32; 3] {
+    let (dx, dy) = (centre[0] - mate[0], centre[1] - mate[1]);
+    let d = dx.hypot(dy);
+    let (x, y) = if d > 1.0 { (dx / d, dy / d) } else { (1.0, 0.0) };
+    [centre[0] + x * LEAD_PAST, centre[1] + y * LEAD_PAST, centre[2]]
+}
+
+/// A teammate that is to walk into a trigger but has stopped beside the player, short of
+/// it: the player walks on past the trigger, as a player goes on into the building, and
+/// the teammate comes after. Again every [`LEAD_WAIT`] seconds from where it then stands,
+/// until it is in or the step is over.
+fn lead_teammate(p: &mut Pilot, h: &mut Hands, mate: FormId, name: &str, trigger: &str) {
+    match p.phase {
+        Phase::Walk(_) => {
+            let Some(end) = walk_phase(p, h) else { return };
+            if let Some(why) = end {
+                info!("pilot: step {}: no way past {trigger} for {name} to follow: {why}", p.i);
+            }
+            p.phase = Phase::Wait { until: p.now + LEAD_WAIT };
+        }
+        Phase::Wait { until } => {
+            if p.now < until {
+                return;
+            }
+            let at = h.game(|g| where_is(g, mate).map(|(_, at)| at)).flatten();
+            let (Some(at), Ok((_, mut place))) = (at, h.place_of(trigger)) else { return };
+            place.pos = lead_point(at, place.pos);
+            info!("pilot: step {}: {name} has stopped short of {trigger}: the player goes on past it to ({:.0}, {:.0}, {:.0})", p.i, place.pos[0], place.pos[1], place.pos[2]);
+            p.phase = new_walk(place, None, NEAR_MARKER, p.now, h.feet());
+        }
+        _ => p.phase = Phase::Wait { until: p.now + LEAD_WAIT },
+    }
+}
+
 fn trigger_npc(g: &Game, actor: Option<&str>) -> Result<Option<FormId>, String> {
     let actor = actor.map(|name| runner::resolve(g, name)).transpose()?;
     Ok(actor.filter(|&id| id != FormId::PLAYER_REF))
@@ -5507,6 +5582,22 @@ fn npc_trigger_reached(leave: bool, seen_inside: &mut bool, inside: Option<bool>
 #[cfg(test)]
 mod reference_reads_tests {
     use super::*;
+
+    /// #11403: a follower that stops short of the player ends up in the trigger once the
+    /// player stands past it, from whichever side it comes.
+    #[test]
+    fn a_teammate_is_led_into_a_trigger_from_any_side() {
+        let centre = [100.0, -50.0, 30.0];
+        for mate in [[-400.0, -50.0, 0.0], [100.0, 700.0, 30.0], [300.0, 150.0, 60.0]] {
+            let to = lead_point(mate, centre);
+            assert!((hdist(to, centre) - LEAD_PAST).abs() < 0.1 && to[2] == centre[2]);
+            // It stops 180 units from the player, on the line between them.
+            let d = hdist(mate, to);
+            let stop: [f32; 3] = std::array::from_fn(|k| to[k] + (mate[k] - to[k]) * 180.0 / d);
+            assert!(hdist(stop, centre) < 25.0, "{mate:?}");
+        }
+        assert!((hdist(lead_point(centre, centre), centre) - LEAD_PAST).abs() < 0.1);
+    }
 
     const NAME: &str = "0x00000401";
 
@@ -5732,6 +5823,8 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                     if let Some(Some(e)) = walk_phase(p, h) {
                         return Some(Some(e));
                     }
+                } else if !leave && h.game(|g| g.teammates().contains(&a)) == Some(true) {
+                    lead_teammate(p, h, a, actor, trigger);
                 } else {
                     p.phase = Phase::Begin;
                 }

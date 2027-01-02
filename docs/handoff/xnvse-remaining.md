@@ -297,6 +297,10 @@ Probed first in the original game (set nvse-sixth of tools/capture/jip_probes.py
   `iSize H:Display` read the live window's size once the engine tells it, above the INI
   text (the original sizes its window from them; NVForever does not) [design]. Not built:
   SetStringGameSettingEx (the original refuses it at compile: it is deprecated).
+  `fMouseSensitivity:Controls` scales the mouse's look at once, by the script's value over
+  the files' one (`IniState::mouse_scale`) [hypothesis: mods that slow the look for a while
+  set a multiple of it and divide it again after]; the player's own sensitivity stays
+  NVForever's setting [design]. An INI without it reads 0.0020.
 - **Tokens** (`nvse_tokens.rs`): the five accessors use unique held items with health
   (a carried stimpak still reads 0). See docs/spec-notes/ext-unlisted-rest.md.
   GetPaired: not built.

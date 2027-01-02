@@ -96,8 +96,10 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   crippled limbs need a doctor's bag or a doctor. Off: none of that.
 - In full: On: you need water, food and sleep, stimpaks heal over time, ammunition has
   weight and crippled limbs heal only with a doctor's bag or a doctor. Off: none of that;
-  turning it off clears your thirst, hunger and tiredness and their effects. (console:
-  SetHardcore 1/0)
+  turning it off clears your thirst, hunger and tiredness and their effects. A loaded save
+  that has its own setting moves the row for that game only; what you choose here is kept for
+  new games, until the opening asks. A new game begun right after a Hardcore save starts in
+  Hardcore, as in the original. (console: SetHardcore 1/0)
 - Registered in `engine/nvf-play/src/hardcore.rs`
 
 ## Gameplay › Rules
@@ -402,6 +404,26 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 - Command-line switches: `--no-true-iron-sights`
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `unarmed-zoom`: Empty-hands zoom
+
+- On the page: Hold Aim (right-click) with nothing held in your hands to zoom the camera
+  slightly, as if squinting into the distance.
+- In full: Off by default. On: holding Block / Aim (right-click) while your hands are empty
+  (no weapon drawn, and not blocking with raised fists or a melee weapon) smoothly narrows
+  the camera's field of view by the factor set below, then eases back when released. With
+  the Aiming Draws the Weapon tweak on, holding Aim still draws an equipped weapon and
+  zooms only when unarmed. Does not activate in menus, dialogue, V.A.T.S., free camera or
+  photo mode, and does not count as aiming down iron sights. Not in the original.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
+### `unarmed-zoom-amount`: Empty-hands zoom amount
+
+- On the page: How much holding Aim zooms the camera when your hands are empty (1.10x to
+  2.00x). Needs Empty-hands zoom.
+- A slider: 1.10x to 2.00x optical focal-length zoom in steps of 0.05x; 1.25x by default.
+  Greyed while Empty-hands zoom is off.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
 ### `first-person-body`: Body in first person
 
 - On the page: On: in first person you see your own body and legs when you look down. Off:
@@ -440,6 +462,23 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   no further. Off by default; real explosions shake the view either way (the Tweaks tab's
   Scale Explosion Shake sizes that shake).
 - Registered in `engine/nvf-play/src/shake.rs`
+
+### `head-bob-walk`: Walking head bob
+
+- On the page: Strength of first-person head bobbing while walking or running (0% off, 100%
+  default, up to 200%). Needs Camera Motion.
+- A slider: 0% to 200% in steps of 10%; 100% by default. Greyed while Global Toggle or
+  Camera Motion (NVF Features) is off.
+- Registered in `engine/nvforever/src/platform_rows.rs`
+
+### `head-bob-sprint`: Sprinting head bob
+
+- On the page: Strength of first-person head bobbing while sprinting (0% off, 100% default,
+  up to 200%). Needs Camera Motion and Sprint.
+- A slider: 0% to 200% in steps of 10%; 100% by default. Scales both the sprinting stride bob
+  and sprinting side camera roll. Greyed while Global Toggle, Camera Motion or Sprint (NVF
+  Features) is off.
+- Registered in `engine/nvforever/src/platform_rows.rs`
 
 ## Gameplay › Dialogue
 
@@ -655,15 +694,17 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `frame-cap`: Frame rate limit
 
-- On the page: At most this many frames a second (Off: no limit of its own). A lower limit
-  keeps the computer cooler and quieter.
+- On the page: At most this many frames a second (Off: no limit of its own). Pick a preset
+  or type any number (15-1000, or 0 for Off).
 - In full: At most this many frames a second (Off: as many as the computer draws, or the
   display's refresh with vertical sync; with variable refresh the lower of this and its own
-  limit). It counts the frames shown: with frame generation the real frames are this divided
-  by the frames shown for each. With vertical sync a limit at or above the display's refresh
-  is left to vsync. A lower limit keeps the computer cooler and quieter.
-- Shown as a list since the menu overhaul; an older slider number in the INI still loads as
-  the nearest choice.
+  limit). Offers quick presets (Off, 30, 60, 90, 120, 144) and direct numeric input for any
+  exact integer limit from 15 to 1000 fps (or 0 / Off for unlimited). It counts the frames
+  shown: with frame generation the real frames are this divided by the frames shown for
+  each. With vertical sync a limit at or above the display's refresh is left to vsync. A
+  lower limit keeps the computer cooler and quieter.
+- Shown as a list since the menu overhaul, with direct numeric typing for custom caps; an
+  older slider number in the INI still loads as the nearest preset.
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
 ### `physics-rate`: Physics rate
@@ -1054,9 +1095,38 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 - In full: Default Off (vanilla mixes generic loading screens into the same pool as
   location-specific `LSCR` records). When On, destination-matching location-specific `LSCR`
   records are always preferred over generic loading screens, falling back to generic screens
-  only when no location-specific screen matches. Optional NVForever setting following the
+  only when no location-specific screen matches. Travelling into an interior without one
+  of its own shows the emblem alone, as into every interior when Off (#11297). Optional NVForever setting following the
   public `bLoadScreenFix` behaviour in JIP LN NVSE Plugin v57.30
   (`docs/spec-notes/location-load-screens.md`, #3844).
+- Registered in `engine/nvf-play/src/loading.rs`
+
+### `native-mcm`: Native MCM
+
+- On the page: On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.
+- In full: Default Off (`0`, vanilla unchanged). Persisted in `NVForever.ini` under `[UI] NativeMCM`
+  (not `[Settings]`) so existing `.ini` files keep working seamlessly; `true`/`yes`/`on` and
+  `false`/`no`/`off` are accepted too. The environment variable `NVF_PLAY_NATIVE_MCM` overrides
+  this key for a single run. Unifies legacy MCM mods, MCM Extender `Data/MCM/*.json` configs, and
+  Code Mod settings in one pause-menu screen (`docs/spec-notes/mcm.md` §7).
+- Registered in `engine/nvf-play/src/pause.rs`
+
+### `loading-screen-fade`: Loading screen fade-in
+
+- On the page: On: loading screens come up out of black over 0.6 s, easier on the eyes after a dark place (most
+  of all with HDR). Off: at once, as in the original.
+- In full: Default Off (the original cuts to its loading screens at full light). When On, a black cover
+  clears over `SCREEN_FADE_IN`; the load does not wait for it. A save loaded while playing has no fade in
+  the run that takes over (`docs/design/loading-screen.md`).
+- Registered in `engine/nvf-play/src/loading.rs`
+
+### `loading-screen-brightness`: Loading screen brightness
+
+- On the page: How bright loading screens are: 100% as the original. Lower dims them, for pictures much
+  brighter than the dark place you came from (most of all with HDR).
+- In full: Default 100%, 10% to 100% in steps of 5%. Black over the whole screen takes
+  the rest of its light, from the first frame, or from where the fade-in ends with that row on
+  (`docs/design/loading-screen.md`).
 - Registered in `engine/nvf-play/src/loading.rs`
 
 ### `ui-scale`: HUD scale
@@ -1900,6 +1970,18 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - More: docs/design/graphics-enhanced.md §3.17
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `light-shadows-interior-only`: ALCS interior only
+
+- On the page: On: ALCS casts shadows from lamps, fires and spot lights only indoors,
+  skipping ALCS outdoors for higher frame rate. Off: ALCS casts indoors and outdoors.
+- In full: When ALCS (`light-shadows`) is set to Performance or Quality, turning this on
+  limits ALCS shadow casting, soft edges, contact shadows and caster-grid work to interior
+  cells (`sky::indoors`) and releases active ALCS shadow casters outdoors, saving frame time
+  in exteriors while keeping interior lamp shadows active. Off (the default) keeps ALCS
+  active both indoors and outdoors. Sun and flashlight shadows are unchanged. Greyed while
+  ALCS (experimental) is Off. No quality preset sets this row.
+- Registered in `engine/nvforever/src/platform_rows.rs`
+
 ## Graphics › Lighting and Effects
 
 ### `ambient-occlusion`: Ambient occlusion
@@ -1963,6 +2045,22 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
 - More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
 - Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/cloud_height.rs)
+
+### `near-dust`: Dust and smoke near the camera
+
+- On the page: High: the game's. Medium and Low: dust and smoke close to the camera are drawn
+  smaller, which may help a slow graphics card.
+- In full: [design, #9463] A list: High (default, the picture as it is without the row), Medium
+  or Low. What a cloud of dust costs near the camera is the picture its puffs cover, one over
+  another. At Medium a puff's half size is at most 0.35 of its distance from the camera and at
+  Low 0.2, so that it stops growing as it comes near; farther off nothing changes, and no puff
+  is left out. It counts for the particle puffs blended over the picture: dust devils, blowing
+  dust, the dust and smoke of shots and explosions, chimneys and barrels. Fire, sparks and
+  others that add light, solid debris and ribbons stay as they are. It acts at once. In split screen both halves go by the first player's camera.
+  How much faster it makes a slow graphics card has not been measured. Not in the original.
+- Kept in the INI by name (`near-dust=Medium`); no command-line switch.
+- More: docs/design/frame-rate-audit.md §16
+- Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/particles.rs)
 
 ### `light-shafts`: Sun shafts
 
@@ -2922,7 +3020,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   (docs/design/player-body.md §1.4a.4).
 - Command-line switches: `--sprint`, `--no-sprint`
 - INI-only `[Settings]` tuning keys in `NVForever.ini` (all default to the values above and survive Settings menu saves; `NVF_SPRINT_SPEED` and `NVF_SPRINT_AP_PER_SECOND` environment variables override when set):
-  - `sprint-speed`: base sprint speed multiplier (`1.0`–`3.0`, default `1.45`).
+  - `sprint-speed`: base sprint speed multiplier (`1.0`–`3.0`, default `1.45`; scaled by the in-game `sprint-speed-scale` slider under Tweaks › Movement and Jumping).
   - `sprint-agility-bonus`: percentage points added per Agility point above 5 and subtracted per point below 5 (`0`–`15`, default `0`; effective speed never drops below `1.0`).
   - `sprint-ap-cost`: Action Points spent per second (`0`–`1000`, default `10`; `0` for free sprinting).
   - `sprint-min-ap`: minimum Action Points required to start sprinting when AP drain applies (`0`–`500`, default `0`).
@@ -2991,17 +3089,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   so it is the same size at any field of view and aspect. The pointer follows the resized
   screen. Not in the original (#6621).
 - Registered in `engine/nvf-play/src/pipboy/glance.rs`
-
-### `real-terminals`: Use real terminal screens (experimental)
-
-- On the page: On: using a terminal moves the view up to its own screen in the world. Off: a
-  close-up monitor is shown, as in the original.
-- In full: Experimental, off by default. On: the view moves up to the glass of the terminal you
-  use, which shows its live screen, and back to you when you close it. Menus, hacking, sounds
-  and controls are the same. The close-up monitor is still shown from behind the terminal or
-  far to its side, with touch controls, and for a terminal model NVForever does not know (a
-  mod's own). In co-op another player standing before the terminal can block your view of it.
-- Registered in `engine/nvf-play/src/terminal.rs`
 
 ## NVF Features › Visual Only
 
@@ -3193,8 +3280,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `quick-loot`: Enabled
 
-- On the page: On: a container, body or (sneaking) pocket under the crosshair lists its items
-  without pausing. Activate takes, Ready Item takes all, Wait opens the menu.
+- On the page: Look at a container, body or (sneaking) pocket to list its items. Activate takes,
+  Ready Item takes all, Wait opens the menu. Off while Hide HUD hides a part.
 - In full: a Fallout 4 style list beside the crosshair for whatever the crosshair is on that
   holds items. Activate (E by default) takes the selected stack, Ready Item (R) takes everything
   (not from a pocket), Wait (T) opens the usual container or pickpocket menu, the mouse wheel
@@ -3231,6 +3318,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - On the page: Quick Loot lists each item's value divided by its weight.
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
+
+## Tweaks › Movement and Jumping
+
+### `sprint-speed-scale`: Sprint speed
+
+- On the page: Scales sprint speed from 70% (30% slower) to 100% (default 1.45x run speed); never slows sprint below run speed.
+- In full: Under the Gameplay group in Tweaks. A slider from 70% (30% slower, 1.015x run speed at default) to 100% (default 1.45x run speed) in steps of 1%; 100% by default. Scales the configured base sprint speed (`sprint-speed` INI key, default `1.45`) before Agility bonus and clamps the result to at least `1.0x` run speed. Greyed while Sprint or the Global Toggle is off.
+- Registered in `engine/nvf-play/src/sprint.rs`
 
 ## Tweaks › Prompts and Subtitles
 
@@ -3600,11 +3695,11 @@ when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
 
 ## [UI]
 
-INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
-part of the `KNOWN` registry.
+INI keys under `[UI]` in `NVForever.ini`:
 
 - **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
   ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
   `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
-  (`0`): MCM's own XML files and scripts run as before. The environment variable
-  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.
+  (`0`): MCM's own XML files and scripts run as before. Exposed in both the in-game settings menu
+  and the launcher as `native-mcm` under **Display › Interface** (persisted here rather than in
+  `[Settings]`). The environment variable `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

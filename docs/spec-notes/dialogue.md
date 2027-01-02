@@ -136,23 +136,48 @@ line first [observed: fnvtool dialogue topics/lines over FalloutNV.esm, issue #1
 [design: `crates/fnv-game/src/data.rs`, `shared_lines` / `GameData::lines_tried`]
 The topic's own lines keep their stored order (§3.1); no line of them moves. Each
 listing QSTI quest's list is its own lines of this topic, in stored order, with its
-shared lines inserted at their Info Index in index order (a negative, missing or
-out-of-range index puts the line last in that list). In the topic's list a shared line
+shared lines inserted at their Info Index one after another, in the order the record
+stores the pairs (a negative, missing or out-of-range index puts the line last in that
+list). In the topic's list a shared line
 goes just before the quest's own line that follows it in the quest's list, or right
 after the quest's last own line when none follows; shared lines that meet at one place
-keep index order, then QSTI order. A quest with no own line in the topic (Powder
+keep QSTI order, then the order of the quest's list. A quest with no own line in the topic (Powder
 Gangers in HELLO) has its shared lines appended after all own lines, quests in QSTI
-order, each quest's lines in index order, so the Powder Ganger Random pool still comes
+order, each quest's lines in the order of its list, so the Powder Ganger Random pool still comes
 before their plain line. The list then gets the stable sort of §4 (priority, then the
 quest's place in the topic's quest list), using each
 INFO's **owning** quest, even when that differs from the listing quest. So the own lines
 are tried in the same order as in a topic without shared lines
 (`GameData::lines_by_priority`). Hash-map
 iteration never decides the order. Missing INFOs are skipped; an INFO already present
-is not inserted again (the first pair in stable index order wins). If a valid pair
+is not inserted again (the first stored pair wins). If a valid pair
 lacks QSTI, the entire topic retains the previous topic-wide merge as a malformed-data
-fallback, including equal-index insertion order. This avoids guessing a listing quest
+fallback, pairs in index order, including equal-index insertion order. This avoids guessing a listing quest
 from INFO ownership or changing the malformed topic's interleaving.
+
+The pairs are put in as stored, not sorted by index first [observed: 0x01014324 and
+0x01014328 below in the original, two runs each, 2026-12-31,
+`tools/capture/shared_order/README.md`; hypothesis: every other topic. That the index counts among
+a quest's own lines is the design above, not checked by those runs]. Most quests
+store their pairs by index, so the two orders agree: of the 346 quest lists with two or
+more shared lines, four differ [observed: survey over the base game and the add-ons,
+2026-12-31, `tools/capture/shared_order/shared_order_survey.py`]. In none of the four has
+the quest an own line in the topic, and each index is at or past the end of the list when
+its pair is put in, as if it were a place in some longer list [hypothesis]:
+
+| Topic | Quest | What the stored order changes |
+|---|---|---|
+| FalloutNV.esm 0x000000D2 | 0x0013FB6B | three lines come before the others |
+| FalloutNV.esm 0x0014F545 | 0x00116B58 | the third and fourth line change places |
+| OldWorldBlues.esm 0x01014324 | 0x01003256 | the first line by index comes last |
+| OldWorldBlues.esm 0x01014328 | 0x01003256 | the last line by index comes first |
+
+0x01014324 is the choice after refusing the Think Tank and trying to leave. The original
+says 0x0101356E (as long as the player has not agreed), which asks for help again. Sorted by index,
+as NVForever did until 2026-12-31, it was 0x01013559, which can always be said, goes on as
+if the player had agreed, and leaves NVDLC03MQ01 unfinished with the elevators locked for good.
+0x01014328 says 0x0101432F in the original (until the talk has come to the radar fence), not
+the emitter scene 0x010153F9.
 
 [design: `crates/fnv-game/src/dialogue.rs`, `Game::select_line`, `Game::say_line`]
 A shared line counts as a line of the listing topic and is said under that topic
@@ -444,7 +469,7 @@ records, FalloutNV.esm and OldWorldBlues.esm, 2026-12-19]:
   0x0015EB5D (while a quest variable is set; the follow-up of four lines) ahead of five
   other lines, `MrHouseTopic149` 0x00120F07 ahead of 0x00120F0F.
 - **The Think Tank's closing topics** in Old World Blues (ten topics, e.g. 0x01014328
-  and 0x01014323) share, in index order, 0x0101356E (said while NVDLC03MQ02 is below
+  and 0x01014323) share, in stored order (§1.2; 0x01014328 has 0x0101432F before them), 0x0101356E (said while NVDLC03MQ02 is below
   10; it carries on a chain under its own topic), 0x010153F9 (Say Once; the follow-up
   of 0x010153DD under topic 0x010153D7) and the plain line 0x01013559. 0x010153F9 opens
   the scene whose three choices lead to the 15-line chain ending in INFO 0x0101540B,
@@ -699,7 +724,8 @@ A speaker **can say** a line when:
   to hold across actors: the Yes Man mainframe skipped the greeting 0x001164F1 the Tops
   Yes Man had said [observed 2026-10-31, observer check 31; one case, and the two may
   count as one speaker]. Ours holds a Say Once line back from every actor once any has
-  said it (#1113); Say Once a Day stays per actor. The clock is GameDaysPassed × 24
+  said it (#1113), but not a perk lesson from a co-op player who has not had it (docs/design/
+  coop-quest-sync.md §8, "Lessons") [design]; Say Once a Day stays per actor. The clock is GameDaysPassed × 24
   [design: `Game::game_hours`], which moves one per game hour as GameDaysPassed already
   grows by the fraction of the day (simulation.md §5b); that the timer runs on game time
   at all is [hypothesis]. A Say Once line with choices that the world cut off before the
@@ -808,6 +834,55 @@ A speaker **can say** a line when:
 Pointer for the AI package work: the owner states that an actor's package is chosen the
 same way, the first eligible one from the top of its list [owner statement 2026-10-10];
 `Game::select_package` already does that (scripts.md §7.5).
+
+### 4.1 Lines said for somebody else
+
+Some lines are said to the player by one actor for another: the line's fixed speaker (ANAM) is
+somebody else, and the line's own `GetIsID <actor> == 1` lets the actor say it. Old World Blues
+holds the whole talk with the Think Tank that way: it is a conversation with Dr. Klein, and the
+other four take part through him.
+
+**Counts** [observed: the records, `fnvtool dialogue said-for` (§8) on 2027-01-01; Dr. Klein's
+own lines and the cell's name are not in its output and come from a separate read of the same
+records], topic lines of the retail FalloutNV.esm, Dead Money, Honest Hearts, Old World Blues,
+Lonesome Road and Gun Runners' Arsenal:
+
+- Quest NVDLC03DialogueKlein: 140 lines (171 responses) are said through Klein for another: 49
+  for Dr. O, 40 for Dala, 27 for Borous, 24 for Dr. 8. 221 are his own. Each of the five has
+  one reference, enabled at the start, all in the cell NVDLC03ThinkTank.
+- 1,205 topic lines in all have the shape. In 142 of them the fixed speaker has a reference in the
+  actor's cell, enabled at the start, and another name: the 140, and INFOs 0x001584C6 and
+  0x001584C7 in the Ultra-Luxe, where a bartender says two lines of the food supplier's.
+- The rest have nobody beside the actor (end slides, intercoms, logs), a fixed speaker of the
+  same name (soldiers, guards and children who share lines), or one who is disabled at the
+  start (Dead Money's Dog and God: 210 lines).
+
+**The original** shows Dr. Klein's name and keeps the view on him through the others' lines,
+while the member's own recording plays [observed: the retail game with Old World Blues, in the
+Think Tank's first talk, from pictures of the running game; the two Ultra-Luxe lines were not
+looked at, hypothesis that it does the same there]. NVForever does the same by default.
+
+**The tweak Show Who Is Speaking** (`Tweaks::show_line_speaker`, off by default;
+`crate::line_speaker`) shows the one whose line it is instead. Everything here is [design]:
+
+- *Who*: the line's fixed speaker, when the line's own GetIsID names the actor and not the
+  fixed speaker, and there is exactly one reference of the fixed speaker in the actor's cell
+  that is enabled, alive and goes by another name. Otherwise the actor, as in the original. So
+  Dog and God would count once both stood there; nobody is guessed between two.
+- *What follows*: the name in the menu and the subtitle, the turn of the view, the close-up and
+  its free camera, where the voice comes from and whose mouth moves, and the speaker's idle of
+  the response. If that one is already saying something else, the sound stays with the actor.
+- *From one speaker to the next* the close-up's field of view goes over in the 0.4 s the view
+  turns in (`DialogueZoom::go_over`). Followed slowly, as one speaker's distance is, it showed
+  Klein, close by, through the narrow view of Dala across the room for about 2 s [observed in
+  NVForever, 2027-01-01].
+- *What does not*: the conversation itself. Conditions, result scripts, Say Once, the trace
+  events and who may end the talk go by the actor, so the switch changes no quest and is safe
+  to turn in the middle of a line. Nothing is saved.
+- *The choices* stay with whoever spoke last: they answer that one.
+- *Not covered*: a co-op player who listens in still sees the actor; through a talking
+  activator the activator stays; the talk gestures between lines and the turn of the body are
+  the actor's and the renderer's as before.
 
 ## 5. Conversations (`crate::dialogue`)
 
@@ -1691,6 +1766,14 @@ lines are tried: `form`, `plugin`, `definitions`, `topic`, `position`, `quest`,
 `choices`, `link_from`, `follow_ups`, `add_topics`, `challenge`, `previous`
 (`"absent"`, null or a FormID). `--speaker` takes an actor base or a placed reference
 and selects lines whose fixed speaker it is.
+
+**`dialogue said-for` → `fnv.dialogue.said-for/1`** (§4.1): `load_order`; `lines`, the topic
+lines an actor says for somebody else, each once; `lines_shown_as_the_fixed_speakers`, those
+the tweak Show Who Is Speaking changes as the plugins place everybody; `groups`, by quest, fixed speaker and
+actor: `quest`, `fixed_speaker`, `said_by`, `lines`, `responses`, `fixed_speaker_beside` (its
+references in a cell the actor is placed in), `of_them_initially_enabled`, `same_name`,
+`shown_as_speaking`. A group's names are those a fresh game at level 1 shows. A line that names
+several actors is in the group of each. No text.
 
 **`dialogue talk --actions <file> [--text]`: `fnv.dialogue.actions/1` →
 `fnv.dialogue.trace/1`.** The input has the fields of `fnv.script.actions/1`

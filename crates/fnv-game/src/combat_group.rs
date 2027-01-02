@@ -900,6 +900,10 @@ impl Game<'_> {
                 if !self.package_allows(receiver, crate::package::fallout::OBSERVE_COMBAT) {
                     continue;
                 }
+                // One that lies in ambush keeps to it while the foe is far off.
+                if self.ambush_ignores_call(receiver, at) {
+                    continue;
+                }
                 // The foe's first starter, unless that is this receiver or its comrade; the
                 // foe it was called about stays `foe`, for its grudges.
                 let foe = about;

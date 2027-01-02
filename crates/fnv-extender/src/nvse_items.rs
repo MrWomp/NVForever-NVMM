@@ -5,6 +5,7 @@
 use crate::traits::*;
 use fnv_game::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
+use fnv_sim::inventory::{unequipped, Extra};
 use fnv_sim::FormId;
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
@@ -27,6 +28,46 @@ fn yes(b: bool) -> XVal {
     XVal::Num(f64::from(u8::from(b)))
 }
 
+/// Takes up to `n` units of `item` out of an inventory, those most like `like` first when it
+/// is given.
+pub(crate) fn take_units(g: &mut Game, from: FormId, item: FormId, n: i32, like: Option<Extra>) -> Vec<(Extra, i32)> {
+    let units = g.world.inventory_mut(from).map(|inv| match like {
+        Some(like) => inv.take_like(item, n, like),
+        None => inv.take(item, n),
+    });
+    g.world.prune_equip_locks(from);
+    units.unwrap_or_default()
+}
+
+/// Moves `n` units of `item` from one inventory to another with what each of them carries
+/// (condition, mods, owner unless `clear_owner`), worn units taken off; those most like
+/// `like` first when it is given. Nothing leaves when `to` holds no inventory. Returns how
+/// many moved.
+pub(crate) fn move_units(g: &mut Game, from: FormId, to: FormId, item: FormId, n: i32, like: Option<Extra>, clear_owner: bool) -> i32 {
+    if n <= 0 || g.world.inventory_mut(to).is_err() {
+        return 0;
+    }
+    let units = take_units(g, from, item, n, like);
+    let mut moved = 0;
+    if let Ok(inv) = g.world.inventory_mut(to) {
+        for (mut extra, count) in unequipped(units) {
+            if clear_owner {
+                extra.owner = None;
+            }
+            inv.add_extra(item, count, extra);
+            moved += count;
+        }
+    }
+    moved
+}
+
+/// The unit of `item` in `container` that an inventory reference stands for when one is
+/// read, copied or moved: the first, as `GetWeaponRefModFlags` reads it.
+pub(crate) fn ref_unit(g: &mut Game, container: FormId, item: FormId) -> Option<Extra> {
+    let inv = g.world.inventory_mut(container).ok()?;
+    inv.groups().find(|(i, e, _)| *i == item && !e.live).map(|(_, e, _)| e)
+}
+
 /// The `Game` methods of this module that only this crate uses.
 pub(crate) trait NvseItemsOwn {
     fn ammo_in_use(&mut self, actor: FormId) -> Option<FormId>;
@@ -36,11 +77,16 @@ pub(crate) trait NvseItemsOwn {
 }
 
 impl NvseItemsOwn for Game<'_> {
-    /// The ammo an actor's weapon uses: the first of its ammo the actor carries, else the
-    /// first (the engine's rule, fnv-combat `CombatForms::ammo_for`).
+    /// The ammo an actor's weapon uses: for the player's weapon in hand the type it is loaded
+    /// with, which the player may have selected (`Game::player_loaded`); else the first of
+    /// its ammo the actor carries, else the first (the engine's rule, fnv-combat
+    /// `CombatForms::ammo_for`).
     fn ammo_in_use(&mut self, actor: FormId) -> Option<FormId> {
         let w = fnv_game::functions::items::equipped_weapon(self, actor)?;
         let choices = self.weapon_ammo(w);
+        if let Some((_, loaded)) = self.player_loaded.filter(|&(held, a)| actor == FormId::PLAYER_REF && held == w && choices.contains(&a)) {
+            return Some(loaded);
+        }
         let carried = |g: &mut Game, a: FormId| g.world.inventory_mut(actor).is_ok_and(|inv| inv.count(a) > 0);
         let mut first = None;
         for a in choices {
@@ -213,8 +259,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 return Some(Ok(if name == "copyir" { XVal::Num(0.0) } else { XVal::Ref(0) }));
             };
             // One item, not the stack [observed: nvse-fourth, Doc's stimpaks 2 to 3].
-            let _ = c;
-            let ok = g.world.add_item(to, item, 1).is_ok();
+            // It has the condition, mods and owner of the first unit the reference stands for
+            // and is not equipped [hypothesis: CopyIR's page names only the equipped state as
+            // not copied]; a CreateTempRef reference has no unit and gives a plain item.
+            let extra = Extra { equipped: false, ..ref_unit(g, c, item).unwrap_or_default() };
+            let ok = g.world.add_item_extra(to, item, 1, extra).is_ok();
             if name == "copyir" { yes(ok) } else { XVal::Ref(if ok { g.temp_ref(to, item).0 } else { 0 }) }
         }
         "removemeir" => {
@@ -225,12 +274,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             // `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 +
             // xNVSE 6.4.9 + JIP LN 57.30, `w6d4p3_10b_uifloat_inherited_and_copyir`
             // (`wave6d4_remove_me_ir.json`): `ui(x=-999.0/-999.0,v=-999.0/-999.0)|copy(r=1,d=0->1,altV=1,d=2)|rm(r=1,d=2,p=8)|eq(0,0,del=1,g=1)`].
-            let gone = g.world.remove_item(c, item, n).unwrap_or(0);
-            match (form(args, 0), gone > 0) {
-                (Some(to), true) => XVal::Num(f64::from(u8::from(g.world.add_item(to, item, gone).is_ok()))),
-                (None, true) => XVal::Num(1.0),
-                _ => XVal::Num(0.0),
-            }
+            //
+            // Moved items keep their condition and mods, as RemoveMeIRAlt's do [documented:
+            // RemoveMeIRAlt], and their owner [hypothesis: only the Alt version has a
+            // parameter that clears it].
+            yes(match form(args, 0) {
+                Some(to) => {
+                    let moved = move_units(g, c, to, item, n, None, false);
+                    if moved > 0 {
+                        g.note_script_move(c, to, item, moved);
+                    }
+                    moved > 0
+                }
+                None => g.world.remove_item(c, item, n).unwrap_or(0) > 0,
+            })
         }
         "equipme" | "unequipme" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(XVal::Num(0.0))) };

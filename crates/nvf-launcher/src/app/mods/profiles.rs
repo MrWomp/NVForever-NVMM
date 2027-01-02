@@ -46,7 +46,7 @@ impl App {
             *act = Some(ProfileAct::Rename);
             ui.close();
         }
-        if ui.add_enabled(owned, theme::button(theme::Kind::Regular, "Delete…")).on_hover_text("Removes this profile folder. Mod folders stay.").clicked() {
+        if ui.add_enabled(owned, theme::button(theme::Kind::Regular, "Delete…")).on_hover_text(format!("Moves this profile folder to {BIN}, or to recycle/profiles if its saves folder is not empty. Mod folders stay.")).clicked() {
             *act = Some(ProfileAct::DeleteAsk);
             ui.close();
         }
@@ -58,8 +58,8 @@ impl App {
             ProfileAct::Duplicate => self.duplicate_picked_profile(),
             ProfileAct::Rename => self.rename_picked_profile(),
             ProfileAct::DeleteAsk => {
-                if self.profile_pick.is_some() {
-                    self.profile_delete_ask = true;
+                if let Some(dir) = self.picked_profile_dir() {
+                    self.profile_delete_ask = Some(Self::count_profile_saves(&dir));
                 }
             }
         }
@@ -107,7 +107,7 @@ impl App {
                 if resp.clicked() {
                     self.profile_pick = Some(name.clone());
                     self.profile_name = name.clone();
-                    self.profile_delete_ask = false;
+                    self.profile_delete_ask = None;
                 }
                 if resp.double_clicked() {
                     load = true;
@@ -134,7 +134,7 @@ impl App {
                 if ui.add_enabled(pick_owned, theme::button(theme::Kind::Regular, "Rename to the typed name")).on_hover_text("Uses the name in the box. A dropped folder is left as it was.").clicked() {
                     act = Some(ProfileAct::Rename);
                 }
-                if ui.add_enabled(pick_owned, theme::button(theme::Kind::Regular, "Delete…")).on_hover_text("Removes this profile folder. Mod folders stay.").clicked() {
+                if ui.add_enabled(pick_owned, theme::button(theme::Kind::Regular, "Delete…")).on_hover_text(format!("Moves this profile folder (and any saves in it) to {BIN}. Mod folders stay.")).clicked() {
                     act = Some(ProfileAct::DeleteAsk);
                 }
             });
@@ -147,15 +147,16 @@ impl App {
             if let Some(act) = act.take() {
                 self.run_profile_act(act);
             }
-            if self.profile_delete_ask {
+            if let Some(saves) = self.profile_delete_ask {
                 let name = self.profile_pick.clone().unwrap_or_default();
+                let to_recycle = self.picked_profile_dir().is_some_and(|d| Self::profile_has_saves_dir(&d));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Delete profile {name}?")).small().color(theme::p().bad));
-                    if ui.add(theme::button(theme::Kind::Regular, "Delete")).clicked() {
+                    ui.label(RichText::new(Self::profile_delete_prompt(&name, saves, to_recycle)).small().color(theme::p().bad));
+                    if ui.add(theme::button(theme::Kind::Regular, "Move")).clicked() {
                         self.delete_picked_profile();
                     }
                     if ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked() {
-                        self.profile_delete_ask = false;
+                        self.profile_delete_ask = None;
                     }
                 });
             }
@@ -397,7 +398,7 @@ impl App {
         if dir?.join("modlist.txt").is_file() {
             return None;
         }
-        self.profile_delete_ask = false;
+        self.profile_delete_ask = None;
         self.profile_replace = None;
         self.profile_pick.take()
     }
@@ -467,13 +468,152 @@ impl App {
         Ok(())
     }
 
-    /// Removes a profile folder. A link is not followed.
-    pub(in crate::app) fn remove_profile_dir(dir: &Path) -> Result<(), String> {
+    /// Counts `.nvfsave` files in `<profile>/saves` and its `Nightly`/`Profiler` subfolders,
+    /// without following symlinks.
+    pub(in crate::app) fn count_profile_saves(dir: &Path) -> usize {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else { return 0 };
+        if !meta.file_type().is_dir() {
+            return 0;
+        }
+        let saves = dir.join("saves");
+        let Ok(saves_meta) = std::fs::symlink_metadata(&saves) else { return 0 };
+        if !saves_meta.file_type().is_dir() {
+            return 0;
+        }
+        let count_dir = |folder: &Path| -> usize {
+            std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry.file_type().is_ok_and(|t| t.is_file())
+                        && entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case(fnv_save::EXTENSION))
+                })
+                .count()
+        };
+        let mut total = count_dir(&saves);
+        for entry in std::fs::read_dir(&saves).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(fnv_install::NIGHTLY_SAVES)
+                || name.eq_ignore_ascii_case(fnv_install::PROFILER_SAVES)
+            {
+                total += count_dir(&entry.path());
+            }
+        }
+        total
+    }
+
+    /// Whether `<profile>/saves` exists and is not known to be empty, so deletion
+    /// cannot silently delete saves permanently on paths without a Recycle Bin.
+    pub(in crate::app) fn profile_has_saves_dir(dir: &Path) -> bool {
+        let saves = dir.join("saves");
+        let meta = match std::fs::symlink_metadata(&saves) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        if !meta.file_type().is_dir() {
+            return true;
+        }
+        match std::fs::read_dir(&saves) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(_) => true,
+        }
+    }
+
+    pub(in crate::app) fn profile_delete_prompt(name: &str, saves: usize, to_recycle: bool) -> String {
+        let dest = if saves > 0 || to_recycle { "recycle/profiles" } else { BIN };
+        match saves {
+            0 => format!("Move profile {name} to {dest}?"),
+            1 => format!("Move profile {name} to {dest}? It holds 1 save."),
+            n => format!("Move profile {name} to {dest}? It holds {n} saves."),
+        }
+    }
+
+    /// Removes a profile folder. Profiles whose `saves` folder exists and is not known to
+    /// be empty are moved directly to `recycle` without asking the system bin, because on
+    /// Windows `trash` can permanently delete a folder and report `Ok` when no Recycle Bin
+    /// applies (for example on a UNC path).
+    pub(in crate::app) fn remove_profile_dir(
+        dir: &Path,
+        profiles_root: &Path,
+        recycle: &Path,
+        name: &str,
+    ) -> Result<String, String> {
+        let saves = Self::count_profile_saves(dir);
+        if saves > 0 || Self::profile_has_saves_dir(dir) {
+            let detail = match saves {
+                0 => String::new(),
+                1 => " (1 save)".to_string(),
+                n => format!(" ({n} saves)"),
+            };
+            return Self::move_profile_aside(dir, profiles_root, recycle).map(|dest| {
+                format!(
+                    "Moved profile {name}{detail} to {}. Mod folders were left.",
+                    dest.display()
+                )
+            });
+        }
+        match Self::trash_profile_dir(dir, profiles_root) {
+            Ok(()) => Ok(format!("Moved profile {name} to {BIN}. Mod folders were left.")),
+            Err(bin) => Self::move_profile_aside(dir, profiles_root, recycle).map(|dest| {
+                format!(
+                    "Could not move profile {name} to {BIN} ({bin}). Moved it to {} instead.",
+                    dest.display()
+                )
+            }),
+        }
+    }
+
+    fn profile_dir_safe_to_remove(dir: &Path, profiles_root: &Path) -> Result<(), String> {
         let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if meta.file_type().is_symlink() {
             return Err("That profile is a link. It was not deleted.".into());
         }
-        std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+        if !meta.file_type().is_dir() {
+            return Err("That profile is not a folder. It was not deleted.".into());
+        }
+        if !Self::profile_is_under(dir, profiles_root) {
+            return Err("That profile is not in the profiles folder. It was not deleted.".into());
+        }
+        Ok(())
+    }
+
+    /// Moves a profile folder to the system's bin ([`BIN`]). Links and paths outside
+    /// `profiles_root` are refused before asking the bin.
+    pub(in crate::app) fn trash_profile_dir(dir: &Path, profiles_root: &Path) -> Result<(), String> {
+        Self::profile_dir_safe_to_remove(dir, profiles_root)?;
+        trash::delete(dir).map_err(|e| e.to_string())
+    }
+
+    /// Fallback when the system bin refuses: moves a profile folder into `recycle`.
+    pub(in crate::app) fn move_profile_aside(dir: &Path, profiles_root: &Path, recycle: &Path) -> Result<PathBuf, String> {
+        Self::profile_dir_safe_to_remove(dir, profiles_root)?;
+        let name = dir
+            .file_name()
+            .ok_or_else(|| "That profile has no folder name.".to_string())?
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(recycle).map_err(|e| format!("{}: {e}", recycle.display()))?;
+        let mut dest = recycle.join(&name);
+        if dest.exists() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            dest = recycle.join(format!("{name} {stamp}"));
+        }
+        if dest.exists() {
+            return Err("That folder is already in recycle.".into());
+        }
+        std::fs::rename(dir, &dest).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(dest)
     }
 
     /// Writes the three list files and the lock side file. An existing profile keeps every other file. Returns whether the lists replaced older ones.

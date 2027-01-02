@@ -40,7 +40,8 @@ use fnv_sim::FormId;
 use fnv_world::placed::{base_object, placement, BaseObject, Placement};
 use fnv_world::transform::ref_rotation;
 use nvf_assets::model::{ModelCtx, PreparedModel};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Base types render streaming draws (world.rs `DRAWN`), without TREE (SpeedTree).
 const DRAWN: [&[u8; 4]; 24] = [
@@ -221,10 +222,111 @@ impl ModelRefresh {
 /// A script edit of the base model, without substituting the authored MODL
 /// for a specialised ground or modded model when nothing was edited.
 pub fn edited_model<'a>(game: &'a fnv_game::Game<'_>, r: FormId) -> Option<&'a str> {
-    let base = fnv_game::functions::base_of(game, r)?;
+    edited_base_model(game, fnv_game::functions::base_of(game, r)?)
+}
+
+fn edited_base_model<'a>(game: &'a fnv_game::Game<'_>, base: FormId) -> Option<&'a str> {
     match game.field_overrides.get(&(base, "MODL/".into())) {
         Some(fnv_script::vm::XVal::Str(path)) => Some(path.as_str()),
         _ => None,
+    }
+}
+
+/// `base` with the model `path` a script gave it. An item whose record names a world model
+/// of its own keeps that one in the world, and an actor's MODL is its skeleton.
+fn with_edited_model(base: BaseObject, path: &str) -> BaseObject {
+    if matches!(&base.sig, b"NPC_" | b"CREA") {
+        return base;
+    }
+    BaseObject { model: Some(path.to_string()), ..base }
+}
+
+/// The model paths scripts gave base forms (SetModelPath), by form: what a reference drawn
+/// or given collision from now on shows. One already drawn keeps its model until a script
+/// asks for it again (Update3D) [hypothesis: the original reads the path when it loads a
+/// reference's 3D]. An empty path counts as none [design].
+///
+/// A copy of the game's edits, taken again only when they changed ([`EditedModels::stale`]
+/// compares two numbers), so the streamers and their worker threads read it freely.
+#[derive(Debug, Clone, Default)]
+pub struct EditedModels {
+    rev: u64,
+    paths: Arc<HashMap<u32, String>>,
+}
+
+/// The field of a base form's model path.
+pub(crate) const MODEL_FIELD: &str = "MODL/";
+
+/// The path a script set; an empty one counts as none.
+fn set_path(value: &fnv_script::vm::XVal) -> Option<String> {
+    match value {
+        fnv_script::vm::XVal::Str(path) if !path.trim().is_empty() => Some(path.clone()),
+        _ => None,
+    }
+}
+
+impl EditedModels {
+    pub fn new(paths: HashMap<u32, String>) -> EditedModels {
+        EditedModels { rev: 0, paths: Arc::new(paths) }
+    }
+
+    /// The models a run before the load set (`crate::session_edits`), until the first
+    /// [`EditedModels::sync`] with this run's game.
+    pub(crate) fn carried<'a>(edits: impl Iterator<Item = (FormId, &'a fnv_script::vm::XVal)>) -> EditedModels {
+        let paths = edits.filter_map(|(form, value)| Some((form.0, set_path(value)?))).collect();
+        EditedModels { rev: u64::MAX, paths: Arc::new(paths) }
+    }
+
+    /// Whether `game`'s edits may differ from these.
+    pub fn stale(&self, game: &fnv_game::Game<'_>) -> bool {
+        self.rev != game.field_overrides.weapon_model_rev()
+    }
+
+    /// Takes `game`'s edits; the ones before when a path changed.
+    pub fn sync(&mut self, game: &fnv_game::Game<'_>) -> Option<EditedModels> {
+        if !self.stale(game) {
+            return None;
+        }
+        self.rev = game.field_overrides.weapon_model_rev();
+        let paths: HashMap<u32, String> = game
+            .field_overrides
+            .weapon_model_keys()
+            .filter(|((_, key), _)| key == MODEL_FIELD)
+            .filter_map(|((form, _), value)| Some((form.0, set_path(value)?)))
+            .collect();
+        if paths == *self.paths {
+            return None;
+        }
+        let before = self.clone();
+        self.paths = Arc::new(paths);
+        Some(before)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// The path a script gave base form `base`, as it wrote it.
+    pub fn get(&self, base: u32) -> Option<&str> {
+        self.paths.get(&base).map(String::as_str)
+    }
+
+    /// `base` with the model a script gave it, if any.
+    pub fn apply(&self, base: BaseObject) -> BaseObject {
+        match self.get(base.form_id) {
+            Some(path) => with_edited_model(base, path),
+            None => base,
+        }
+    }
+
+    /// Whether both are the same copy (no path compared).
+    pub fn same(&self, other: &EditedModels) -> bool {
+        Arc::ptr_eq(&self.paths, &other.paths)
+    }
+
+    /// The base forms whose path differs from `before`'s.
+    pub fn changed(&self, before: &EditedModels) -> BTreeSet<u32> {
+        self.paths.keys().chain(before.paths.keys()).copied().filter(|&b| self.get(b) != before.get(b)).collect()
     }
 }
 
@@ -321,6 +423,13 @@ fn drawable(play: &PlayWorld, r: FormId) -> Option<Dormant> {
     Some(Dormant { placement: p, path, sig: b.sig })
 }
 
+/// The model a script gave the base of `d`, as this module draws it; `None` without one.
+fn edited_path(play: &PlayWorld, game: &fnv_game::Game<'_>, d: &Dormant) -> Option<String> {
+    let base = d.placement.base?;
+    let path = edited_base_model(game, FormId(base)).filter(|p| !p.trim().is_empty())?;
+    with_edited_model(base_object(play.lo, play.schema, base)?, path).world_model_path().filter(|m| !is_marker(m) && !m.ends_with(".spt"))
+}
+
 /// The placed references lying in loaded cell `cell` that a script brought there from a
 /// cell which is not loaded (#10949).
 fn moved_into(play: &PlayWorld, sim: &SimState, cell: RenderCell, loaded: impl Fn(RenderCell) -> bool) -> Vec<Dormant> {
@@ -402,9 +511,7 @@ pub(crate) fn sync(
     fades: Option<Res<crate::fade::Fades>>,
     mut repose: MessageReader<crate::RefRepose>,
 ) {
-    if script.rt.is_none() {
-        return;
-    }
+    let Some(game) = script.rt.as_ref().map(|rt| &rt.game) else { return };
     let st = &mut *state;
     let loaded: HashMap<RenderCell, (Entity, Vec3)> = cells.iter().map(|(e, c, t)| (*c, (e, t.translation))).collect();
     // Drawn under a cell entity that went (render streaming, travel): gone with it.
@@ -442,9 +549,10 @@ pub(crate) fn sync(
                 Some(_) if !refresh.as_ref().is_some_and(|b| b.requested(id)) => {}
                 _ if want => {
                     let mut replacement;
-                    let d = if let Some(path) = refresh.as_ref().and_then(|b| b.path(id)) {
+                    let asked = refresh.as_ref().and_then(|b| b.path(id)).map(str::to_owned);
+                    let d = if let Some(path) = asked.or_else(|| edited_path(&play, game, d)) {
                         replacement = d.clone();
-                        replacement.path = path.to_owned();
+                        replacement.path = path;
                         &replacement
                     } else {
                         d
@@ -503,12 +611,16 @@ pub(crate) fn sync(
                             let mut boards = nvf_assets::model::BakedBillboards::default();
                             let mut skins_posed = 0;
                             let mut shapes = 0;
+                            let mut spawned = Vec::new();
                             for (_, s) in model.shapes_at_rest() {
                                 shapes += 1;
                                 let (mesh, shape) = clutter_pose::shape_mesh(posed.as_ref(), s, &mut models.meshes);
                                 skins_posed += usize::from(mesh != s.mesh);
                                 let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
                                 let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
+                                if posed.is_some() {
+                                    spawned.push((e, s));
+                                }
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));
                                 }
@@ -518,6 +630,10 @@ pub(crate) fn sync(
                                 if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
                                     commands.entity(e).insert(l);
                                 }
+                            }
+                            // A clutter skeleton lies loose (#9288).
+                            if let Some((loose, &(e, _))) = posed.as_ref().and_then(|o| clutter_pose::loose_skeleton(&d.sig, &d.placement, &d.path, &model.nodes, o, Affine3A::IDENTITY, &spawned)).zip(spawned.first()) {
+                                commands.entity(e).insert(loose);
                             }
                             if skins_posed > 0 {
                                 info!("clutter pose: 0x{id:08X} {}: {skins_posed} skinned shape(s) drawn from the posed bones", d.path);
@@ -622,6 +738,58 @@ pub mod tests {
         assert_eq!(app.world().resource::<ModelRefresh>().path(id.0), Some(r"meshes\part.nif"));
         app.update();
         assert!(!app.world().resource::<ModelRefresh>().requested(id.0));
+    }
+
+    /// A base's path set by a script is taken once per change; set back, the record's model
+    /// is drawn again. An item with a world model of its own keeps it, and so does an actor.
+    #[test]
+    fn edited_models_follow_the_games_paths() {
+        use fnv_script::vm::XVal;
+        let base = |sig: &[u8; 4], world: Option<&str>| BaseObject { form_id: 0x100, sig: *sig, edid: None, model: Some("plain.nif".into()), world_model: world.map(Into::into), world_alt_textures: Vec::new(), worn_only: false, flags: 0, bounds: None };
+        let shown = |e: &EditedModels, b: BaseObject| e.apply(b).world_model_path().unwrap();
+        let mut script = ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let mut edits = EditedModels::default();
+        assert!(!edits.stale(game) && edits.sync(game).is_none());
+        let key = || (FormId(0x100), "MODL/".to_string());
+        game.field_overrides.insert(key(), XVal::Str("Lit\\Lamp.nif".into()));
+        game.field_overrides.insert((FormId(0x101), "MODL/".into()), XVal::Str(" ".into()));
+        assert!(edits.stale(game));
+        let before = edits.sync(game).expect("a path changed");
+        assert_eq!(edits.changed(&before), BTreeSet::from([0x100]), "a blank path is none");
+        assert!(before.is_empty() && !edits.same(&before));
+        assert_eq!(shown(&edits, base(b"STAT", None)), r"meshes\lit\lamp.nif");
+        assert_eq!(shown(&edits, base(b"WEAP", Some("ground.nif"))), r"meshes\ground.nif");
+        assert_eq!(shown(&edits, base(b"NPC_", None)), r"meshes\plain.nif");
+        assert_eq!(shown(&edits, BaseObject { form_id: 0x102, ..base(b"STAT", None) }), r"meshes\plain.nif");
+        // The same path again changes nothing.
+        game.field_overrides.insert(key(), XVal::Str("Lit\\Lamp.nif".into()));
+        assert!(edits.stale(game) && edits.sync(game).is_none() && !edits.stale(game));
+        game.field_overrides.insert(key(), XVal::Str("plain.nif".into()));
+        assert!(edits.sync(game).is_some());
+        assert_eq!(shown(&edits, base(b"STAT", None)), r"meshes\plain.nif");
+        game.field_overrides.remove(&key());
+        assert!(edits.sync(game).is_some() && edits.is_empty());
+    }
+
+    /// A reference drawn here (enabled by a script after its cell loaded) shows the model a
+    /// script gave its base.
+    #[test]
+    fn a_reference_enabled_later_draws_the_edited_model() {
+        const LAMP: u32 = 0x100;
+        let play = play_over(&[top(b"STAT", &record(b"STAT", 0, LAMP, &[sub(b"EDID", b"TestLamp\0".to_vec()), sub(b"MODL", b"plain.nif\0".to_vec())]))]);
+        let placement = Placement {
+            form_id: 0x300, sig: *b"REFR", flags: 0, base: Some(LAMP), position: [0.0; 3], rotation: [0.0; 3], scale: 1.0,
+            enable_parent: None, open_by_default: false, teleport: false, emittance: None, imposter: false, primitive: false,
+        };
+        let d = Dormant { placement, path: r"meshes\plain.nif".into(), sig: *b"STAT" };
+        let mut script = ScriptState::over_plugins(play.lo.plugins);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        assert_eq!(edited_path(&play, game, &d), None);
+        for path in ["lit.nif", "plain.nif"] {
+            game.run_query(&format!("Begin Function {{}}\nSetModelPath \"{path}\" TestLamp\nEnd"), Default::default()).unwrap();
+            assert_eq!(edited_path(&play, game, &d), Some(format!(r"meshes\{path}")));
+        }
     }
 
     #[test]

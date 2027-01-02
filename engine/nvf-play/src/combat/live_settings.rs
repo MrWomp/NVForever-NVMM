@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 use fnv_combat::tuning::settings_read;
-use fnv_combat::CombatForms;
+use fnv_combat::{CombatForms, CombatTuning};
 use fnv_sim::world::World as SimWorld;
 
 use super::Combat;
@@ -44,8 +44,12 @@ fn reread(world: &SimWorld, c: &mut Combat) -> Vec<(&'static str, f32)> {
     let changed = apply(world, &mut c.forms);
     if !changed.is_empty() {
         c.rules = c.rules.reread(&c.forms);
+        c.tuning.dt_floor = CombatTuning::floor_of(&c.forms);
         if let Some(v) = c.forms.setting(GRENADE_RESTITUTION) {
             c.tuning.grenade_restitution = v;
+        }
+        if let Some(v) = c.forms.setting(GRENADE_FRICTION) {
+            c.tuning.grenade_friction = v;
         }
         c.settings_revision += 1;
     }
@@ -54,6 +58,8 @@ fn reread(world: &SimWorld, c: &mut Combat) -> Vec<(&'static str, f32)> {
 
 /// A thrown grenade's restitution (combat-rules.md §5).
 pub(super) const GRENADE_RESTITUTION: &str = "fGrenadeRestitution";
+/// What a thrown grenade's roll is slowed by (combat-rules.md §5).
+pub(super) const GRENADE_FRICTION: &str = "fGrenadeFriction";
 
 /// Copy into `forms` each setting combat reads whose value in `world` is another one.
 fn apply(world: &SimWorld, forms: &mut CombatForms) -> Vec<(&'static str, f32)> {

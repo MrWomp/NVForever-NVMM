@@ -12,8 +12,8 @@
 //!   and the menu closes after the round.
 //! - The cards come out one after another as the models' sequences deal them
 //!   ([`DEAL_GAP`]); the buttons wait until they are down.
-//! - The first time, the help message `HelpBlackjack` comes up over the menu, as
-//!   lockpicking's (`nvf_play::lockpick::help`).
+//! - No help comes up over it, the first time either (#11272, blackjack.md) [observed:
+//!   1.4.0.525 with its add-ons, 2027-01-01, the Atomic Wrangler].
 //! - It is a `PlayState::Menu`: the world and the game clock stand still.
 //! - In a co-op session the menu is at a table the host's game keeps for every player at
 //!   it (docs/spec-notes/coop-shared-tables.md, `crate::coop_tables::blackjack`): the
@@ -31,7 +31,7 @@
 //! `earnings:<casino hex>:<n>`, `open:<casino hex>[:<min>:<max>]` (as the tables' script
 //! does), `stack:<card>-<card>-…` (the next cards out of the shoe, e.g. `Ah-9c-Kd-7s`),
 //! `bet:<n>`, `join` (at a shared table), `deal`, `hit`, `stay`, `double`, `split`, `switch`, `surrender`, `up`,
-//! `down`, `max`, `help` (closes the help box), `auto` (rounds play by themselves: deal,
+//! `down`, `max`, `auto` (rounds play by themselves: deal,
 //! hit under 17, stay), `exit`. At exit, when the menu was asked for: "blackjack
 //! summary: …".
 
@@ -40,7 +40,6 @@ pub mod screen;
 use nvf_play::casino_speed::CasinoSpeed;
 use crate::coop_tables::blackjack::{BlackjackNet, Intent, Why};
 use crate::coop_tables::Tables;
-use nvf_play::lockpick::Help;
 use nvf_play::pause::{AidTime, Paused};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
@@ -120,7 +119,6 @@ pub struct Session {
     pub earnings: i64,
     pub max_winnings: u32,
     pub status: Option<String>,
-    pub help: Option<Help>,
     pub opened: f32,
     /// The cards on the table, in the order they were dealt.
     pub shown: Vec<Shown>,
@@ -231,7 +229,7 @@ fn after_discard(discard: &Option<(f32, Vec<Shown>)>, t: f32, speed: CasinoSpeed
 impl Session {
     /// The menu's buttons wait for the cards.
     pub fn busy(&self, now: f32) -> bool {
-        now < self.busy_until || self.help.is_some() || self.leaving.is_some() || self.banned_at.is_some() || self.coop.as_ref().is_some_and(|c| c.asked.is_some_and(|t| now - t < ASK_SECONDS))
+        now < self.busy_until || self.leaving.is_some() || self.banned_at.is_some() || self.coop.as_ref().is_some_and(|c| c.asked.is_some_and(|t| now - t < ASK_SECONDS))
     }
 
     /// At a shared table with no hand of this player's under way, one may start (or sit
@@ -272,7 +270,6 @@ impl Session {
         if self.leaving.is_none() {
             info!("blackjack: leaving ({why})");
             self.leaving = Some((now, why));
-            self.help = None;
         }
     }
 
@@ -378,7 +375,6 @@ pub enum BlackjackInput {
     /// Sit at a shared table for the next hand.
     Join,
     Play(Action),
-    CloseHelp,
     Exit,
 }
 
@@ -426,7 +422,7 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
         .map(|(t, what)| {
             let (op, arg) = what.split_once(':').unwrap_or((what, ""));
             let parts: Vec<&str> = arg.split(':').collect();
-            let bad = || format!("{what:?}: expected seed:<n>, chips:<casino>:<n>, earnings:<casino>:<n>, open:<casino>[:<min>:<max>], stack:<cards>, bet:<n>, join, deal, hit, stay, double, split, switch, surrender, up, down, max, help, auto or exit");
+            let bad = || format!("{what:?}: expected seed:<n>, chips:<casino>:<n>, earnings:<casino>:<n>, open:<casino>[:<min>:<max>], stack:<cards>, bet:<n>, join, deal, hit, stay, double, split, switch, surrender, up, down, max, auto or exit");
             let num = |s: Option<&&str>| s.and_then(|s| s.trim().parse::<i64>().ok()).ok_or_else(bad);
             let step = match op {
                 "seed" => AidStep::Seed(num(parts.first())? as u64),
@@ -450,7 +446,6 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "up" => AidStep::Input(BlackjackInput::Bet { up: true }),
                 "down" => AidStep::Input(BlackjackInput::Bet { up: false }),
                 "max" => AidStep::Input(BlackjackInput::MaxBet),
-                "help" => AidStep::Input(BlackjackInput::CloseHelp),
                 "auto" => AidStep::Auto,
                 "exit" => AidStep::Input(BlackjackInput::Exit),
                 _ => return Err(bad()),
@@ -607,7 +602,7 @@ fn open(
     mut script: Option<ResMut<ScriptState>>,
     mut aid: ResMut<BlackjackAid>,
     time: AidTime,
-    (mut stats, mut corner, mut sounds, bindings): (ResMut<BlackjackStats>, Option<ResMut<nvf_play::corner_messages::CornerMessages>>, MessageWriter<UiSound>, Res<nvf_play::bindings::Bindings>),
+    (mut stats, mut corner, mut sounds): (ResMut<BlackjackStats>, Option<ResMut<nvf_play::corner_messages::CornerMessages>>, MessageWriter<UiSound>),
     play: Option<Res<nvf_play::PlayWorld>>,
     (tables, mut net, tweaks): (Option<Res<Tables>>, ResMut<BlackjackNet>, Option<Res<nvf_play::tweaks::TweakSettings>>),
 ) {
@@ -677,10 +672,6 @@ fn open(
         casino_speed.name()
     );
     rt.game.open_menu(MENU_BLACKJACK);
-    let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
-    if let Some(h) = &help {
-        info!("blackjack: help message {} {:?} shown (first use)", rules::HELP_MESSAGE, h.title);
-    }
     let bet = table.clamp_bet(r.min_bet, chips);
     let table_ref = crate::roulette::world_table(&sim, play.as_deref(), r.table, def.table_model.as_deref(), "blackjack");
     let coop = shared.then(|| {
@@ -707,7 +698,6 @@ fn open(
         earnings,
         max_winnings,
         status: watch_line,
-        help,
         opened: now,
         shown: Vec::new(),
         reveal: None,
@@ -738,12 +728,6 @@ fn keys(keys: nvf_play::pad::ActionButtons<KeyCode>, screen: Res<BlackjackScreen
     if s.leaving.is_some() {
         return;
     }
-    if s.help.is_some() {
-        if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab, KeyCode::Enter]) {
-            out.write(BlackjackInput::CloseHelp);
-        }
-        return;
-    }
     if s.busy(time.elapsed_secs()) {
         return;
     }
@@ -759,23 +743,13 @@ fn keys(keys: nvf_play::pad::ActionButtons<KeyCode>, screen: Res<BlackjackScreen
     }
 }
 
-/// A clicked button: the menu's own, or the help box's Close.
-type Clicked<'a> = (&'a PointerState, AnyOf<(&'a screen::BlackjackButton, &'a nvf_play::lockpick::screen::LockButton)>);
-
-fn buttons(screen: Res<BlackjackScreen>, pressed: Query<Clicked, Changed<PointerState>>, mut out: MessageWriter<BlackjackInput>) {
+fn buttons(screen: Res<BlackjackScreen>, pressed: Query<(&PointerState, &screen::BlackjackButton), Changed<PointerState>>, mut out: MessageWriter<BlackjackInput>) {
     if screen.0.is_none() {
         return;
     }
-    for (i, (b, help)) in &pressed {
-        if *i != PointerState::Pressed {
-            continue;
-        }
-        if let Some(b) = b {
+    for (i, b) in &pressed {
+        if *i == PointerState::Pressed {
             out.write(b.0);
-        }
-        // The help box's Close (drawn by the lockpicking menu's help).
-        if help.is_some_and(|h| h.0 == nvf_play::lockpick::LockpickInput::CloseHelp) {
-            out.write(BlackjackInput::CloseHelp);
         }
     }
 }
@@ -847,13 +821,7 @@ fn apply(
     for &cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         match cmd {
-            BlackjackInput::CloseHelp => {
-                if s.help.take().is_some() {
-                    info!("blackjack: help message closed");
-                }
-                continue;
-            }
-            _ if s.leaving.is_some() || s.help.is_some() || s.banned_at.is_some() => continue,
+            _ if s.leaving.is_some() || s.banned_at.is_some() => continue,
             BlackjackInput::Exit => {
                 if s.may_leave(now) {
                     s.begin_leaving(now, "the player left");
@@ -1437,7 +1405,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<BlackjackStats>) {
 }
 
 /// [design, #2403] Synthetic logical/ineffective states for detector regressions.
-#[cfg(feature = "report-test-support")]
+#[cfg(any(test, feature = "report-test-support"))]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> BlackjackScreen {
     let mut table = Table::new(Rules { min_bet: 1, max_bet: 100, payout: 1.5, stay_soft17: true }, 1, 0.5, ChaCha8Rng::seed_from_u64(42));
@@ -1455,7 +1423,6 @@ pub fn report_progress_fixture(step: usize) -> BlackjackScreen {
         earnings: 0,
         max_winnings: 1000,
         status: (step >= 3).then(|| "Synthetic result".into()),
-        help: None,
         opened: step as f32,
         shown: vec![],
         reveal: None,
@@ -1525,7 +1492,6 @@ mod tests {
             earnings: 0,
             max_winnings: 0,
             status: None,
-            help: None,
             opened: 0.0,
             shown: Vec::new(),
             reveal: None,

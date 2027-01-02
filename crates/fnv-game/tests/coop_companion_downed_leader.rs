@@ -4,6 +4,7 @@ use crate::common;
 use common::*;
 use fnv_game::awareness::{Cause, State, Timers};
 use fnv_game::detection::{Band, Detection};
+use fnv_game::provocation::{Grudge, Why};
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
@@ -72,7 +73,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(HERE)));
     g.coop_game = true;
@@ -91,6 +92,41 @@ fn downed_host_leaves_guest_and_companion_in_the_fight() {
     assert!(g.would_attack(FOE, GUEST));
     assert!(g.would_attack(MATE, FOE));
     assert!(g.would_attack(FOE, MATE));
+}
+
+#[test]
+fn a_mod_reads_the_current_guest_leader_on_the_host() {
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let ask = |g: &mut Game, on, args: &[XVal]| {
+        let ctx = fnv_game::functions::Ctx {
+            unit: "mod".into(),
+            opcode: 0,
+            on,
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        g.invoke_gameplay_extender("GetCoopLeader", &ctx, args)
+            .unwrap()
+    };
+    assert_eq!(ask(&mut g, Some(MATE), &[]), Ok(XVal::Num(0.0)));
+    g.coop_party.claim(MATE, 1).unwrap();
+    assert_eq!(
+        ask(&mut g, Some(MATE), &[]),
+        Ok(XVal::Num(f64::from(GUEST.0)))
+    );
+    assert_eq!(ask(&mut g, Some(FOE), &[]), Ok(XVal::Num(0.0)));
+    assert!(ask(&mut g, None, &[]).is_err());
+    assert!(ask(&mut g, Some(MATE), &[XVal::Num(1.0)]).is_err());
+    g.coop_party.stand_ins.clear();
+    assert_eq!(ask(&mut g, Some(MATE), &[]), Ok(XVal::Num(0.0)));
+    g.coop_guest = true;
+    assert!(ask(&mut g, Some(MATE), &[]).is_err());
 }
 
 #[test]
@@ -205,4 +241,139 @@ fn settling_forgets_downed_host_but_keeps_the_guest_fight() {
     assert!(g.fights_the_players_side(FOE));
     detect(&mut g, GUEST);
     assert_eq!(g.teammates_assist(), 1);
+}
+
+/// A neutral shopkeeper the guest hit forgets the guest while it is down and has nobody
+/// else to fight; once the guest is up its reason holds again, unless its fight was ended.
+#[test]
+fn a_revived_players_fight_is_on_again() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_actors.insert(GUEST, "Guest".into());
+    let fight = |g: &mut Game| {
+        g.provocations.grudges.insert((MATE, GUEST), Grudge { why: Why::Assault, since: g.time });
+        g.awareness.forced.extend([(FOE, GUEST), (MATE, GUEST)]);
+        g.awareness.actors.entry(MATE).or_default().observe(GUEST, &detected(), [0.0; 3], g.time, &Timers::default());
+        g.awareness.actors.get_mut(&MATE).unwrap().state = State::Combat;
+    };
+    let down = |g: &mut Game, on: bool| {
+        g.extra.entry(GUEST).or_default().dead = on;
+        g.settle_awareness();
+    };
+    fight(&mut g);
+    down(&mut g, true);
+    assert!(!g.provocations.holds(MATE, GUEST) && !g.awareness.forced.contains(&(FOE, GUEST)), "peace while it is down");
+    down(&mut g, true);
+    down(&mut g, false);
+    assert!(g.provocations.holds(MATE, GUEST), "the one it hit fights again");
+    assert!(g.awareness.forced.contains(&(FOE, GUEST)), "so does the one a script sent");
+    assert!(g.awareness.forced.contains(&(MATE, GUEST)), "one with both reasons has both");
+    assert!(g.provocations.downed.is_empty());
+    // A script ends the fight meanwhile: it stays ended.
+    down(&mut g, true);
+    g.stop_combat(MATE);
+    g.stop_combat(FOE);
+    down(&mut g, false);
+    assert!(!g.provocations.holds(MATE, GUEST) && !g.awareness.forced.contains(&(FOE, GUEST)));
+    // Restrained for a scene and freed again while the guest is down: calm, as without the
+    // downing (#7362).
+    fight(&mut g);
+    down(&mut g, true);
+    for on in [true, false] {
+        g.extra.entry(MATE).or_default().restrained = on;
+        g.settle_awareness();
+    }
+    down(&mut g, false);
+    assert!(!g.provocations.holds(MATE, GUEST) && !g.awareness.forced.contains(&(MATE, GUEST)), "its fight ended");
+    assert!(g.awareness.forced.contains(&(FOE, GUEST)), "the other's did not");
+    g.stop_combat(FOE);
+    // A guest who leaves while down takes the fight along: the next one gets its number.
+    fight(&mut g);
+    down(&mut g, true);
+    g.forget_guest_detection(GUEST);
+    down(&mut g, false);
+    assert!(!g.provocations.holds(MATE, GUEST) && !g.awareness.forced.contains(&(FOE, GUEST)));
+}
+
+/// One measuring round of the engine's (`nvforever` detection.rs): `near` is measured by
+/// the settler, a downed player is not among the loaded, then the states settle.
+fn measuring_round(g: &mut Game, near: bool) {
+    g.time += 0.25;
+    g.detection.measures_player = true;
+    let up = !g.is_dead(GUEST);
+    if near && up {
+        g.detection.record(MATE, GUEST, detected(), g.time);
+        g.observe_threat(MATE, GUEST, &detected(), [100.0, 0.0, 0.0]);
+    }
+    g.detection.forget_older_than(g.time - 1.0);
+    let mut loaded = std::collections::BTreeSet::from([HOST, MATE]);
+    if near && up {
+        loaded.insert(GUEST);
+    }
+    g.lose_unmeasured(&loaded);
+    g.settle_awareness();
+}
+
+/// The guest, whom a script set the settler on and the settler has measured, goes down for two rounds.
+fn ordered_settlers_guest_goes_down(g: &mut Game) {
+    g.extra.entry(MATE).or_default().teammate = false;
+    g.stop_combat(MATE);
+    assert!(!g.would_attack(MATE, GUEST), "only the script sets it on");
+    assert!(g.start_combat(MATE, GUEST));
+    measuring_round(g, true);
+    assert!(g.awareness.forced.contains(&(MATE, GUEST)) && g.awareness.state(MATE).in_combat());
+    g.extra.entry(GUEST).or_default().dead = true;
+    for _ in 0..2 {
+        measuring_round(g, true);
+        assert!(!g.awareness.forced.contains(&(MATE, GUEST)) && !g.awareness.state(MATE).in_combat(), "calm while it is down");
+    }
+}
+
+/// #11299: the round that measures leaves a downed guest out of the loaded, and the order
+/// was dropped there, before [`Game::settle_awareness`] could keep it for the revive.
+#[test]
+fn a_scripts_order_on_a_guest_outlives_the_rounds_it_is_down() {
+    let f = fixture();
+    let mut g = game(&f);
+    ordered_settlers_guest_goes_down(&mut g);
+    g.extra.entry(GUEST).or_default().dead = false;
+    for _ in 0..2 {
+        measuring_round(&mut g, true);
+    }
+    assert!(g.awareness.forced.contains(&(MATE, GUEST)), "the order is on again");
+    assert!(g.awareness.state(MATE).in_combat(), "and it fights the guest it sees");
+
+    // Ended by a script while the guest is down: it stays ended.
+    ordered_settlers_guest_goes_down(&mut g);
+    g.stop_combat(MATE);
+    g.extra.entry(GUEST).or_default().dead = false;
+    measuring_round(&mut g, true);
+    assert!(!g.awareness.forced.contains(&(MATE, GUEST)));
+}
+
+/// #11299: a guest that gets up and is put somewhere else (it respawned by another player)
+/// leaves the order behind; one that walks off does not.
+#[test]
+fn a_scripts_order_does_not_follow_a_guest_that_respawns_elsewhere() {
+    let f = fixture();
+    let move_guest = |g: &mut Game, x: f32| g.world.get(GUEST).unwrap().pos = [x, 0.0, 0.0];
+    for (steps, follows) in [(&[100.0, 400.0, 700.0, 1400.0][..], true), (&[100.0, 4000.0][..], false)] {
+        let mut g = game(&f);
+        ordered_settlers_guest_goes_down(&mut g);
+        g.extra.entry(GUEST).or_default().dead = false;
+        for &x in steps {
+            move_guest(&mut g, x);
+            measuring_round(&mut g, true);
+        }
+        measuring_round(&mut g, true);
+        assert_eq!(g.awareness.forced.contains(&(MATE, GUEST)), follows, "{steps:?}");
+    }
+    // In another area it is not loaded with the settler, and the order goes as any other's.
+    let mut g = game(&f);
+    ordered_settlers_guest_goes_down(&mut g);
+    g.extra.entry(GUEST).or_default().dead = false;
+    for _ in 0..2 {
+        measuring_round(&mut g, false);
+    }
+    assert!(!g.awareness.forced.contains(&(MATE, GUEST)));
 }

@@ -797,6 +797,17 @@ Plays slots, blackjack and roulette in the original by script and counts the win
 (docs/spec-notes/casino-luck.md §2), with a small run anyone with the game can repeat:
 [casino_luck/README.md](casino_luck/README.md).
 
+## A radio station's conversations (`radio_conversations/`)
+
+Asks two of the original's stations for conversations and reads how far they get with nobody
+listening, on the Pip-Boy, beside a radio in the world, and with the station disabled in a line
+(docs/spec-notes/radio.md §5): [radio_conversations/README.md](radio_conversations/README.md).
+
+## Reputation titles on screen (`reputation_titles/`)
+
+Shows the original's box for each of the 16 pairs of fame and infamy level
+(docs/spec-notes/reputation.md §3): [reputation_titles/README.md](reputation_titles/README.md).
+
 ## The companion wheel's buttons (`companion_wheel/`)
 
 Presses the wheel's buttons on three companions in the original and reads their variables after
@@ -810,11 +821,28 @@ or in real armor, and logs the Health each hit takes and the time between blows,
 in NVForever (docs/spec-notes/combat-rules.md §10.2):
 [creature_dt/README.md](creature_dt/README.md).
 
+## Blood on the screen when the player is hurt (`hurt_blood/`)
+
+Lets creatures, a gun, an explosion and a fall hurt a player who looks at the empty sky, and counts
+and fits the blood splats in the window's pictures (docs/spec-notes/screen-splatter.md §6):
+[hurt_blood/README.md](hurt_blood/README.md).
+
 ## The camera while a gun fires (`camera_recoil/`)
 
 Fires the original's guns by script and reads, frame by frame, the player's aim and where a point
 ahead is drawn (docs/spec-notes/combat-rules.md §3), and reads the same turn from the animation
 clips: [camera_recoil/README.md](camera_recoil/README.md).
+
+## How long a console toggle lasts (`console_toggles/`)
+
+Types the original's console toggles before and after a load, the main menu and a restart, and
+keeps what its console prints (docs/spec-notes/console-toggles.md):
+[console_toggles/README.md](console_toggles/README.md).
+
+## The plugin that types the console lines (`luck_driver/`)
+
+The source of the small xNVSE plugin that runs a file of console lines in the original, how to
+build it, and what it touches in the game: [luck_driver/README.md](luck_driver/README.md).
 
 ## Menu text: alignment, dimming and zoom (`menu_text_probe.py`)
 

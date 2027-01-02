@@ -9,8 +9,8 @@
 //! max winnings the player is banned: the menu closes after the spin. Payout List shows
 //! what each line pays.
 //!
-//! The first time the menu opens the help message `HelpSlots` comes up over it, as
-//! lockpicking's (`nvf_play::lockpick::help`).
+//! No help comes up over it, the first time either (#11272, slots.md) [observed: 1.4.0.525
+//! with its add-ons, 2027-01-01, the Atomic Wrangler].
 //!
 //! At a machine in the world (`seat`): the player sits on its stool or stands in
 //! front of it while the menu is open, and the spins, results and win celebrations go out
@@ -31,7 +31,7 @@
 //! that machine's did (the player sits or stands at it, `seat`), `seed:<n>` (before `open`), `bet:<n>`
 //! sets the bet, `up`, `down`, `max`, `reels:<a>-<b>-<c>` makes the next spin stop on those
 //! symbols (1 to 7, 7 the cherries W; slots.md §2), `spin`, `payout` shows or hides the
-//! payout list, `help` closes the help message, `exit` leaves. At exit, when the menu was
+//! payout list, `exit` leaves. At exit, when the menu was
 //! asked for: "slots summary: …". `open:<casino hex>:<machine hex>` names the machine
 //! (the reference whose script would ask); left out, the slot machine nearest the player.
 //!
@@ -50,7 +50,6 @@ pub mod seat;
 use nvf_play::casino_speed::CasinoSpeed;
 use crate::coop_tables::slots::{Intent, SlotsNet, Why};
 use crate::coop_tables::Tables;
-use nvf_play::lockpick::Help;
 use nvf_play::pause::{AidTime, Paused};
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, RatedSound};
@@ -227,7 +226,6 @@ pub struct Session {
     pub earnings: i64,
     /// The status line (slots.md §5).
     pub status: Option<String>,
-    pub help: Option<Help>,
     /// The payout list is shown.
     pub payouts: bool,
     /// Banned by the last spin: the menu closes when its result has shown.
@@ -254,8 +252,7 @@ pub struct Session {
 pub struct Coop {
     /// The machine's name in the session.
     pub id: u32,
-    /// The spins of the host's state played so far; `None` until the host has told this
-    /// player is at the machine.
+    /// The count followed by this menu. A fresh visit waits for the host's zero.
     pub seen: Option<u32>,
     /// When the spin was asked for (menu seconds), while it is waited for.
     pub asked: Option<f32>,
@@ -276,7 +273,7 @@ impl Session {
     }
 
     pub fn betting(&self) -> bool {
-        self.phase == Phase::Betting && self.help.is_none()
+        self.phase == Phase::Betting
     }
 
     /// A win's sequence still holds the next spin at `now` ([`win_hold`]).
@@ -315,7 +312,6 @@ pub enum SlotsInput {
     Bet(u32),
     /// Test aid: the next spin's line (symbols 0 to 6).
     Line([u8; REELS]),
-    CloseHelp,
     Exit,
 }
 
@@ -382,9 +378,8 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "max" => AidStep::Input(SlotsInput::Max),
                 "payout" => AidStep::Input(SlotsInput::Payouts),
                 "spin" => AidStep::Input(SlotsInput::Spin),
-                "help" => AidStep::Input(SlotsInput::CloseHelp),
                 "exit" => AidStep::Input(SlotsInput::Exit),
-                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, up, down, max, reels:, spin, payout, help or exit")),
+                _ => return Err(format!("{what:?}: expected open, chips:, seed:, bet:, up, down, max, reels:, spin, payout or exit")),
             };
             Ok((t, step))
         })
@@ -531,11 +526,10 @@ pub struct Place<'w> {
     control: Option<ResMut<'w, nvf_play::control::PlayerControl>>,
 }
 
-/// What [`open`] reads besides its menu state: the run's stats, the corner lines, the bindings, the sounds and the tweaks.
+/// What [`open`] reads besides its menu state: the run's stats, the corner lines, the sounds and the tweaks.
 type OpenExtras<'w> = (
     ResMut<'w, SlotsStats>,
     Option<ResMut<'w, nvf_play::corner_messages::CornerMessages>>,
-    Res<'w, nvf_play::bindings::Bindings>,
     MessageWriter<'w, PlaySound>,
     Option<Res<'w, nvf_play::tweaks::TweakSettings>>,
 );
@@ -550,7 +544,7 @@ fn open(
     script: Option<ResMut<ScriptState>>,
     aid: Res<SlotsAid>,
     time: AidTime,
-    (mut stats, mut corner, bindings, mut sounds, tweaks): OpenExtras,
+    (mut stats, mut corner, mut sounds, tweaks): OpenExtras,
     play: Option<Res<nvf_play::PlayWorld>>,
     mut waiting: Local<Option<(rules::SlotsRequest, f32)>>,
     mut place: Place,
@@ -659,10 +653,9 @@ fn open(
     let reel = rules::reel(&def.reel_stops);
     let earnings = rt.game.player.casino_earnings.get(&asked.casino).copied().unwrap_or(0);
     rt.game.open_menu(MENU_SLOTS);
-    let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
     let casino_speed = tweaks.as_deref().map_or_else(CasinoSpeed::default, |t| t.casino_speed);
     info!(
-        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}{}, casino speed {}",
+        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}, casino speed {}",
         def.name,
         asked.casino,
         limits.min_bet,
@@ -671,7 +664,6 @@ fn open(
         reel.len(),
         def.symbols.len(),
         def.slot_model.as_deref().unwrap_or("(none)"),
-        if help.is_some() { "; help message shown (first use)" } else { "" },
         casino_speed.name()
     );
     sounds.write(PlaySound { sound: sounds::ACTIVATE, at: None });
@@ -705,7 +697,6 @@ fn open(
         chips,
         earnings,
         status: None,
-        help,
         payouts: false,
         banned: false,
         forced: None,
@@ -735,12 +726,6 @@ fn keys(
         out.write(SlotsInput::Spin);
         return;
     }
-    if s.help.is_some() {
-        if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape, KeyCode::Tab, KeyCode::Enter]) {
-            out.write(SlotsInput::CloseHelp);
-        }
-        return;
-    }
     if keys.any_just_pressed([KeyCode::KeyR, KeyCode::Escape, KeyCode::Tab]) {
         out.write(SlotsInput::Exit);
         // The game is back this same frame (the input runs before the state change): the
@@ -768,7 +753,6 @@ fn keys(
 fn buttons(
     screen: Res<SlotsScreen>,
     pressed: Query<(&PointerState, &screen::SlotsButton), Changed<PointerState>>,
-    help_close: Query<(&PointerState, &nvf_play::lockpick::screen::LockButton), Changed<PointerState>>,
     mut out: MessageWriter<SlotsInput>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
 ) {
@@ -783,9 +767,6 @@ fn buttons(
             }
             out.write(b.0.clone());
         }
-    }
-    if help_close.iter().any(|(i, _)| *i == PointerState::Pressed) {
-        out.write(SlotsInput::CloseHelp);
     }
 }
 
@@ -817,12 +798,6 @@ fn apply(
     for cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         match cmd.clone() {
-            SlotsInput::CloseHelp => {
-                if s.help.take().is_some() {
-                    info!("slots: help message closed");
-                }
-            }
-            _ if s.help.is_some() => {}
             SlotsInput::Line(l) => {
                 s.forced = Some(l);
                 net.force = Some(s.stops_of(l).map(|x| x as u16));
@@ -830,7 +805,8 @@ fn apply(
             // Exit also while a result shows, a win's sequence too: closing ends it (the
             // camera, the seat and the celebration go with the menu).
             SlotsInput::Exit => {
-                if matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
+                let unpaid = s.coop.is_some() && !net.pending.is_empty();
+                if !unpaid && matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
                     info!("slots: closed (the player left)");
                     next.set(PlayState::Playing);
                 }
@@ -871,8 +847,8 @@ fn apply(
                 // At a shared machine the host rolls the reels; the bet is taken when its
                 // stops are told (`follow`).
                 if let Some(c) = s.coop.as_mut() {
-                    if c.seen.is_none() {
-                        // The host has not told the machine yet: the next press is the one.
+                    if c.seen.is_none() || !net.pending.is_empty() {
+                        // Wait for the baseline and any rolls already on the way to the reels.
                         continue;
                     }
                     if c.asked.is_none_or(|t| now - t > ASK_AGAIN) {
@@ -912,7 +888,7 @@ const ASK_AGAIN: f32 = 2.0;
 /// menu (another is at it) or leaves it playing alone (the host has no such casino).
 #[allow(clippy::too_many_arguments)]
 fn follow(
-    net: Res<SlotsNet>,
+    mut net: ResMut<SlotsNet>,
     mut screen: ResMut<SlotsScreen>,
     mut sim: ResMut<SimState>,
     time: AidTime,
@@ -944,16 +920,21 @@ fn follow(
         return;
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
-    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
-    if v.player != Some(me) {
+    let now = time.elapsed_secs();
+    if s.phase != Phase::Betting || s.held(now) {
         return;
     }
-    let Some(seen) = c.seen else {
-        c.seen = Some(v.spins);
+    let Some(c) = s.coop.as_mut() else { return };
+    // Only hear_own can queue a charge. A snapshot can establish or reset the
+    // counter, but must never stand in for a missing result.
+    let Some(v) = net.pending.pop_front() else {
+        if c.seen != net.counter {
+            c.seen = net.counter;
+            c.asked = None;
+        }
         return;
     };
-    let now = time.elapsed_secs();
-    if v.spins <= seen || s.phase != Phase::Betting {
+    if v.player != Some(me) || v.casino != s.casino.0 {
         return;
     }
     c.seen = Some(v.spins);
@@ -1166,7 +1147,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<SlotsStats>) {
 }
 
 /// [design, #2403] Synthetic logical/ineffective states for detector regressions.
-#[cfg(feature = "report-test-support")]
+#[cfg(any(test, feature = "report-test-support"))]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> SlotsScreen {
     SlotsScreen(Some(Session {
@@ -1183,7 +1164,6 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
         chips: 100,
         earnings: 0,
         status: None,
-        help: None,
         payouts: step >= 4,
         banned: false,
         forced: None,
@@ -1205,6 +1185,163 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_replayed_count_cannot_hide_the_new_seats_first_spin() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: None, asked: None });
+        let tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>().init_resource::<NextState<PlayState>>()
+            .init_resource::<SlotsStats>().init_resource::<SlotsNet>().insert_resource(screen).insert_resource(tables)
+            .insert_resource(sim).add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow).chain());
+        app.world_mut().resource_mut::<SlotsNet>().arrive(42, 42, 1, 10);
+        for (spins, bet) in [(7, 5), (0, 0), (1, 5), (1, 5)] {
+            if spins == 0 {
+                app.world_mut().resource_mut::<SlotsNet>().ask(Intent::Spin { bet: 5, chips: 100 });
+            }
+            let v = View { casino: 42, player: Some(1), spins, stops: [1; REELS], bet };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (1, 95));
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_delayed_roll_cannot_spend_the_next_visits_bet() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        let s = screen.0.as_mut().unwrap();
+        s.coop = Some(Coop { id: 42, seen: None, asked: None });
+        s.bet = 5;
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().init_resource::<SlotsNet>()
+            .insert_resource(screen).insert_resource(sim).insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<SlotsInput>().add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>()
+            .add_systems(PreUpdate, apply).add_systems(Update, (pump, follow, step).chain());
+        let hear = |app: &mut App, spins, stops| {
+            let v = View { casino: 42, player: Some(1), spins, stops, bet: if spins == 0 { 0 } else { 5 } };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        };
+
+        // A watcher replay and the previous pull's answer reach the reopened menu in order.
+        app.world_mut().resource_mut::<SlotsNet>().arrive(42, 42, 1, 10);
+        hear(&mut app, 7, [0; REELS]);
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        app.world_mut().write_message(SlotsInput::Spin);
+        hear(&mut app, 8, [0, 1, 0]);
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+
+        hear(&mut app, 0, [0; REELS]);
+        app.world_mut().write_message(SlotsInput::Spin);
+        app.update();
+        hear(&mut app, 1, [1; REELS]);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(REEL_CLIP_END + 0.1));
+        app.update();
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.line()), (1, [1; REELS]));
+        // A win gives the bet back with the prize on top.
+        assert_eq!(s.chips, 95 + 5 + 5 * rules::multiple([1; REELS]));
+        assert_eq!(app.world().resource::<SlotsStats>().wins, 1);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_new_counter_and_two_rolls_in_one_update_pay_both_lines_once() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: Some(7), asked: None });
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        for bet in [5, 10] {
+            net.ask(Intent::Spin { bet, chips: 100 });
+        }
+        let mut tables = Tables { on: true, me: Some(1), ..Default::default() };
+        for (spins, bet) in [(0, 0), (1, 5), (1, 5), (2, 10)] {
+            let v = View { casino: 42, player: Some(1), spins, stops: [0, 1, 0], bet };
+            tables.actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+        }
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().insert_resource(net)
+            .insert_resource(screen).insert_resource(tables).insert_resource(sim)
+            .add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow, step).chain());
+        for dt in [0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1] {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (2, 85));
+        assert_eq!(app.world().resource::<SlotsStats>().lost, 15);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_queued_roll_waits_for_the_win_camera_and_blocks_an_extra_pull() {
+        use crate::coop_tables::slots::View;
+        let mut screen = report_progress_fixture(0);
+        let s = screen.0.as_mut().unwrap();
+        s.coop = Some(Coop { id: 42, seen: Some(1), asked: None });
+        s.win_hold = Some(3.0);
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        net.out.clear();
+        net.pending.push_back(View { casino: 42, player: Some(1), spins: 2, stops: [0, 1, 0], bet: 5 });
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<nvf_play::pause::PlayClock>().init_resource::<NextState<PlayState>>()
+            .init_resource::<SlotsStats>().insert_resource(net).insert_resource(screen).insert_resource(sim)
+            .insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<SlotsInput>().add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>()
+            .add_systems(PreUpdate, apply).add_systems(Update, follow);
+        app.update();
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+        assert_eq!(app.world().resource::<SlotsNet>().pending.len(), 1);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(3));
+        app.world_mut().write_message(SlotsInput::Spin);
+        app.update();
+        assert!(app.world().resource::<SlotsNet>().out.is_empty());
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 95);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn an_unrequested_view_never_spends_chips() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: None, asked: None });
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().insert_resource(net)
+            .insert_resource(screen).insert_resource(sim).insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow).chain());
+        for (spins, bet) in [(0, 0), (1, 5)] {
+            let v = View { casino: 42, player: Some(1), spins, stops: [0, 1, 0], bet };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        }
+        app.update();
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+        assert_eq!(app.world().resource::<SlotsStats>().spins, 0);
+    }
 
     #[test]
     fn the_aid_reads_its_steps() {
@@ -1256,7 +1393,6 @@ mod tests {
                 chips: 100,
                 earnings: 0,
                 status: None,
-                help: None,
                 payouts: false,
                 banned: false,
                 forced: None,
@@ -1380,7 +1516,11 @@ mod tests {
     fn shared_run(speed: CasinoSpeed) -> ([f32; 2], f32, f32, u32, Vec<f32>) {
         const T: u32 = 0x2222;
         let mut app = slots_app(speed, Phase::Betting);
-        let mut net = SlotsNet { at: Some(T), force: Some([0, 1, 2]), ..Default::default() };
+        let mut net = SlotsNet::default();
+        net.arrive(T, 42, 1, 10);
+        // The host is told of the arrival below, with a reel no casino record gives.
+        net.out.clear();
+        net.force = Some([0, 1, 2]);
         assert_eq!(net.host.handle(0.0, 0, T, &Intent::Arrive { casino: 42, min: 1, max: 10 }, &|_| Some((0..14).map(|i| (i % 7) as u8).collect()), None), None);
         {
             let mut screen = app.world_mut().resource_mut::<SlotsScreen>();

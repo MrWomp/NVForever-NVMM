@@ -150,7 +150,8 @@ pub mod comp {
     pub const PILE: u8 = 15;
     pub const DESTRUCTION: u8 = 16;
     pub const OWN_LOCK: u8 = 17;
-    pub const COUNT: usize = 18;
+    pub const GONE: u8 = 18;
+    pub const COUNT: usize = 19;
 }
 
 /// Room for the fixed placement and record headers in a 1000-byte reliable item [design].
@@ -254,7 +255,15 @@ pub enum Value {
     /// player (its combat target is the guest's stand-in). Sent for an actor that is hurt,
     /// and once more, with `full` 0, when it no longer is (the guest forgets it).
     Health { cur: f32, full: f32, dt: f32, dr: f32, fighting: bool },
+    /// The body parts an actor has lost in the host's world: each one's body location and
+    /// whether it exploded (else it was severed). [`Effect::Dismember`] tells the moment;
+    /// this tells a guest that was not there, which takes them off without the gore. Sent
+    /// only where optional feature 11126 was agreed.
+    Gone { parts: Vec<(u8, bool)> },
 }
+
+/// The highest body location of a [`Value::Gone`], and one more than it the most parts.
+pub const MAX_PART_LOCATION: u8 = crate::world::HIT_PART_MAX as u8;
 
 /// The highest stage a [`Value::Destruction`] carries (a DSTD index is a byte, counted from 1).
 pub const MAX_DESTRUCTION_STAGE: i16 = 256;
@@ -314,6 +323,7 @@ impl Value {
             Value::Destroyed(_) => comp::DESTROYED,
             Value::Destruction { .. } => comp::DESTRUCTION,
             Value::Health { .. } => comp::HEALTH,
+            Value::Gone { .. } => comp::GONE,
         }
     }
 
@@ -392,6 +402,11 @@ impl Value {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 b.push(u8::from(*fighting));
+            }
+            Value::Gone { parts } => {
+                let n = parts.len().min(usize::from(MAX_PART_LOCATION) + 1);
+                b.push(n as u8);
+                b.extend(parts[..n].iter().map(|&(l, exploded)| l | u8::from(exploded) << 7));
             }
             Value::Critical { stage } => b.extend_from_slice(&stage.to_le_bytes()),
             Value::Pile { source } => b.extend_from_slice(&source.to_le_bytes()),
@@ -509,6 +524,11 @@ impl Value {
                     });
                 }
                 Value::Pose { bones }
+            }
+            comp::GONE => {
+                let n = Some(r.u8()?).filter(|n| *n <= MAX_PART_LOCATION + 1)?;
+                let part = |b: u8| Some((b & 0x7F, b & 0x80 != 0)).filter(|p| p.0 <= MAX_PART_LOCATION);
+                Value::Gone { parts: (0..n).map(|_| part(r.u8()?)).collect::<Option<_>>()? }
             }
             comp::HEALTH => Value::Health { cur: r.finite()?, full: r.finite()?, dt: r.finite()?, dr: r.finite()?, fighting: r.u8()? != 0 },
             _ => return None,
@@ -1382,6 +1402,8 @@ impl Shadow {
         // The next pose may arrive several ticks after the new life.
         if matches!(value, Value::Life { .. }) {
             self.forget_pose(reference);
+            // The guest makes a revived actor whole, also one the host leaves without a part.
+            self.held.remove(&(reference, comp::GONE));
         }
         self.owed.remove(&key);
         self.held.insert(key, value.clone());
@@ -1684,6 +1706,19 @@ mod tests {
         assert!(s.take(1, &pose));
     }
 
+    /// The lost parts of an actor go again with its next life, unchanged or not (#11126).
+    #[test]
+    fn lost_parts_after_a_life_change_are_told_again() {
+        let mut s = Shadow::default();
+        let gone = Value::Gone { parts: vec![(1, false)] };
+        for dead in [true, false, true] {
+            assert!(s.take(1, &Value::Life { dead }));
+            assert!(s.take(1, &gone));
+            assert!(!s.take(1, &Value::Life { dead }));
+            assert!(!s.take(1, &gone));
+        }
+    }
+
     /// Piece 1's kinds are 0x00-0x0F and the world's 0x10-0x2F; every one is a kind the
     /// guard lets through, and none shares a number.
     #[test]
@@ -1833,6 +1868,7 @@ mod tests {
             Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
             Change { reference: 0x0010_4C3A, value: Value::Critical { stage: 4 } },
             Change { reference: 0xFF00_0004, value: Value::Pile { source: 0x0010_4C3A } },
+            Change { reference: 0xC, value: Value::Gone { parts: vec![(1, false), (MAX_PART_LOCATION, true)] } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -2026,6 +2062,9 @@ mod tests {
         item[6] = MAX_POSE_BONES as u8 + 1;
         item.push(0);
         assert!(unpack_changes(&item).is_none());
+        let gone = |location| pack_changes(&[Change { reference: 1, value: Value::Gone { parts: vec![(location, true)] } }], 1100).remove(0);
+        assert!(unpack_changes(&gone(MAX_PART_LOCATION)).is_some());
+        assert!(unpack_changes(&gone(MAX_PART_LOCATION + 1)).is_none());
         for bad in [f32::NAN, f32::INFINITY] {
             let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default() } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());

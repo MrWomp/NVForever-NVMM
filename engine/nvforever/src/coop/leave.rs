@@ -14,9 +14,7 @@
 //!   The same words for a host that was lost [design: one line, to be worded
 //!   separately later if wanted].
 //! - **A guest that goes to the main menu itself** autosaves the same way before the
-//!   hand-over to the menu's run ([`HoldLeave`], waited for by `crate::handoff`). A guest
-//!   that quits the game is not saved [design: quitting does not save in the original
-//!   either].
+//!   hand-over to the menu's run ([`HoldLeave`], waited for by `crate::handoff`).
 //! - **A guest that leaves the lobby from the lobby screen** (`LobbyRequest::Leave`) autosaves
 //!   the same way and then loads that save: it is back in its own game, with the experience,
 //!   level and perks it earned beside the host, and not in a copy of the host's world with
@@ -31,6 +29,11 @@
 //!   A guest still on its main menu, as split screen's player 2 picking its character there,
 //!   also keeps the join on a load (the new run joins again), with no game of its own to
 //!   save yet [design].
+//! - **The window's X and Alt+F4** quit the same way ([`guest_close_hold`]): the window stays
+//!   until the autosave is written, so the game still has one to draw and to take the save's
+//!   picture from. A guest already on another way out (a load, the main menu, a host that
+//!   ended the lobby) quits after the autosave under way. Whatever happens, the quit comes
+//!   after [`EXIT_WAIT`], a loading screen that does not end included [design: #11276].
 //! - **A staked darts or pool match** the session's end breaks off gives this player's stake
 //!   back first (`nvf_play::coop_tables::Tables::over`): the autosave waits for that, so it is
 //!   not written without those caps [design: #5457].
@@ -56,6 +59,9 @@ pub const ENDED_ENV: &str = "NVF_COOP_ENDED";
 pub const NO_LOBBY_ENV: &str = "NVF_COOP_NO_LOBBY";
 /// The longest a leaving guest waits for its autosave (seconds, real time) [design].
 pub(crate) const SAVE_WAIT: f64 = 10.0;
+/// The longest a guest's quit is held in all, loading screens too (seconds, real time)
+/// [design: a loading screen's length and the save's own wait].
+pub(crate) const EXIT_WAIT: f64 = 60.0;
 
 /// A guest's way out, while it saves.
 #[derive(Default)]
@@ -68,8 +74,8 @@ pub(super) enum Leaving {
     Quit { since: f64, asked: bool },
     /// The player left the lobby from the lobby screen: autosave, then load that save.
     Left { since: f64, asked: bool },
-    /// The player quit the game: autosave, then quit.
-    Exit { since: f64, asked: bool },
+    /// The player quit the game (at `quit`): autosave, then quit.
+    Exit { since: f64, asked: bool, quit: f64 },
     /// The player loaded another save: autosave, then load that one.
     Load { since: f64, asked: bool, path: std::path::PathBuf },
 }
@@ -148,6 +154,23 @@ impl Leaving {
         *self = Self::Ended { since, asked };
         true
     }
+
+    /// The player quits the game: false when it was quitting already. An autosave under way
+    /// for another way out is kept, and the quit takes that one's place.
+    fn quits(&mut self, now: f64) -> bool {
+        let (since, asked) = match self {
+            Self::Exit { .. } => return false,
+            Self::No => (now, false),
+            Self::Ended { since, asked } | Self::Quit { since, asked } | Self::Left { since, asked } | Self::Load { since, asked, .. } => (*since, *asked),
+        };
+        *self = Self::Exit { since, asked, quit: now };
+        true
+    }
+
+    /// Whether a quit was held for [`EXIT_WAIT`]: it goes now, saved or not.
+    fn held_too_long(&self, now: f64) -> bool {
+        matches!(self, Self::Exit { quit, .. } if now - quit >= EXIT_WAIT)
+    }
 }
 
 /// Whether the autosave waits for a staked match to give this player's caps back
@@ -166,6 +189,45 @@ pub(super) fn ends_lobby(leaving: &Leaving, joined: bool) -> bool {
     !(matches!(leaving, Leaving::Load { .. }) && joined)
 }
 
+/// What a quit does in a lobby. Skipped before one, the readers may see the last frame's
+/// main menu or quit request on the frame it opens: the game is leaving then anyway.
+pub(super) fn add_quit_systems(app: &mut App) {
+    use bevy::window::{close_when_requested, exit_on_all_closed, ExitSystems};
+    app.add_systems(Last, guest_close_hold.before(close_when_requested).run_if(coop_runs))
+        // After Bevy's exit for a closed window. In `ExitSystems`, so that all that comes
+        // after those (the exit scripts, the crash report) never sees a quit that is held.
+        .add_systems(Last, (host_ends, guest_exit_hold).chain().after(exit_on_all_closed).in_set(ExitSystems).run_if(coop_runs));
+}
+
+/// Whether this game is a guest whose quit waits for its autosave ([`waits_for_autosave`]),
+/// or is on its way out already.
+fn holds_quit(coop: &Coop, solo: Option<&nvf_play::save::SoloBase>, menu: Option<&nvf_play::main_menu::MainMenu>) -> bool {
+    !matches!(coop.leaving, Leaving::No) || waits_for_autosave(coop.is_guest(), solo.is_some_and(|s| s.0.is_some()), super::at_main_menu(menu))
+}
+
+fn quit_after_autosave(coop: &mut Coop, now: f64) {
+    if coop.leaving.quits(now) {
+        info!("co-op: quitting while a guest: autosaving this player's own game first");
+    }
+}
+
+/// The window's X or Alt+F4 of a guest in the host's world: the window stays open and the
+/// quit waits for the autosave, as [`guest_exit_hold`]'s does. It runs before Bevy's
+/// `close_when_requested`, which takes the window away two frames before the game's end.
+pub(super) fn guest_close_hold(
+    real: Res<Time<Real>>,
+    mut coop: ResMut<Coop>,
+    close: Option<ResMut<Messages<bevy::window::WindowCloseRequested>>>,
+    solo: Option<Res<nvf_play::save::SoloBase>>,
+    menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+) {
+    let Some(mut close) = close.filter(|c| !c.is_empty()) else { return };
+    if holds_quit(&coop, solo.as_deref(), menu.as_deref()) {
+        close.clear();
+        quit_after_autosave(&mut coop, real.elapsed_secs_f64());
+    }
+}
+
 /// A guest in the host's world that quits the game saves its own game first (module
 /// notes): the quit is held back here and given again by [`guest_leaves`] once the autosave
 /// is written. Every other quit, a host's included, goes as it did.
@@ -176,7 +238,7 @@ pub(super) fn guest_exit_hold(
     solo: Option<Res<nvf_play::save::SoloBase>>,
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
-    if exit.is_empty() || !waits_for_autosave(coop.is_guest(), solo.as_deref().is_some_and(|s| s.0.is_some()), super::at_main_menu(menu.as_deref())) {
+    if exit.is_empty() || !holds_quit(&coop, solo.as_deref(), menu.as_deref()) {
         return;
     }
     let all: Vec<AppExit> = exit.drain().collect();
@@ -187,10 +249,7 @@ pub(super) fn guest_exit_hold(
         }
         return;
     }
-    if matches!(coop.leaving, Leaving::No) {
-        info!("co-op: quitting while a guest: autosaving this player's own game first");
-        coop.leaving = Leaving::Exit { since: real.elapsed_secs_f64(), asked: false };
-    }
+    quit_after_autosave(&mut coop, real.elapsed_secs_f64());
 }
 
 /// A guest leaves (module notes): autosave, then the main menu.
@@ -243,17 +302,18 @@ pub(super) fn guest_leaves(
     // starts its fade only after settling received hands and returning any stake.
     let at_table = blackjack.as_deref().and_then(|b| b.0.as_ref()).is_some_and(|s| s.coop.is_some() && s.leaving.is_none());
     let staked = holds_for_stake(&coop.leaving, at_table || tables.is_some_and(|t| t.stake_held));
+    let over = coop.leaving.held_too_long(now);
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
-        Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
+        Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked, .. } | Leaving::Load { since, asked, .. } => (since, asked),
     };
     // A loading screen is waited out: the wait for the save starts when it is over.
     let (kept, late) = wait(*since, now, busy);
     *since = kept;
-    if busy {
+    if busy && !over {
         return;
     }
-    if !*asked {
+    if !*asked && !over {
         if staked && !late {
             return;
         }
@@ -266,12 +326,13 @@ pub(super) fn guest_leaves(
         return;
     }
     let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
-    if !goes_on(saved.is_some(), late, dead) {
+    if !goes_on(saved.is_some(), late || over, dead) {
         return;
     }
     match &saved {
         Some(p) => info!("co-op: autosaved ({}): to the main menu", p.display()),
         None if dead => info!("co-op: no autosave, the player is dead: going on without it"),
+        None if over => warn!("co-op: no autosave {EXIT_WAIT} s after the quit: quitting without it"),
         None => warn!("co-op: no autosave after {SAVE_WAIT} s: to the main menu without it"),
     }
     commands.remove_resource::<nvf_play::save::LeaveSave>();
@@ -369,7 +430,7 @@ mod tests {
         let ended = Leaving::Ended { since: 0.0, asked: false };
         assert!(holds_for_stake(&ended, true), "the caps come back first, then the save");
         assert!(!holds_for_stake(&ended, false));
-        assert!(!holds_for_stake(&Leaving::Exit { since: 0.0, asked: false }, true), "a player that quits left the match");
+        assert!(!holds_for_stake(&Leaving::Exit { since: 0.0, asked: false, quit: 0.0 }, true), "a player that quits left the match");
         assert!(!holds_for_stake(&Leaving::No, true));
     }
 
@@ -430,7 +491,7 @@ mod tests {
         for real in [
             Leaving::Left { since: 0.0, asked: true },
             Leaving::Quit { since: 0.0, asked: true },
-            Leaving::Exit { since: 0.0, asked: true },
+            Leaving::Exit { since: 0.0, asked: true, quit: 0.0 },
             Leaving::Ended { since: 0.0, asked: true },
         ] {
             assert!(ends_lobby(&real, true), "a real leave autosaves and checks out (#5990)");
@@ -461,5 +522,141 @@ mod tests {
         }
         assert_eq!(wait(since, 175.0 + SAVE_WAIT - 0.1, false), (175.0, false), "the 10 s count from the screen's end");
         assert!(wait(since, 175.0 + SAVE_WAIT, false).1);
+    }
+
+    use bevy::window::{ExitSystems, PrimaryWindow, WindowCloseRequested};
+    use nvf_play::save::{LoadRequest, SaveDone, SaveRequest};
+
+    /// The quits that the systems after `ExitSystems` were told of (the exit scripts, the
+    /// crash report).
+    #[derive(Resource, Default)]
+    struct Told(usize);
+
+    /// A game with a window, and with the systems of a quit as the game has them: a guest in
+    /// a host's world, its own game kept, or a game alone.
+    fn quitting(guest: bool) -> App {
+        use nvf_coop::{net::Session, seam::SharedSecret};
+        let mut coop = Coop::new(String::new());
+        let mut app = App::new();
+        app.add_plugins(bevy::window::WindowPlugin::default());
+        if guest {
+            let at = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7777));
+            let session = Session::join_on(Box::new(crate::coop::tests::NoTransport), Box::new(SharedSecret::new(7).unwrap()), &[at], 0, "", 9);
+            coop.link = Some(Link::new(session).unwrap());
+            let game = nvf_play::script::ScriptState::over_no_plugins().rt.as_ref().unwrap().game.snapshot();
+            let solo = nvf_play::save::Solo { game, engine: default(), header: fnv_save::SaveHeader::new(fnv_save::SaveKind::Auto) };
+            app.insert_resource(nvf_play::save::SoloBase(Some(Box::new(solo))));
+        }
+        app.insert_resource(coop)
+            .init_resource::<Time<Real>>()
+            .init_resource::<HoldLeave>()
+            .init_resource::<Told>()
+            .add_message::<nvf_play::pause::MainMenuRequest>()
+            .add_message::<SaveRequest>()
+            .add_message::<SaveDone>()
+            .add_message::<LoadRequest>()
+            .add_systems(Update, guest_leaves.run_if(coop_runs))
+            .add_systems(Last, (|mut exit: MessageReader<AppExit>, mut told: ResMut<Told>| told.0 += exit.read().count()).after(ExitSystems));
+        add_quit_systems(&mut app);
+        app.update();
+        app
+    }
+
+    fn click_x(app: &mut App) {
+        let window = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>().single(app.world()).unwrap();
+        app.world_mut().write_message(WindowCloseRequested { window });
+    }
+
+    /// Runs `frames` frames of `step` seconds and counts the autosaves asked for. The game
+    /// ends at the first frame that leaves an exit, as the runner has it.
+    fn play(app: &mut App, frames: usize, step: f64) -> (usize, bool) {
+        let mut saves = 0;
+        for _ in 0..frames {
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(step));
+            app.update();
+            saves += app.world_mut().resource_mut::<Messages<SaveRequest>>().drain().count();
+            if app.should_exit().is_some() {
+                return (saves, true);
+            }
+        }
+        (saves, false)
+    }
+
+    fn windows(app: &mut App) -> usize {
+        app.world_mut().query::<&Window>().iter(app.world()).count()
+    }
+
+    fn saved(app: &mut App) {
+        app.world_mut().write_message(SaveDone { path: "autosave.nvfsave".into(), result: Ok(()) });
+    }
+
+    /// #11276: Bevy takes the window away and ends the game in the frames after the click.
+    #[test]
+    fn a_guests_window_stays_until_its_autosave_is_written() {
+        let mut app = quitting(true);
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 5, 0.1), (1, false), "one autosave, and the game goes on");
+        // A second click changes nothing.
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 5, 0.1), (0, false));
+        assert_eq!(windows(&mut app), 1);
+        assert_eq!(app.world().resource::<Told>().0, 0, "nobody is told of a quit that is held");
+        saved(&mut app);
+        assert_eq!(play(&mut app, 1, 0.1), (0, true));
+        assert_eq!(app.world().resource::<Told>().0, 1);
+    }
+
+    /// The menu's and the console's quit, and a window that is gone all the same (taken away
+    /// by something else): the exit itself is held.
+    #[test]
+    fn a_guests_exit_is_held_until_its_autosave_is_written() {
+        for window_gone in [false, true] {
+            let mut app = quitting(true);
+            if window_gone {
+                let window = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>().single(app.world()).unwrap();
+                app.world_mut().despawn(window);
+            } else {
+                app.world_mut().write_message(AppExit::Success);
+            }
+            assert_eq!(play(&mut app, 5, 0.1), (1, false), "window gone: {window_gone}");
+            assert_eq!(app.world().resource::<Told>().0, 0);
+            saved(&mut app);
+            assert_eq!(play(&mut app, 1, 0.1), (0, true), "window gone: {window_gone}");
+        }
+    }
+
+    #[test]
+    fn a_guests_quit_ends_without_an_answer_and_under_a_loading_screen() {
+        let mut app = quitting(true);
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 8, 1.0), (1, false));
+        assert_eq!(play(&mut app, 6, 1.0), (0, true), "no autosave within SAVE_WAIT");
+
+        let mut app = quitting(true);
+        app.insert_resource(nvf_play::loading::Loading::starting_for_test(false));
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 58, 1.0), (0, false), "a loading screen is waited out");
+        assert_eq!(play(&mut app, 5, 1.0), (0, true), "one that does not end is not");
+    }
+
+    /// A quit while the autosave for another way out is under way: it used to be dropped.
+    #[test]
+    fn a_quit_during_another_way_out_quits_after_that_autosave() {
+        let mut app = quitting(true);
+        app.world_mut().write_message(LoadRequest { path: "other.nvfsave".into() });
+        assert_eq!(play(&mut app, 2, 0.1), (1, false));
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 3, 0.1), (0, false), "the autosave asked for is the one waited for");
+        saved(&mut app);
+        assert_eq!(play(&mut app, 1, 0.1), (0, true));
+        assert!(app.world().resource::<Messages<LoadRequest>>().is_empty(), "the other save is not loaded");
+    }
+
+    #[test]
+    fn a_game_alone_closes_at_once() {
+        let mut app = quitting(false);
+        click_x(&mut app);
+        assert_eq!(play(&mut app, 3, 0.1), (0, true));
+        assert_eq!(windows(&mut app), 0);
     }
 }

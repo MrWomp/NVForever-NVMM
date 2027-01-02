@@ -93,7 +93,7 @@ fn setup(t: Setup) -> Fixture {
         top(b"STAT", &record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))])),
         top(b"ACTI", &record(b"ACTI", LEVER, &[sub(b"EDID", z("Lever"))])),
         top(b"MISC", &record(b"MISC", CAPS, &[sub(b"EDID", z("Caps001")), sub(b"DATA", [1i32.to_le_bytes(), 0.0f32.to_le_bytes()].concat())])),
-        top(b"ALCH", &record(b"ALCH", BREW, &[sub(b"EDID", z("Brew")), sub(b"DATA", 0.5f32.to_le_bytes().to_vec()), sub(b"ENIT", [&5i32.to_le_bytes()[..], &[0; 16]].concat())])),
+        top(b"ALCH", &record(b"ALCH", BREW, &[sub(b"EDID", z("Brew")), sub(b"DATA", 0.5f32.to_le_bytes().to_vec()), /* its Value counts: No Auto-Calculate */ sub(b"ENIT", [&5i32.to_le_bytes()[..], &[1], &[0; 15]].concat())])),
         top(b"CONT", &record(b"CONT", N_STOCKED, &[sub(b"EDID", z("Cellar")), cnto(BREW, 3)])),
         top(b"NPC_", &[npc(0x7, "Player", &[]), user, holder, seller].concat()),
         top(b"PACK", &packs),

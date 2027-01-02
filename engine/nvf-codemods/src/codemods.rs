@@ -37,9 +37,13 @@ pub(crate) fn run_dialogue_choice(
     sim: &mut nvf_play::sim::SimState,
     owner_mod_id: &str,
     event: &fnv_codemod::phase2c::DialogueChoiceEvent,
+    goodbye: bool,
 ) -> Option<fnv_codemod::phase2c::DialogueResponse> {
     let host = session_ref(rt).and_then(|s| s.host.clone())?;
     let mut guard = host.try_lock().ok()?;
+    if goodbye && !guard.supports_goodbye_replies(owner_mod_id) {
+        return None;
+    }
     nvf_play::script::with_world(rt, sim, |rt| {
         guard.run_dialogue_choice(owner_mod_id, Some(&mut rt.game), event)
     })
@@ -1211,6 +1215,9 @@ impl Session {
             engine_frame: None,
         });
         if let Some(launch) = launch {
+            if let Some(bridge) = launch.phase4b_bridge() {
+                bridge.clear_radio_picks();
+            }
             game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()
@@ -1219,6 +1226,12 @@ impl Session {
                 let cache = launch.compile_cache_trust();
                 match Host::new(cache, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
+                        host.set_vfs_config_host(Arc::new(
+                            fnv_codemod::vfs_config::LayeredVfsConfigHost::new(Arc::clone(
+                                &launch.vfs,
+                            )),
+                        ))
+                        .expect("fresh code-mod host has no guests");
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
                                 .expect("fresh code-mod host has no guests");

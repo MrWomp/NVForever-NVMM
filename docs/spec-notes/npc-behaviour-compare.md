@@ -1276,6 +1276,8 @@ radius 5000). It was created only after the player read out of combat (player_in
   In NVForever, a waiting ambusher checks for a detected enemy whose measured and
   current positions are both inside the trigger. A moving trigger needs a fresh
   sighting. Player detection must be enabled.
+  A hostile player near the ambusher sets it off wherever the trigger is (#6960,
+  packages.md §3.1); this one stood 5,800 units away.
   Ordinary detection and noise outside the trigger leave it waiting, while an attack
   can interrupt the package [design: packages.md §3.1].
 

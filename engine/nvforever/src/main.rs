@@ -69,6 +69,7 @@ mod codemod_destruct;
 mod codemod_procedural;
 mod codemod_rig;
 mod codemod_ui_menus;
+mod codemod_ui_live_camera;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
@@ -306,6 +307,7 @@ mod shot_fx;
 mod ragdoll;
 mod swing_traps;
 mod wrecks;
+mod loose_skeletons;
 mod talk_clips;
 mod readahead;
 mod reflection;
@@ -941,7 +943,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // and `LocalSettings` (the profile's copies of `Fallout.ini`/`FalloutPrefs.ini`);
     // `initweaks.ini` holds the enabled mods' INI tweaks above them
     // (docs/spec-notes/mod-organizer-profile.md).
-    let saves_dir = mo2.as_ref().and_then(|l| l.saves_dir());
+    let mut saves_dir = mo2.as_ref().and_then(|l| l.saves_dir());
     if let Some(l) = &mo2 {
         let inis = l.ini_texts();
         if inis.is_empty() {
@@ -1022,6 +1024,46 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         crash::early_exit(&e);
         AppExit::error()
     };
+    let launcher_profile = if mo2.is_none() && !stock_benchmark {
+        if let Some(profile_name) = args.profile.as_deref() {
+            let Some(home) = fnv_install::EngineHome::user() else {
+                return fail(format!("no NVForever home folder found for --profile {profile_name}"));
+            };
+            let profile_dir = match home.launcher_profile_dir(profile_name) {
+                Ok(dir) => dir,
+                Err(e) => return fail(e.to_string()),
+            };
+            Some((home, profile_dir))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut launcher_profile_saves = None;
+    if !benchmarking {
+        if let Some((home, profile_dir)) = &launcher_profile {
+            let overrides = match home.launcher_profile_overrides(profile_dir) {
+                Ok(overrides) => overrides,
+                Err(e) => return fail(e.to_string()),
+            };
+            for w in &overrides.warnings {
+                eprintln!("warning: {w}");
+            }
+            if !overrides.ini_texts.is_empty() {
+                let names: Vec<String> = overrides.ini_texts.iter().map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                eprintln!("settings: INI text from launcher profile ({}), lowest precedence first: {}", profile_dir.display(), names.join(", "));
+                nvf_play::script::set_ini_texts(overrides.ini_texts.into_iter().map(|(_, t)| t).collect());
+            } else if overrides.local_settings {
+                eprintln!("settings: the launcher profile enables LocalSettings but keeps no INI files; NVForever's own settings are used");
+            }
+            if let Some(d) = overrides.saves_dir {
+                eprintln!("saves: launcher profile local saves enabled ({})", d.display());
+                saves_dir = Some(d.clone());
+                launcher_profile_saves = Some(d);
+            }
+        }
+    }
     // The plugins, opened: a broken mod's plugin (and any that need it) is left out with
     // a warning, and the rest of the start uses the list without it (world.rs).
     // The mods folders: with --mo2, an MO2 profile's mods from the highest priority down
@@ -1162,20 +1204,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // shipped default.
     if mo2.is_none() && !stock_benchmark {
         let mut profile_archives_handled = false;
-        if let Some(profile_name) = args.profile.as_deref() {
-            let Some(home) = fnv_install::EngineHome::user() else {
-                return fail(format!("no NVForever home folder found for --profile {profile_name}"));
-            };
-            let profile_dir = match home.launcher_profile_dir(profile_name) {
-                Ok(dir) => dir,
-                Err(e) => return fail(e.to_string()),
-            };
+        if let Some((_, profile_dir)) = &launcher_profile {
             if !profile_dir.is_dir() {
                 eprintln!(
                     "setup: launcher profile {} not found; falling back to NVForever.ini SArchiveList or shipped default archive list",
                     profile_dir.display()
                 );
-            } else if let Some((list, from)) = fnv_install::read_launcher_profile_archives(&profile_dir) {
+            } else if let Some((list, from)) = fnv_install::read_launcher_profile_archives(profile_dir) {
                 profile_archives_handled = true;
                 if std::env::var(fnv_vfs::ARCHIVE_ORDER_ENV).is_ok_and(|v| !v.trim().is_empty()) {
                     eprintln!("vfs: launcher profile archive list from {} not used: {} sets the whole order", from.display(), fnv_vfs::ARCHIVE_ORDER_ENV);
@@ -1597,11 +1632,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Game hours per second: the sky's rate when it runs, else the NPCs' own.
     let rate = if sky_state.time_scale > 0.0 { sky_state.time_scale as f64 } else { args.npc_timescale.max(0.0) as f64 / 3600.0 };
     let resident_clock = args.start_clock(sky_state.hour, start_day, rate);
+    // The one table of the placed references: the residents look their actors up in it and
+    // the simulation plays over it (`nvf_play::sim::PlacedTable`).
+    let mut placed: Option<&'static fnv_sim::RefTable> = None;
     let mut residents = if npc_packages.is_empty() {
         None
     } else {
         let t0 = std::time::Instant::now();
-        let built = match residents::Residents::build(&world, &npc_packages, resident_clock, args.npc_speed, args.play) {
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::from_index(world.lo, world.schema, world.index)));
+        placed = Some(refs);
+        let built = match residents::Residents::build_with_refs(&world, &npc_packages, resident_clock, args.npc_speed, args.play, refs) {
             Ok(mut r) => {
                 r.set_keep_apart(!args.actors_pass_through);
                 Some(r)
@@ -2045,8 +2085,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Bevy's GPU occlusion culling: the Graphics row Occlusion culling, read at the start
     // (the test aid NVF_OCCLUSION_CULLING overrides it).
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })
-    // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs).
-    .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
+    // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs). An old run seen to
+    // have ended is not named: a mark it left is a crash.
+    .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin {
+        old_run: args.handoff.as_deref().and_then(handoff::old_pid).filter(|_| !handoff::old_run_ended()),
+    })
     // Lights clustered on the CPU, Bevy's own fallback: its GPU clustering made about six
     // new GPU buffers a frame (10,235 in 30 s at night against 4,060 on the CPU), GPU
     // memory made and freed every frame behind the night stalls (#897; wgpu trace,
@@ -2119,6 +2162,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         centre: None,
         waiting: Vec::new(),
         model_overrides: Default::default(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     })
@@ -2350,6 +2394,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if benchmarking {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
+            // Launcher profile local saves (opt-in via `[General] LocalSaves=true` in
+            // `<home>/profiles/<name>/settings.ini`, never under `--mo2` or benchmarking).
+            // Inserted before `PlayPlugin` so `SavePlugin::init_resource` keeps the directory
+            // while `SettingsPlugin` still applies stored autosave switches (#3010 review).
+            if let Some(dir) = launcher_profile_saves {
+                app.insert_resource(nvf_play::save::SaveConfig::with_dir(Some(dir)));
+            }
             install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
         app.insert_resource(nvf_play::pause::FosImporter(|fos, inputs, cosave_present| {
@@ -2366,6 +2417,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 cosave_ignored: save.report.cosave_ignored,
             })
         }));
+        if let Some(refs) = placed {
+            app.insert_resource(nvf_play::sim::PlacedTable(refs));
+        }
         install_play_plugins(&mut app, data)
             .add_plugins(nvf_minigames::MinigamesPlugin)
             .add_plugins(nvf_play_photo::PlayPhotoPlugin)
@@ -2418,7 +2472,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Test aid NVF_PLAY_TEST_TERRAIN_PARALLAX_AB: the terrain parallax's readback (#3322).
         terrain_parallax_ab::install(&mut app);
         // The terminal's monitor (terminal_view.rs).
-        app.add_plugins((terminal_view::TerminalViewPlugin, terminal_view::DialogueTerminalPlugin, terminal_view::world::WorldScreenPlugin));
+        app.add_plugins((terminal_view::TerminalViewPlugin, terminal_view::DialogueTerminalPlugin));
         dialogue_pipboy::install(&mut app);
         // A weapon's scope: its picture, night vision and sway (scope_view.rs).
         app.add_plugins(scope_view::ScopeViewPlugin);
@@ -2456,7 +2510,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(creator_view::CreatorViewPlugin { light_scale: args.light_scale });
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
-            app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, wrecks::WrecksPlugin, shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
+            app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, (wrecks::WrecksPlugin, loose_skeletons::LooseSkeletonsPlugin), shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
             // Advanced Movement's parts are off unless switched on, Advanced Recoil on
             // [design: the owner, 2026-11-16, "make sure all advanced
             // movement features are off by default except the improved/advanced recoil"];
@@ -2866,6 +2920,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if let Some(step) = args.adaptive_quality_step {
             app.insert_resource(quality_governor::Governor::carried(step));
         }
+        // And with the console toggles that were in force.
+        if let Some(t) = &args.console_toggles {
+            app.insert_resource(nvf_play::console_carry::Carried::parse(t));
+        }
         dlss_download::add(&mut app);
         quality_probe::register(&mut app, quality_probe::Metrics {
             stream: |w| w.get_resource::<world::Streamer>().map_or((0, 0), |s| (s.stats.cell_starts, s.stats.reference_attempts)),
@@ -2897,6 +2955,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             if let Some(mut s) = app.world_mut().get_resource_mut::<nvf_play::script::ScriptState>() {
                 s.held = true;
             }
+        }
+        // What scripts changed in the plugins' forms in the run before the load (#11202).
+        if let Some(file) = &args.session_edits {
+            // Not into a co-op host's world (`nvf_play::session_edits`).
+            let guest = app.world().get_resource::<coop::Coop>().is_some_and(coop::Coop::is_guest);
+            let lo = app.world().resource::<world::WorldData>().lo;
+            let mut models = nvf_play::script_draw::EditedModels::default();
+            match (nvf_play::session_edits::SessionEdits::read(file), app.world_mut().get_resource_mut::<nvf_play::script::ScriptState>()) {
+                (Ok(_), _) if guest => info!("scripts: a co-op guest starts without the edits of forms of the run before"),
+                (Ok(edits), Some(mut s)) => {
+                    models = edits.models(lo.plugins.iter().map(|p| p.name.as_str()));
+                    s.session_edits = Some(edits);
+                }
+                (Err(e), _) => warn!("load: the scripts' edits of forms from the run before are not taken over: {e}"),
+                (Ok(_), None) => {}
+            }
+            destroyed::carry_base_models(app.world_mut(), models);
         }
         nvf_play::save::add_save_hook(&mut app, sky::SAVE_HOOK);
     }
@@ -3082,10 +3157,8 @@ impl Plugin for SingleThreadedSchedulesPlugin {
 /// (the world, cell, position, view, hour and weather of `args`); why not, when it cannot
 /// be loaded.
 fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, saves: Option<&std::path::Path>) -> Result<nvf_play::save::PendingLoad, String> {
-    // `--mo2` with the profile's own saves: a bare name is looked up in the profile's
-    // folder for reading only (main, `saves_dir`); a path is used as given. Writes always
-    // use NVForever's own folder: this config is never put in the app (maintainer decision
-    // 2026-11-18).
+    // Bare names use the selected save folder. Explicit paths are used as given.
+    // MO2 redirects reads only. An opted-in launcher profile also sets the app's SaveConfig.
     let cfg = match saves {
         Some(d) => nvf_play::save::SaveConfig::with_dir(Some(d.to_path_buf())),
         None => nvf_play::save::SaveConfig::default(),
@@ -3251,6 +3324,7 @@ fn install_code_mods(
         launch.set_phase3f_bridge(bridge3f.clone());
         app.insert_resource(bridge3f);
         app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        codemod_ui_live_camera::install(app);
         let bridge3g = app
             .world()
             .get_resource::<nvf_codemods::codemod_p3g::Phase3gBridge>()
@@ -4066,7 +4140,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1", "--session-edits=f.edits", "--console-toggles=tgm"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 
@@ -4082,6 +4156,16 @@ End)"#, Default::default()).unwrap();
         assert_eq!(parse(&["--play"]).adaptive_quality_step, None);
         assert!(Args::try_parse_from(["nvforever", "--play", "--adaptive-quality-step=3"]).is_err(), "two steps at most");
         assert!(Args::try_parse_from(["nvforever", "--adaptive-quality-step=1"]).is_err(), "a played run only");
+    }
+
+    #[test]
+    fn a_loads_new_run_reads_the_console_toggles() {
+        let mut s = nvf_play::console_carry::Switched::default();
+        s.flip(fnv_game::functions::toggles::Toggle::GodMode);
+        let mut line = vec!["--play".to_string(), "--load".into(), "autosave".into()];
+        line.extend(s.args(None));
+        let args = Args::try_parse_from(std::iter::once("nvforever".to_string()).chain(line)).unwrap();
+        assert_eq!(args.console_toggles.as_deref(), Some("tgm"));
     }
 
     #[test]

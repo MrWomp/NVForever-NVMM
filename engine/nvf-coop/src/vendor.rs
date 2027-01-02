@@ -1,9 +1,15 @@
 //! One reliable request per basket, never split into independently payable parts.
-//! Only stock displays span items. See docs/spec-notes/coop-guest-services.md §4.
+//! Only stock displays and their prices span items. See docs/spec-notes/coop-guest-services.md §4.
 use crate::repl::{kind, ItemData, Reader};
 
 /// [design] 48 lines of at most 20 bytes plus the header fit in rel::ITEM_MAX.
 pub const LINES: usize = 48;
+
+/// [design] 128 prices of 8 bytes plus the header fit in rel::ITEM_MAX.
+pub const PRICES: usize = 128;
+/// [design] The most prices of one vendor's list, over all its parts. With more, both sides
+/// price by the records.
+pub const PRICES_MAX: usize = 8192;
 
 /// Positive counts are purchases, negative counts sales. Other lists are positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +104,17 @@ pub enum Body {
     Repair { barter: f32, to: f32, cost: i32, lines: Vec<Line> },
     Granted(Vec<Line>),
     Refused,
+    /// The items a script priced in the host's game and their prices, whoever holds them, at
+    /// most [`PRICES`]. The parts come before the stock they go with; an item in none of them
+    /// has its record's price. Only to a guest that agreed to optional feature 11187.
+    Prices(Vec<(u32, i32)>),
+}
+
+const PRICES_TAG: u8 = 8;
+
+/// Whether a reliable item is a [`Body::Prices`].
+pub(crate) fn is_prices(item: &[u8]) -> bool {
+    item.first() == Some(&kind::VENDOR) && item.get(9) == Some(&PRICES_TAG)
 }
 
 pub fn pack(v: &Vendor) -> Vec<u8> {
@@ -137,6 +154,14 @@ pub fn pack(v: &Vendor) -> Vec<u8> {
         }
         Body::Granted(lines) => { b.push(6); Some(lines) }
         Body::Refused => { b.push(7); None }
+        Body::Prices(prices) => {
+            b.extend([PRICES_TAG, prices.len() as u8]);
+            for (base, price) in prices {
+                b.extend(base.to_le_bytes());
+                b.extend(price.to_le_bytes());
+            }
+            None
+        }
     };
     if let Some(lines) = lines {
         b.push(lines.len() as u8);
@@ -210,6 +235,14 @@ pub fn unpack(bytes: &[u8]) -> Option<Vendor> {
         5 => Body::Repair { barter: skill(&mut r)?, to: r.finite().filter(|n| (0.0..=1.0).contains(n))?, cost: r.i32().filter(|n| *n > 0)?, lines: read_lines(&mut r, tag)? },
         6 => Body::Granted(read_lines(&mut r, tag)?),
         7 => Body::Refused,
+        PRICES_TAG => {
+            let n = usize::from(r.u8().filter(|n| (1..=PRICES).contains(&usize::from(*n)))?);
+            let mut prices = Vec::with_capacity(n);
+            for _ in 0..n {
+                prices.push((r.u32().filter(|b| *b != 0)?, r.i32().filter(|p| *p >= 0)?));
+            }
+            Body::Prices(prices)
+        }
         _ => return None,
     };
     r.0.is_empty().then_some(Vendor { merchant, id, body })
@@ -230,6 +263,20 @@ mod tests {
         assert!(unpack(&pack(&stock(terms, false))).is_none());
         assert!(unpack(&pack(&stock(RepairTerms { cost_mult: f32::NAN, ..terms }, true))).is_none());
         assert!(unpack(&pack(&stock(RepairTerms { skill: 101.0, ..terms }, true))).is_none());
+    }
+
+    #[test]
+    fn script_prices_round_trip_within_their_bounds() {
+        let item = |prices| pack(&Vendor { merchant: 3, id: 17, body: Body::Prices(prices) });
+        let full: Vec<_> = (1..=PRICES as u32).map(|base| (base, i32::MAX)).collect();
+        let bytes = item(full.clone());
+        assert!(bytes.len() <= crate::rel::ITEM_MAX && is_prices(&bytes));
+        assert_eq!(unpack(&bytes).unwrap().body, Body::Prices(full.clone()));
+        assert!(unpack(&bytes[..bytes.len() - 1]).is_none());
+        assert!(!is_prices(&pack(&Vendor { merchant: 3, id: 17, body: Body::Refused })));
+        for bad in [vec![], vec![(0, 5)], vec![(7, -1)], [full, vec![(900, 1)]].concat()] {
+            assert!(unpack(&item(bad.clone())).is_none(), "{} prices", bad.len());
+        }
     }
 
     #[test]

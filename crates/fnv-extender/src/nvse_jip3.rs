@@ -170,16 +170,27 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             yes(enemy || g.owned_by_other(r).is_some())
         }
         // `[count] [clearOwner] [target]`: the inventory reference's items leave their
-        // container, to `target` when given [documented: RemoveMeIRAlt; count <= 0 or
-        // none is the whole stack].
+        // container, to `target` when given, with their condition and mods; the owner is
+        // cleared unless `clearOwner` is 0 [documented: RemoveMeIRAlt; count <= 0 or none is
+        // the whole stack].
         "removemeiralt" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(zero)) };
             let have = g.world.inventory_mut(c).map(|inv| inv.count(item)).unwrap_or(0);
             let want = num(args, 0, 0.0) as i32;
             let n = if want <= 0 { have } else { want.min(have) };
-            let gone = g.world.remove_item(c, item, n).unwrap_or(0);
-            if let (Some(to), true) = (form(args, 2), gone > 0) {
-                let _ = g.world.add_item(to, item, gone);
+            // Fewer than all: the unit the reference is read as goes first.
+            let like = crate::nvse_items::ref_unit(g, c, item);
+            match form(args, 2) {
+                Some(to) => {
+                    let clear_owner = num(args, 1, 1.0) != 0.0;
+                    let moved = crate::nvse_items::move_units(g, c, to, item, n, like, clear_owner);
+                    if moved > 0 {
+                        g.note_script_move(c, to, item, moved);
+                    }
+                }
+                None => {
+                    crate::nvse_items::take_units(g, c, item, n, like);
+                }
             }
             zero
         }
@@ -267,12 +278,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // `menu`: the reference the open menu is about [documented: GetMenuTargetRef]: the
         // dialogue menu's speaker (1009); the container (1008), the merchant (1053), the
         // item being repaired (1035) and the weapon being modded (1061, an inventory
-        // reference), as the engine reports them (`Game::set_menu_picks`). The other codes
-        // read 0 [hypothesis: not kept yet].
+        // reference), the perk or trait highlighted (1027, 1084) and the Caravan opponent
+        // (1083), as the engine reports them (`Game::set_menu_picks`); the companion whose
+        // wheel is open (1075). The other codes read 0 [hypothesis: not kept yet].
         "getmenutargetref" => {
             let code = num(args, 0, 0.0) as u16;
             match code {
                 fnv_game::game::menus::DIALOGUE => XVal::Ref(g.dialogue.as_ref().map(|d| d.actor).filter(|_| g.menu_open(code)).map_or(0, |r| r.0)),
+                fnv_game::companion_wheel::MENU_CODE => XVal::Ref(g.wheel_companion().map_or(0, |r| r.0)),
                 _ => pick_val(g, g.menu_picks(code).target),
             }
         }

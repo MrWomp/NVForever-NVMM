@@ -5,7 +5,8 @@
 //! guest is away from it:
 //!
 //! - **Scripts, OnLoad and packages**: the cells around each guest are in
-//!   `Game::loaded_cells` with the host's (`Game::set_coop_cells`).
+//!   `Game::loaded_cells` with the host's (`Game::set_coop_cells`), loaded in the played
+//!   world.
 //! - **The AI's high process**: the residents there walk, take up their packages and
 //!   fight every frame (`Streamer::coop_areas`, `residents::simulated`), on the navmesh:
 //!   the host's physics covers its own cells only, so there is no collision there.
@@ -57,12 +58,12 @@ pub(super) fn coop_areas(
     time: Res<Time>,
     mut coop: ResMut<Coop>,
     mut streamer: ResMut<Streamer>,
-    (mut script, mut residents, world, loc): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<Residents>>, Option<Res<WorldData>>, Option<Res<Location>>),
+    (mut script, mut residents, world, loc, sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<Residents>>, Option<Res<WorldData>>, Option<Res<Location>>, Option<ResMut<nvf_play::sim::SimState>>),
 ) {
     let coop = &mut *coop;
     let hosting = coop.link.as_ref().is_some_and(|l| l.is_host());
-    let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
-    let (Some(game), Some(world), Some(loc), true) = (game, world, loc, hosting) else {
+    let rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
+    let (Some(rt), Some(world), Some(loc), Some(mut sim), true) = (rt, world, loc, sim, hosting) else {
         if !streamer.coop_areas.is_empty() {
             streamer.coop_areas.clear();
         }
@@ -102,7 +103,7 @@ pub(super) fn coop_areas(
                     continue;
                 }
                 areas.push(area);
-                if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
+                if let Some(c) = rt.game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
             }
@@ -134,7 +135,7 @@ pub(super) fn coop_areas(
     if streamer.coop_areas != areas {
         streamer.coop_areas = areas;
     }
-    game.set_coop_cells(cells);
+    rt.load_coop_cells(&mut sim, cells);
     // The cost: frame time, the process's memory and each area's actors, now and then.
     let a = &mut coop.areas;
     a.frames += 1;
@@ -157,7 +158,7 @@ pub(super) fn coop_areas(
             1000.0 * a.frame_secs / a.frames.max(1) as f32,
             a.frames,
             private_mb().map_or("?".into(), |m| m.to_string()),
-            game.loaded_cells.len(),
+            rt.game.loaded_cells.len(),
             if per.is_empty() { "" } else { "; " },
             per.join("; ")
         );

@@ -75,6 +75,12 @@ pub struct Loading {
     pub placing_capped: bool,
     /// A screen is up for a [`CoverRequest`].
     pub cover: bool,
+    /// The record of the picture a save's or a travel outside's screen comes to (its second, if
+    /// it has one), for the run that takes over while a save loads; `None`: no picture to go on with.
+    pub screen_shown: Option<u32>,
+    /// The record the run before this one showed as it handed over: the next screen begins with
+    /// it and does not change (taken by it).
+    pub handed_screen: Option<u32>,
     /// What the game was in when a [`CoverRequest`] came (its state, and whether the
     /// pause menu held it): an [`Uncover`] goes back to it. Leaving `PlayState::Menu`
     /// for the screen closes the pause menu (`nvf_play::pause`), so a load from the main

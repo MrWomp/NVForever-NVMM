@@ -36,7 +36,7 @@ nothing of saves].
 
 | Function | NVForever |
 |---|---|
-| GetHotkeyItemRef `key` | an inventory reference of the key's item in the player's inventory (the same eight keys GetHotkeyItem reads); 0 for an empty key or an item no longer carried [documented: "an Inventory Reference"; hypothesis: not carried] |
+| GetHotkeyItemRef `key` | an inventory reference of the key's item in the player's inventory (the same eight keys GetHotkeyItem reads, which are the player's own: `nvf_play::hotkeys::sync_scripts`); 0 for an empty key or an item no longer carried [documented: "an Inventory Reference"; hypothesis: not carried] |
 | SetHotkeyItemRef `key` on an inventory reference | keys 1 and 3-8 [documented: the page's values; 2 is Ammo Swap]; the player's items only [hypothesis]; 1 when set |
 | GetPipboyRadio | the station's placed reference while the Pip-Boy radio plays, else 0 [documented] |
 | GetGameVolume `type` | 0 master, 1 footsteps, 2 voice, 3 effects, 4 music, 5 radio, 0-100 [documented], as the engine plays them; past 5, 0 |
@@ -134,8 +134,6 @@ the next UI batch.
 - SetSystemColor: NVForever draws the HUD's alt colour, the terminal and the main menu in
   fixed colours (`reticle.rs`, `terminal/screen.rs`, `main_menu.rs`); interfaces 2, 3 and 5
   are kept by the game (`Jip9State::colours`) for when those read it.
-- The hotkeys: the engine's hotkey slots (`nvf_play::hotkeys`) and the scripts' table
-  (GetHotkeyItem, SetHotkeyItem, this batch) are not one yet.
 - SetMaterialPropertyValue on actors: the actor meshes are spawned by `nvf_assets::actor`,
   which the mirror's material table (read from the reference's MODL) does not cover; an
   actor's body parts read 0.

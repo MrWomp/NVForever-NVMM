@@ -16,12 +16,24 @@ impl Game<'_> {
         self.extra.entry(actor).or_default().furniture = using;
     }
 
+    /// Everyone the game has on furniture (or getting on or off it), the player too, with
+    /// the use, in FormID order. While the lazy `ExtraIndex` is up
+    /// (`ExtraState::refresh_index`), only its list and the references written since are
+    /// looked at, not every `RefExtra`; the use itself is always read from there [design].
+    pub fn furniture_users(&self) -> Vec<(FormId, FurnitureUse)> {
+        if !self.extra.index.initialized {
+            return self.extra.iter().filter_map(|(r, e)| Some((*r, e.furniture?))).collect();
+        }
+        let listed = self.extra.index.on_furniture.union(self.extra.dirty_refs());
+        listed.filter_map(|r| Some((*r, self.extra.get(r)?.furniture?))).collect()
+    }
+
     /// Whether an actor other than `actor` is on (or getting on or off) the furniture
     /// `reference`: the player or any actor the engine seats, not only the AI's own
     /// (`fnv_ai`'s kept furniture). A seat the player took is not free for a Find or Use
     /// Item At package (the G.O.A.T., CG03: Paul went to the desk the player sat at).
     pub fn furniture_used_by_other(&self, actor: FormId, reference: FormId) -> bool {
-        self.extra.iter().any(|(a, e)| *a != actor && e.furniture.is_some_and(|u| u.reference == reference))
+        self.furniture_users().iter().any(|(a, u)| *a != actor && u.reference == reference)
     }
 
     /// A load stands every actor up, the player and each NPC alike: the saved furniture

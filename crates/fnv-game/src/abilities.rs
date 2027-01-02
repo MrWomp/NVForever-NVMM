@@ -553,7 +553,12 @@ impl Game<'_> {
         let mut missing: Vec<FormId> = Vec::new();
         for &s in &x.spells {
             if self.spell_type(s) == Some(SPELL_ABILITY) && !x.dispelled.contains(&s) {
-                let have = have.get_or_insert_with(|| effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source).collect());
+                let have = have.get_or_insert_with(|| {
+                    // One allocation for an actor with no more effects than spells.
+                    let mut have = Vec::with_capacity(x.spells.len());
+                    have.extend(effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source));
+                    have
+                });
                 if !have.contains(&s) {
                     missing.push(s);
                 }

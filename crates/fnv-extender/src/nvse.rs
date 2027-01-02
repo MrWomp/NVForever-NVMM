@@ -706,6 +706,13 @@ const OWN_NAMES: [&str; 12] = [
 /// The extender functions Code Mods may call by name (lower case), on `subject`: the
 /// Pip-Boy toggle, and the families of `Game::invoke_gameplay_extender`.
 pub(crate) fn gameplay_call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
+    // Only the two weapon record getters, with an explicit form or a calling reference.
+    if matches!(name, "getattackdamage" | "getweaponnumprojectiles") {
+        if !(matches!(args, [XVal::Ref(_)]) || args.is_empty() && subject.is_some()) {
+            return Some(Err(format!("{name} needs a weapon form")));
+        }
+        return call(g, &RunCtx::default(), name, subject, args);
+    }
     if name == "togglepipboy" {
         return crate::nvse_jg7::call(g, &RunCtx::default(), name, subject, args);
     }
@@ -777,8 +784,9 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
             // [documented: SetHairLength; SetNPCWeight] the NPC base's LNAM and NAM7.
             "gethairlength" => Some(("LNAM", "")),
             "getnpcweight" => Some(("NAM7", "")),
-            // [observed: nvse-setters, SetObjectHealth 123 then GetBaseHealth 123].
-            "getobjecthealth" => Some(("DATA", "health")),
+            // [observed: nvse-setters, SetObjectHealth 123 then GetBaseHealth 123, on an
+            // item; hypothesis: an actor's Base Health the same way].
+            "getobjecthealth" => Some(("DATA", fnv_game::live_reads::health_field(orig_sig))),
             // A creature's attack damage is not set [observed: atk1, SetAttackDamage 50 on
             // VStreetCrBrahmin2 still reads 0, though the page names creatures].
             "getattackdamage" if orig_sig == Some(*b"CREA") => return Some(Ok(XVal::Num(0.0))),
@@ -798,6 +806,8 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 // and versions: docs/spec-notes/weapon-stat-bridge.md §4.
                 ("setweaponattackanimation", XVal::Num(n)) => XVal::Num(attack_animation_code(*n)),
                 ("setweaponhandgrip", XVal::Num(n)) => XVal::Num(hand_grip_code(*n)),
+                // An actor's Health is a whole number in its record.
+                ("setobjecthealth", XVal::Num(n)) if matches!(orig_sig.as_ref(), Some(b"NPC_" | b"CREA")) => XVal::Num(n.trunc()),
                 _ => v.clone(),
             };
             g.field_overrides.insert((f, format!("{sub}/{path}")), stored.clone());
@@ -894,7 +904,7 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 ("getweight", false) if orig_sig == Some(*b"AMMO") => ("DAT2", "weight"),
                 ("getweight", false) => ("DATA", "weight"),
                 ("getitemvalue", false) => ("DATA", "value"),
-                ("getbasehealth", _) => ("DATA", "health"),
+                ("getbasehealth", _) => ("DATA", fnv_game::live_reads::health_field(orig_sig)),
                 ("getarmorarmorrating", _) => ("DNAM", "dr"),
                 _ => ("DNAM", "dt"),
             };

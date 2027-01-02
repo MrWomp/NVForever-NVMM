@@ -203,6 +203,31 @@ pub struct FunctionTable {
     pub ext_names: HashMap<u16, String>,
     classic_ext_params: HashMap<u16, Vec<ParamEnc>>,
     by_name: HashMap<String, u16>,
+    id: TableId,
+}
+
+/// A number no other table of the process has, a copy included, so that what a decoded call
+/// keeps from one table ([`crate::ir::CallCache`]) is never used with another.
+struct TableId(u64);
+
+impl Default for TableId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        TableId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for TableId {
+    fn clone(&self) -> Self {
+        TableId::default()
+    }
+}
+
+/// The same text for every table: two tables of one catalogue print alike.
+impl std::fmt::Debug for TableId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableId")
+    }
 }
 
 /// [`FunctionTable::ext_names`] from [`OPCODES_JSON`]: names in sorted order, so of two
@@ -515,6 +540,12 @@ impl FunctionTable {
         self.ext_names.get(&opcode).map(String::as_str)
     }
 
+    /// This table's own number ([`TableId`]). `unnumbered` must not change once scripts
+    /// have run with the table.
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
+    }
+
     pub fn get(&self, opcode: u16) -> Option<&Function> {
         self.functions.get(&opcode)
     }
@@ -527,11 +558,19 @@ impl FunctionTable {
     /// Encoding of parameter `position` (0-based) of `opcode`; unknown opcodes and
     /// positions beyond the list are tagged values.
     pub fn param_enc(&self, opcode: u16, position: usize) -> ParamEnc {
-        let Some(function) = self.get(opcode) else { return ParamEnc::Value };
+        self.param_enc_ref(opcode, position).clone()
+    }
+
+    /// [`Self::param_enc`] without a copy of an enumeration's name: the VM asks for every
+    /// argument of every call in an extended expression.
+    pub(crate) fn param_enc_ref(&self, opcode: u16, position: usize) -> &ParamEnc {
+        static VALUE: ParamEnc = ParamEnc::Value;
+        static STRING: ParamEnc = ParamEnc::String;
+        let Some(function) = self.get(opcode) else { return &VALUE };
         if function.native_decode_deferred && function.params.get(position).is_some_and(|param| param.kind == "string") {
-            return ParamEnc::String;
+            return &STRING;
         }
-        function.encodings.get(position).cloned().unwrap_or(ParamEnc::Value)
+        function.encodings.get(position).unwrap_or(&VALUE)
     }
 
     /// Catalogue name of an extender with a classic parameter layout we can decode.

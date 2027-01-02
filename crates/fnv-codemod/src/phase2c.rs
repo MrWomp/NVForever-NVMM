@@ -9,7 +9,10 @@
 
 use crate::modifiers::{BlendMode, LayerName, OwnerScope};
 use crate::owned_handles::HandleToken;
-use crate::phase2a::{validate_asset_path, validate_positive_max, validate_range, validate_vec3};
+use crate::phase2a::{
+    validate_asset_path, validate_model_asset_path, validate_positive_max, validate_range,
+    validate_vec3,
+};
 use crate::runtime::ScopeEvent;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +56,9 @@ pub const MAX_PROMPT_VERB_BYTES: usize = 64;
 pub const MAX_PATROL_WAYPOINTS: usize = 64;
 pub const MAX_NPC_FACTIONS: usize = 16;
 pub const MAX_NPC_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_TEXT_CHARS: usize = 120;
+pub const MAX_CONTAINER_RULES: usize = 1024;
 pub const MAX_FACTION_RELATIONS: usize = 32;
 pub const MAX_ENCOUNTER_BASES: usize = 16;
 pub const MAX_ENCOUNTER_ALIVE: u16 = 32;
@@ -71,7 +77,11 @@ pub const MAX_ARMOR_RATING: f32 = 1000.0;
 pub const MAX_WEIGHT: f32 = 10_000.0;
 pub const MAX_LIGHT_RADIUS: f32 = 20_000.0;
 
-pub const MODEL_ASSET_EXTS: &[&str] = &[".glb", ".gltf", ".nif"];
+/// Allowed package model extensions under `assets/` (leading dots required) from API `0.4.1` on.
+/// API `< 0.4.1` preserves legacy acceptance of `assets/...nif` (with a warning);
+/// `game:/` paths additionally accept `.nif` on `api >= 0.4.1` (#8779), and
+/// legacy bare `meshes\...nif` / `meshes/...nif` paths remain accepted below.
+pub const MODEL_ASSET_EXTS: &[&str] = &[".glb", ".gltf"];
 pub const AUDIO_ASSET_EXTS: &[&str] = &[".wav", ".ogg"];
 
 // ---------------------------------------------------------------------------
@@ -295,6 +305,8 @@ pub struct NpcFactionRank {
 pub struct NpcDef {
     pub key: String,
     pub clone_from: Option<u32>,
+    /// A loaded NPC base to use for appearance only. The clone remains the fallback.
+    pub face_from: Option<u32>,
     pub name: String,
     pub race: Option<u32>,
     pub female: bool,
@@ -313,6 +325,24 @@ pub struct WorldObjectDef {
     pub model: Option<String>,
     pub light_radius: Option<f32>,
     pub light_color: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerItemRule {
+    pub item: u32,
+    /// Maximum in the container, including items already there.
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerRules {
+    /// An empty list blocks all deposits. None allows every item.
+    pub only: Option<Vec<ContainerItemRule>>,
+    pub text: Option<String>,
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -568,8 +598,10 @@ pub fn validate_optional_model_path(model: Option<&str>) -> Result<(), String> {
                 }
             }
         }
-        // Allow vanilla data-relative NIF paths (`meshes\...`) or sandboxed package-local
-        // `.glb`/`.gltf`/`.nif` assets under `assets/...`.
+        // Allow legacy bare data-relative NIF paths (`meshes\...` / `meshes/...`),
+        // sandboxed package-local `.glb`/`.gltf` assets under `assets/...` (no package
+        // `.nif`, matching the renderer #8779), or `game:/...` (`.glb`/`.gltf`/`.nif`
+        // gated on `api >= 0.4.1`, #8779).
         let lower = path.to_ascii_lowercase();
         if lower.starts_with("meshes\\") || lower.starts_with("meshes/") {
             if path.len() > 260
@@ -584,14 +616,36 @@ pub fn validate_optional_model_path(model: Option<&str>) -> Result<(), String> {
             }
             return Ok(());
         }
-        if crate::phase2a::is_game_asset_path(path) && lower.ends_with(".nif") {
-            return Err(format!(
-                "game:/ .nif models are not loaded yet for content forms (use a glTF asset; see #8779): `{path}`"
-            ));
+        // Backward compatibility: keep accepting package `assets/...nif` below API 0.4.1
+        // (with a warning) while refusing it from API 0.4.1 on to match the renderer (#8779).
+        let allow_legacy_pkg_nif = crate::phase2a::current_asset_api()
+            .is_none_or(|api| api < crate::ApiVersion::V041);
+        if allow_legacy_pkg_nif && lower.starts_with("assets/") && lower.ends_with(".nif") {
+            let res = validate_asset_path(path, &[".nif"], false, "model");
+            if res.is_ok() {
+                tracing::warn!(
+                    "codemod: package `.nif` model `{path}` is deprecated and rejected from API 0.4.1 on (#8779)"
+                );
+            }
+            return res;
         }
-        validate_asset_path(path, MODEL_ASSET_EXTS, true, "model")?;
+        validate_model_asset_path(path, MODEL_ASSET_EXTS, true, "model")?;
     }
     Ok(())
+}
+
+/// Reject `game:/...nif` on item kinds whose renderer does not draw them yet (#8779),
+/// then delegate to [`validate_optional_model_path`].
+fn validate_unrendered_item_model_path(model: Option<&str>, kind: &str) -> Result<(), String> {
+    if let Some(path) = model {
+        if crate::phase2a::is_game_asset_path(path) && path.to_ascii_lowercase().ends_with(".nif")
+        {
+            return Err(format!(
+                "game:/ .nif models are not loaded yet for {kind} forms (use a glTF asset; see #8779): `{path}`"
+            ));
+        }
+    }
+    validate_optional_model_path(model)
 }
 
 pub fn validate_optional_audio_path(audio: Option<&str>) -> Result<(), String> {
@@ -609,7 +663,7 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
     }
     match spec {
         RuntimeFormSpec::Weapon(d) => {
-            validate_optional_model_path(d.model.as_deref())?;
+            validate_unrendered_item_model_path(d.model.as_deref(), "weapon")?;
             if d.ammo == Some(0) {
                 return Err("weapon ammo must be non-zero when provided".to_string());
             }
@@ -638,7 +692,7 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Armor(d) => {
-            validate_optional_model_path(d.model.as_deref())?;
+            validate_unrendered_item_model_path(d.model.as_deref(), "armor")?;
             if let Some(v) = d.dt {
                 validate_range(v, 0.0, MAX_ARMOR_RATING, "dt")?;
             }
@@ -650,7 +704,7 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Consumable(d) => {
-            validate_optional_model_path(d.model.as_deref())?;
+            validate_unrendered_item_model_path(d.model.as_deref(), "consumable")?;
             if let Some(v) = d.heal_hp {
                 validate_range(v, -10_000.0, 10_000.0, "heal_hp")?;
             }
@@ -659,7 +713,7 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Misc(d) => {
-            validate_optional_model_path(d.model.as_deref())?;
+            validate_unrendered_item_model_path(d.model.as_deref(), "misc")?;
             if let Some(v) = d.weight {
                 validate_range(v, 0.0, MAX_WEIGHT, "weight")?;
             }
@@ -703,6 +757,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Npc(d) => {
+            if d.face_from == Some(0) {
+                return Err("face_from must be a non-zero NPC base".to_string());
+            }
             if d.race == Some(0) {
                 return Err("npc race must be non-zero when provided".to_string());
             }
@@ -727,6 +784,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
                 if item.item == 0 || item.count == 0 {
                     return Err("npc inventory item and count must be non-zero".to_string());
                 }
+                if d.face_from.is_some() && i32::try_from(item.count).is_err() {
+                    return Err("npc inventory count exceeds i32::MAX".to_string());
+                }
             }
         }
         RuntimeFormSpec::WorldObject(d) => {
@@ -746,6 +806,41 @@ pub fn validate_spawn_ref_spec(spec: &SpawnRefSpec) -> Result<(), String> {
     validate_vec3(spec.position, "position")?;
     validate_vec3(spec.rotation, "rotation")?;
     validate_range(spec.scale, MIN_SCALE, MAX_SCALE, "scale")?;
+    Ok(())
+}
+
+pub fn validate_container_rules(rules: &ContainerRules) -> Result<(), String> {
+    let only = rules.only.as_deref().unwrap_or_default();
+    if only.len() > MAX_CONTAINER_RULE_ITEMS {
+        return Err(format!(
+            "at most {MAX_CONTAINER_RULE_ITEMS} container items"
+        ));
+    }
+    for (i, row) in only.iter().enumerate() {
+        if row.item == 0 || only[..i].iter().any(|r| r.item == row.item) {
+            return Err("container item IDs must be non-zero and unique".into());
+        }
+    }
+    let texts = [&rules.text, &rules.quest_text, &rules.weight_text];
+    for text in texts
+        .into_iter()
+        .chain(only.iter().map(|r| &r.text))
+        .flatten()
+    {
+        if text.trim().is_empty()
+            || text.chars().count() > MAX_CONTAINER_RULE_TEXT_CHARS
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(format!(
+                "expected one line of 1 to {MAX_CONTAINER_RULE_TEXT_CHARS} characters"
+            ));
+        }
+    }
+    if rules.max_weight.is_some_and(|w| !w.is_finite() || w < 0.0) {
+        return Err("max_weight must be finite and non-negative".into());
+    }
     Ok(())
 }
 
@@ -1012,6 +1107,12 @@ pub enum Phase2cCommand {
         owner: OwnerScope,
         actor: u32,
     },
+    SetContainerRules {
+        owner: OwnerScope,
+        container: u32,
+        base: u32,
+        rules: Option<ContainerRules>,
+    },
     SetCompanion {
         owner: OwnerScope,
         actor: u32,
@@ -1179,6 +1280,21 @@ pub trait Phase2cHost: Send + Sync {
     /// Allocate a dynamic world reference FormID for `spawn-world-ref`.
     fn allocate_world_ref(&self, base: u32) -> Result<u32, String>;
 
+    /// Translate a live spawn alias and identify its handle, if any.
+    fn container_target(&self, _owner: &OwnerScope, id: u32) -> Option<(u32, Option<HandleToken>)> {
+        Some((id, None))
+    }
+
+    /// The current definition must still be held by the caller.
+    fn container_token(&self, _owner: &OwnerScope, _base: u32) -> Option<HandleToken> {
+        None
+    }
+
+    /// References with committed rules, for the per-call capacity check.
+    fn ruled_containers(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Deliver committed commands and scope events in exact chronological order.
     fn apply_actions(&self, actions: &[Phase2cAction]);
 
@@ -1245,6 +1361,24 @@ impl RecordingPhase2cHost {
 }
 
 impl Phase2cHost for RecordingPhase2cHost {
+    fn container_token(&self, owner: &OwnerScope, base: u32) -> Option<HandleToken> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.actions.iter().rev().find_map(|action| match action {
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: who,
+                form_id,
+                token,
+                spec,
+            }) if *form_id == base
+                && who == owner
+                && spec.kind() == RuntimeFormKind::WorldContainer =>
+            {
+                Some(*token)
+            }
+            _ => None,
+        })
+    }
+
     fn allocate_runtime_form(
         &self,
         mod_id: &str,

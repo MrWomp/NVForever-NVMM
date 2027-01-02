@@ -403,12 +403,13 @@ pub struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    /// `hair` when the race lists it (or lists none) and it is for that sex, else the
-    /// race's default hair for the sex (`Self::resolve_changed`).
+    /// `hair` when the race lists it (an empty list holds none) and it is for that sex, else the
+    /// race's default hair for the sex, which may be none [observed: docs/spec-notes/actors.md
+    /// §4.4].
     fn valid_hair(&self, hair: Option<FormId>, race: Option<FormId>, female: bool) -> Option<FormId> {
         let Some(race) = race.and_then(|r| self.actors.races.get(&r)) else { return hair };
         let Some(h) = hair else { return race.default_hair[usize::from(female)] };
-        let listed = race.hairs.is_empty() || race.hairs.contains(&h);
+        let listed = race.hairs.contains(&h);
         let sex_ok = self.actors.hairs.get(&h).is_none_or(|d| if female { !d.choosable.not_female } else { !d.choosable.not_male });
         if listed && sex_ok {
             Some(h)
@@ -437,11 +438,12 @@ impl<'a> Resolver<'a> {
     }
 
     /// [`Self::resolve_as`] with a script's race or sex change on top (AgeRace,
-    /// SexChange). The new race's head, body and race FaceGen are drawn; a hair the new
-    /// race does not list (RACE HNAM) or that is not for the new sex (HAIR Not Male, Not
+    /// SexChange). The new race's head, body and race FaceGen are drawn; as for every NPC, a
+    /// hair the race does not list (RACE HNAM) or that is not for the sex (HAIR Not Male, Not
     /// Female) gives way to the race's default hair for that sex [documented: GECK wiki
-    /// SexChange and AgeRace notes, "invalid hair falls back to default"; hypothesis: what
-    /// makes a hair invalid]. A chosen look (the player's) keeps its hair.
+    /// SexChange and AgeRace notes, "invalid hair falls back to default"; observed: what
+    /// makes a hair invalid, docs/spec-notes/actors.md §4.4]. A chosen look (the player's)
+    /// keeps its hair.
     pub fn resolve_changed(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, change: Change) -> Result<Appearance, ResolveError> {
         self.resolve_changed_at(base, reference, wearing, look, change, LevelAt::plain(DISPLAY_LEVEL))
     }
@@ -509,21 +511,22 @@ impl<'a> Resolver<'a> {
             }
             None => (traits, model),
         };
-        let (changed_traits, changed_model);
-        let (traits, model) = if change.is_none() {
-            (traits, model)
+        let changed_traits;
+        let traits = if change.is_none() {
+            traits
         } else {
             changed_traits = Npc { race: change.race.or(traits.race), female: change.female.unwrap_or(traits.female), ..traits.clone() };
-            let mut m = model.clone();
-            if look.is_none() {
-                m.hair = self.valid_hair(m.hair, changed_traits.race, changed_traits.female);
-            }
-            changed_model = m;
-            (&changed_traits, &changed_model)
+            &changed_traits
         };
 
         let race_id = traits.race.ok_or(ResolveError::NoRace(traits.id))?;
         let race = self.actors.races.get(&race_id).ok_or(ResolveError::UnknownRace(race_id))?;
+        // An NPC's hair and eyes as the original draws them (actors.md §4.4, §4.6); a chosen
+        // look (the player's) is drawn as chosen, without hair bald.
+        let (hair, eyes) = match look {
+            Some(_) => (model.hair, model.eyes),
+            None => (self.valid_hair(model.hair, traits.race, traits.female), model.eyes.or_else(|| race.eyes.first().copied())),
+        };
         let female = traits.female;
         let sex = usize::from(female);
         // Skeleton (§2.2): an NPC_ naming no skeleton or the editor placeholder
@@ -661,9 +664,9 @@ impl<'a> Resolver<'a> {
             }
         }
         let head_covered = covered & slot::HEAD != 0;
-        let eye_texture = model.eyes.and_then(|e| self.actors.eyes.get(&e)).and_then(|e| e.texture.as_deref()).map(texture_path);
+        let eye_texture = eyes.and_then(|e| self.actors.eyes.get(&e)).and_then(|e| e.texture.as_deref()).map(texture_path);
         if !head_covered {
-            let eye_override = model.eyes.and_then(|e| eye_meshes.and_then(|m| m.get(&e)));
+            let eye_override = eyes.and_then(|e| eye_meshes.and_then(|m| m.get(&e)));
             for p in &race.head[sex] {
                 let role = format!("head:{}", head_part_name(p.index));
                 // The eye texture comes from the actor's EYES (the race's eye parts have
@@ -678,7 +681,7 @@ impl<'a> Resolver<'a> {
                 if let Some(path) = custom {
                     parts.push(Part {
                         role,
-                        form: model.eyes.unwrap_or(race_id),
+                        form: eyes.unwrap_or(race_id),
                         model: mesh_path(path),
                         texture,
                     });
@@ -695,14 +698,8 @@ impl<'a> Resolver<'a> {
         // Hair (§2.4): gone with the head; under headgear covering Hat, the hair model's
         // `Hat` shape; replaced (e.g. a wig) when Hair is covered without Hat.
         // SetPCYoung forces the race's default hair for the sex [documented: GECK wiki
-        // SetPCYoung]; otherwise a chosen look without hair is bald, not the race's default.
-        let hair = if change.young {
-            race.default_hair[sex]
-        } else if look.is_some() {
-            model.hair
-        } else {
-            model.hair.or(race.default_hair[sex])
-        };
+        // SetPCYoung].
+        let hair = if change.young { race.default_hair[sex] } else { hair };
         let hat = covered & slot::HAT != 0;
         if !head_covered && (hat || covered & slot::HAIR == 0) {
             if let Some((id, h)) = hair.and_then(|id| Some((id, self.actors.hairs.get(&id)?))) {

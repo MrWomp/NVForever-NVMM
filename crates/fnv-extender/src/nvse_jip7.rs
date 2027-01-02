@@ -700,6 +700,11 @@ impl NvseJip7Own for Game<'_> {
                         ov.weight = Some(w);
                     });
                 }
+                if let Some(v) = self.world.effective_worth(source) {
+                    self.world.mutate_item_override(clone, |ov| {
+                        ov.value = Some(v);
+                    });
+                }
                 self.set_ammo_effects(clone, t.effects);
             }
             Some(sig) if &sig == b"AMEF" => {

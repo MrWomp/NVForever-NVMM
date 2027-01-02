@@ -27,6 +27,8 @@ pub struct FieldOverrides {
     pub icon_keys: std::collections::HashSet<(FormId, String)>,
     /// [`next_revision`] at the last change of an icon key; 0 before any.
     pub icon_rev: u64,
+    shell_casing_keys: std::collections::BTreeSet<FormId>,
+    shell_casing_rev: u64,
 }
 
 /// The owner [`extender_registry`] names for a function the script VM, `Game::ext_call`'s
@@ -132,6 +134,28 @@ pub fn extender_registry() -> &'static [(&'static str, &'static str)] {
 }
 
 impl Game<'_> {
+    /// [design] Revision of session MOD2 edits, including non-weapon model edits.
+    pub fn weapon_shell_casing_revision(&self) -> u64 {
+        self.field_overrides.shell_casing_rev
+    }
+
+    /// [design] Only weapon records and their aliases use MOD2 for casings.
+    pub fn weapon_shell_casing_changes(&self) -> std::collections::BTreeSet<FormId> {
+        self.field_overrides.shell_casing_keys.iter().copied()
+            .filter(|&id| self.data.sig(self.unclone(id)) == Some(*b"WEAP"))
+            .collect()
+    }
+
+    /// [design] None keeps authored MOD2. Some(None) explicitly suppresses ejection.
+    pub fn weapon_shell_casing_model(&self, weapon: FormId) -> Option<Option<&str>> {
+        if self.data.sig(self.unclone(weapon)) != Some(*b"WEAP") {
+            return None;
+        }
+        let XVal::Str(path) = self.combat_override(weapon, "MOD2/")? else { return None };
+        let path = path.trim();
+        Some((!path.is_empty()).then_some(path))
+    }
+
     /// Effective `DNAM/flags1` bitmask for a `WEAP` (session override first, else
     /// authored record; `0` when the weapon has no `DNAM`), or `None` for non-weapons.
     pub fn weapon_flags1(&self, weapon: FormId) -> Option<u8> {
@@ -202,6 +226,8 @@ impl Default for FieldOverrides {
             ammo_stat_rev: 0,
             icon_keys: std::collections::HashSet::new(),
             icon_rev: 0,
+            shell_casing_keys: Default::default(),
+            shell_casing_rev: 0,
         }
     }
 }
@@ -253,6 +279,10 @@ impl FieldOverrides {
             self.icon_keys.insert(k.clone());
             self.icon_rev = next_revision();
         }
+        if k.1 == "MOD2/" && self.map.get(&k) != Some(&v) {
+            self.shell_casing_keys.insert(k.0);
+            self.shell_casing_rev = next_revision();
+        }
         let prev = self.map.insert(k, v);
         if is_wm {
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -273,6 +303,9 @@ impl FieldOverrides {
             self.weapon_model_keys.remove(k);
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             self.weapon_model_rev = next_revision();
+        }
+        if k.1 == "MOD2/" && self.shell_casing_keys.remove(&k.0) {
+            self.shell_casing_rev = next_revision();
         }
         if self.icon_keys.remove(k) {
             self.icon_rev = next_revision();

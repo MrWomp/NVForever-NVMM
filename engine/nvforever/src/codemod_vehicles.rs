@@ -10,6 +10,7 @@
 
 use bevy::prelude::*;
 use nvf_codemods::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+use nvf_codemods::codemod_p2a::fnv_codemod::phase2d::{ModelForward, ModelTransform};
 use nvf_codemods::codemod_p2a::Phase2aBridge;
 use nvf_codemods::codemod_p2d::{PartTransform, Phase2dBridge};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,8 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 const VEHICLE_VATS_REF_BASE: u32 = 0x7E90_0000;
 
 struct RenderedVehicle {
+    model_rot: Quat,
+    model_scale: f32,
     root: Entity,
     asset: String,
+    is_nif: bool,
     parts: BTreeMap<String, (Entity, Transform)>,
     ref_id: u32,
     last_collider_pos: [f32; 3],
@@ -53,6 +57,32 @@ pub struct CodemodVehiclesRenderState {
     next_ref_seq: u32,
 }
 
+impl CodemodVehiclesRenderState {
+    #[cfg(test)]
+    pub(crate) fn preview_fixture(token: HandleToken, root: Entity, node: Entity) -> Self {
+        let mut state = Self::default();
+        state.vehicles.insert(token, RenderedVehicle {
+            model_rot: Quat::IDENTITY,
+            model_scale: 1.0,
+            root,
+            asset: "assets/a.glb".into(),
+            is_nif: false,
+            parts: BTreeMap::from([("hood".into(), (node, Transform::IDENTITY))]),
+            ref_id: 0,
+            last_collider_pos: [0.0; 3],
+        });
+        state
+    }
+
+    pub(crate) fn preview_target(&self, token: HandleToken, node: Option<&str>) -> Option<Entity> {
+        let vehicle = self.vehicles.get(&token)?;
+        match node {
+            Some(name) => vehicle.parts.get(name).map(|part| part.0),
+            None => Some(vehicle.root),
+        }
+    }
+}
+
 fn view_rotation(q: [f32; 4]) -> Quat {
     let raw = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
     let game_q = if raw.length_squared() > 1e-8 {
@@ -64,17 +94,74 @@ fn view_rotation(q: [f32; 4]) -> Quat {
     (z_to_y * game_q * z_to_y.conjugate()).normalize()
 }
 
-fn chassis_transform(pos: [f32; 3], rot: [f32; 4]) -> Transform {
+// The two hubs can be children of different axles. Stop before the chassis,
+// whose transform places the whole model in the world.
+fn wheel_delta(world: &World, root: Entity, parts: &BTreeMap<String, (Entity, Transform)>) -> Option<Vec3> {
+    let position = |name: &str| -> Option<Vec3> {
+        let mut node = parts.get(name)?.0;
+        let mut point = Vec3::ZERO;
+        while node != root {
+            point = world.get::<Transform>(node)?.transform_point(point);
+            node = world.get::<ChildOf>(node)?.parent();
+        }
+        Some(point)
+    };
+    Some(position("wheel_fl")? - position("wheel_rl")?)
+}
+
+/// Detect `.glb` axis orientation and metre-vs-game-unit scale ONCE from wheel hub markers.
+fn detect_model_convention(delta: Option<Vec3>) -> (Quat, f32) {
+    if let Some(delta) = delta {
+        let (dx, dz) = (delta.x, delta.z);
+        let span = dx.abs().max(dz.abs());
+        let rot = if dx.abs() > dz.abs() && dx > 0.0 {
+            // +X forward in glTF -> rotate +90 deg around Bevy +Y to align with Bevy -Z (engine +Y).
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)
+        } else {
+            Quat::IDENTITY
+        };
+        let scale = if span > 0.2 && span < 15.0 { 70.0 } else { 1.0 };
+        return (rot, scale);
+    }
+    (Quat::IDENTITY, 1.0)
+}
+
+/// The model's scale and facing: what its mod set (`vehicles.set-model-transform`), and the
+/// guess from its wheel nodes for whatever it left out.
+fn model_convention(
+    delta: Option<Vec3>,
+    set: &ModelTransform,
+) -> (Quat, f32) {
+    let (detected_rot, detected_scale) = detect_model_convention(delta);
+    // Each rotation turns the model's forward axis onto Bevy -Z (engine +Y).
+    let rot = match set.forward {
+        None => detected_rot,
+        Some(ModelForward::NegZ) => Quat::IDENTITY,
+        Some(ModelForward::PosX) => Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::NegX) => Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::PosZ) => Quat::from_rotation_y(std::f32::consts::PI),
+    };
+    (rot, set.scale.unwrap_or(detected_scale))
+}
+
+fn chassis_transform(pos: [f32; 3], rot: [f32; 4], model_rot: Quat, model_scale: f32) -> Transform {
     Transform {
         translation: nvf_play::space::to_bevy(pos),
-        rotation: view_rotation(rot),
-        scale: Vec3::ONE,
+        rotation: (view_rotation(rot) * model_rot).normalize(),
+        scale: Vec3::splat(model_scale),
     }
 }
 
-fn apply_part_override(base: Transform, ov: PartTransform) -> Transform {
-    let delta_pos = nvf_play::space::to_bevy(ov.local_pos);
-    let delta_rot = view_rotation(ov.local_rot);
+fn apply_part_override(
+    base: Transform,
+    ov: PartTransform,
+    model_rot: Quat,
+    model_scale: f32,
+) -> Transform {
+    let inv_rot = model_rot.conjugate();
+    let inv_scale = if model_scale > 1e-4 { 1.0 / model_scale } else { 1.0 };
+    let delta_pos = (inv_rot * nvf_play::space::to_bevy(ov.local_pos)) * inv_scale;
+    let delta_rot = (inv_rot * view_rotation(ov.local_rot) * model_rot).normalize();
     let scale = Vec3::new(
         base.scale.x * ov.local_scale[0],
         base.scale.y * ov.local_scale[1],
@@ -89,22 +176,28 @@ fn apply_part_override(base: Transform, ov: PartTransform) -> Transform {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_vehicles(
-    (bridge2d, bridge2a, p4b): (
+    (bridge2d, bridge2a, p4b, mut staged): (
         Option<Res<Phase2dBridge>>,
         Option<Res<Phase2aBridge>>,
         Option<Res<nvf_codemods::codemod_p4b::Phase4bBridge>>,
+        Option<ResMut<nvf_play::phys::StagedPhys>>,
     ),
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     mut state: ResMut<CodemodVehiclesRenderState>,
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
+    (mut pbr_materials, mut asset_cache): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    ),
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge2d) = bridge2d else { return };
-    let snapshot = bridge2d.render_snapshot();
+    let mut assets = nif_ctx.into_assets();
+    let mut snapshot = bridge2d.render_snapshot();
+    // One that waits in another place is not here to be seen or hit.
+    snapshot.retain(|v| !v.away);
     let active_tokens: BTreeSet<HandleToken> = snapshot.iter().map(|v| v.token).collect();
 
     // 1. Despawn retired or unloaded vehicles cleanly.
@@ -120,6 +213,10 @@ pub fn drive_vehicles(
             if let Some(phys) = phys.as_deref_mut() {
                 phys.world.remove_ref(rv.ref_id);
             }
+            // Left behind a seamless door, the box is in that place's world.
+            if let Some(beyond) = staged.as_deref_mut().and_then(|s| s.0.as_deref_mut()) {
+                beyond.world.remove_ref(rv.ref_id);
+            }
         }
         if let Some(p4b) = p4b.as_deref() {
             p4b.unbind_vehicle_ref(tok);
@@ -128,9 +225,11 @@ pub fn drive_vehicles(
 
     // 2. Spawn new vehicles and sync chassis + articulated part transforms.
     for item in snapshot {
-        let tf = chassis_transform(item.pos, item.rot);
+        let tf = chassis_transform(item.pos, item.rot, Quat::IDENTITY, 1.0);
         let needs_spawn = match state.vehicles.get(&item.token) {
-            Some(existing) => existing.asset != item.asset,
+            Some(existing) => existing.asset != item.asset || p4b.as_deref().is_some_and(|bridge| {
+                !bridge.update_vehicle_pose(item.token, item.phys_id, existing.ref_id, item.pos)
+            }),
             None => true,
         };
         if needs_spawn {
@@ -144,10 +243,42 @@ pub fn drive_vehicles(
                 }
             }
             let lower = item.asset.to_ascii_lowercase();
-            let (root, parts) = if (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+            let is_nif = crate::codemod_content::is_game_nif_asset_path(&item.asset);
+            let (root, parts) = if is_nif {
+                match crate::codemod_content::spawn_game_nif_with_vis(
+                    &mut commands,
+                    &mut assets,
+                    &item.asset,
+                    tf,
+                    Visibility::Visible,
+                    None,
+                ) {
+                    Ok((e, spawned_parts)) => {
+                        commands
+                            .entity(e)
+                            .insert(crate::place_layers::InCurrentPlace);
+                        (
+                            e,
+                            spawned_parts
+                                .into_iter()
+                                .map(|(k, (ent, part_tf, _))| (k, (ent, part_tf)))
+                                .collect(),
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            "codemod[vehicles]: failed to load NIF {} for mod {}: {e}",
+                            item.asset, item.mod_id
+                        );
+                        bridge2d.report_load_failed(item.token);
+                        continue;
+                    }
+                }
+            } else if (lower.ends_with(".glb") || lower.ends_with(".gltf"))
                 && bridge2a.is_some()
             {
                 let b2a = bridge2a.as_deref().unwrap();
+                let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
                 match crate::codemod_gltf::load_and_spawn_gltf(
                     &mut commands,
                     b2a,
@@ -157,11 +288,11 @@ pub fn drive_vehicles(
                     tf,
                     Visibility::Visible,
                     asset_cache.as_deref_mut(),
-                    &mut meshes,
+                    meshes,
                     &mut materials,
                     pbr_materials.as_deref_mut(),
-                    &mut images,
-                    inverse_bindposes.as_deref_mut(),
+                    images,
+                    inverse_bindposes,
                 ) {
                     Ok(spawned) => spawned,
                     Err(e) => {
@@ -174,7 +305,7 @@ pub fn drive_vehicles(
                     }
                 }
             } else {
-                let mesh_h = meshes.add(
+                let mesh_h = assets.meshes_mut().add(
                     crate::codemod_vfx::procedural_mesh(&item.asset)
                         .unwrap_or_else(|| Mesh::from(Cuboid::new(96.0, 48.0, 180.0))),
                 );
@@ -194,6 +325,25 @@ pub fn drive_vehicles(
                     .id();
                 (e, BTreeMap::new())
             };
+            if let Some(model) = item.model {
+                // ChildOf and the node transforms exist once the spawn commands have run.
+                let token = item.token;
+                commands.queue(move |world: &mut World| {
+                    world.resource_scope(|world, mut state: Mut<CodemodVehiclesRenderState>| {
+                        let Some(rv) = state.vehicles.get_mut(&token).filter(|v| v.root == root) else { return };
+                        let delta = if !rv.is_nif && (model.scale.is_none() || model.forward.is_none()) {
+                            wheel_delta(world, root, &rv.parts)
+                        } else {
+                            None
+                        };
+                        (rv.model_rot, rv.model_scale) = model_convention(delta, &model);
+                        if let Some(mut chassis) = world.get_mut::<Transform>(root) {
+                            chassis.rotation = (tf.rotation * rv.model_rot).normalize();
+                            chassis.scale = Vec3::splat(rv.model_scale);
+                        }
+                    });
+                });
+            }
             let ref_id = VEHICLE_VATS_REF_BASE.wrapping_add(state.next_ref_seq);
             state.next_ref_seq = state.next_ref_seq.wrapping_add(1);
             if let Some(phys) = phys.as_deref_mut() {
@@ -206,13 +356,17 @@ pub fn drive_vehicles(
             }
             if let Some(p4b) = p4b.as_deref() {
                 p4b.bind_vehicle_ref(item.token, ref_id);
+                p4b.bind_vehicle_body(item.phys_id, ref_id);
                 p4b.update_bound_object_pose(ref_id, item.pos);
             }
             state.vehicles.insert(
                 item.token,
                 RenderedVehicle {
+                    model_rot: Quat::IDENTITY,
+                    model_scale: 1.0,
                     root,
                     asset: item.asset,
+                    is_nif,
                     parts,
                     ref_id,
                     last_collider_pos: item.pos,
@@ -221,9 +375,6 @@ pub fn drive_vehicles(
         }
 
         if let Some(rv) = state.vehicles.get_mut(&item.token) {
-            if let Some(p4b) = p4b.as_deref() {
-                p4b.update_bound_object_pose(rv.ref_id, item.pos);
-            }
             let dx = item.pos[0] - rv.last_collider_pos[0];
             let dy = item.pos[1] - rv.last_collider_pos[1];
             let dz = item.pos[2] - rv.last_collider_pos[2];
@@ -238,12 +389,12 @@ pub fn drive_vehicles(
                 rv.last_collider_pos = item.pos;
             }
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
-                *root_tf = tf;
+                *root_tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
             }
             for (part_name, (entity, base_tf)) in &rv.parts {
                 if let Some(ov) = item.part_transforms.get(part_name) {
                     if let Ok(mut part_tf) = transforms.get_mut(*entity) {
-                        *part_tf = apply_part_override(*base_tf, *ov);
+                        *part_tf = apply_part_override(*base_tf, *ov, rv.model_rot, rv.model_scale);
                     }
                 }
             }
@@ -254,6 +405,32 @@ pub fn drive_vehicles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mod_model_transform_needs_no_wheel_nodes_and_unset_fields_keep_the_guess() {
+        assert_eq!(model_convention(None, &ModelTransform::default()), (Quat::IDENTITY, 1.0));
+        for (forward, axis) in [
+            (ModelForward::PosX, Vec3::X),
+            (ModelForward::NegX, Vec3::NEG_X),
+            (ModelForward::PosZ, Vec3::Z),
+            (ModelForward::NegZ, Vec3::NEG_Z),
+        ] {
+            let set = ModelTransform { scale: Some(70.0), forward: Some(forward) };
+            let (rot, scale) = model_convention(None, &set);
+            assert_eq!(scale, 70.0);
+            assert!((rot * axis - Vec3::NEG_Z).length() < 1e-5, "{forward:?}");
+        }
+        // Metre +X wheel nodes: a scale alone keeps the detected facing, and vice versa.
+        let delta = Some(Vec3::X * 3.07);
+        let detected = detect_model_convention(delta);
+        assert!((detected.0 * Vec3::X - Vec3::NEG_Z).length() < 1e-5);
+        assert_eq!(model_convention(delta, &ModelTransform::default()), detected);
+        let scaled = model_convention(delta, &ModelTransform { scale: Some(35.0), forward: None });
+        assert_eq!(scaled, (detected.0, 35.0));
+        let facing = ModelTransform { scale: None, forward: Some(ModelForward::NegZ) };
+        assert_eq!(model_convention(delta, &facing), (Quat::IDENTITY, 70.0));
+        assert_eq!(detect_model_convention(Some(Vec3::NEG_Z * 3.0)), (Quat::IDENTITY, 70.0));
+    }
+
     use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
         InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
     };
@@ -267,6 +444,89 @@ mod tests {
     use nvf_codemods::codemod_p2a::fnv_codemod::ScopeEvent;
 
     #[test]
+    fn nested_wheel_markers_set_the_chassis_on_first_draw_and_stay_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        // The hubs coincide in their own axle frames. In model space their
+        // separation is +3 along X after the common parent's scale and turn.
+        std::fs::write(assets.join("cart.gltf"), r#"{
+            "asset":{"version":"2.0"},
+            "scenes":[{"nodes":[0]}],
+            "nodes":[
+                {"mesh":0,"scale":[0.1,0.1,0.1],"rotation":[0,0.70710678,0,0.70710678],"children":[1,2]},
+                {"translation":[0,0,15],"children":[3]},
+                {"translation":[0,0,-15],"children":[4]},
+                {"name":"wheel_fl"},{"name":"wheel_rl"}
+            ],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]
+        }"#).unwrap();
+        let assets_bridge = Phase2aBridge::default();
+        assets_bridge.register_package_root("driver", dir.path().to_path_buf());
+        let vehicles = Phase2dBridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "driver", InstanceGeneration(1), TierKind::Gameplay);
+        let apply = |command| vehicles.apply_actions(&[Phase2dAction::Command { owner: owner.clone(), command }]);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: VehicleSpec {
+                vehicle_key: "cart".into(), name: "Cart".into(), asset: "assets/cart.gltf".into(),
+                drive_kind: DriveKind::Wheeled, mass: 900.0, half_extents: [10.0; 3],
+                com_offset: [0.0; 3], wheels: vec![], seats: vec![], trunk_capacity: None, tuning: None,
+            },
+        });
+        let rot = [0.0, 0.0, 1.0, 0.0];
+        let spawn = |id| {
+            let token = HandleToken::new(id).unwrap();
+            apply(Phase2dCommand::SpawnVehicle {
+                token, vehicle_key: "cart".into(), pos: [0.0; 3], rot,
+            });
+            token
+        };
+        let untouched = spawn(1);
+        apply(Phase2dCommand::SetModelTransform {
+            vehicle_key: "cart".into(), transform: ModelTransform { scale: Some(35.0), forward: None },
+        });
+        let scaled = spawn(2);
+        apply(Phase2dCommand::SetModelTransform {
+            vehicle_key: "cart".into(), transform: ModelTransform { scale: None, forward: Some(ModelForward::NegZ) },
+        });
+        let facing = spawn(3);
+
+        for cached in [false, true] {
+            let mut app = App::new();
+            app.insert_resource(assets_bridge.clone())
+                .insert_resource(vehicles.clone())
+                .init_resource::<CodemodVehiclesRenderState>()
+                .init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .init_resource::<Assets<Image>>()
+                .add_systems(Update, drive_vehicles);
+            if cached {
+                use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial};
+                use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+                app.init_resource::<CodemodAssetCache>()
+                    .init_resource::<Assets<CodemodPbrMaterial>>()
+                    .init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+            }
+            for _ in 0..2 {
+                app.update();
+                let world = app.world();
+                let state = world.resource::<CodemodVehiclesRenderState>();
+                let chassis = |token: HandleToken| world.get::<Transform>(state.vehicles[&token].root).unwrap();
+                assert_eq!(chassis(untouched).scale, Vec3::ONE);
+                let pose = view_rotation(rot);
+                assert!((chassis(untouched).rotation * Vec3::X - pose * Vec3::X).length() < 1e-5);
+                assert_eq!(chassis(scaled).scale, Vec3::splat(35.0));
+                assert!((chassis(scaled).rotation * Vec3::X - pose * Vec3::NEG_Z).length() < 1e-5);
+                assert!((chassis(facing).rotation * Vec3::X - pose * Vec3::X).length() < 1e-5);
+                assert_eq!(chassis(facing).scale, Vec3::splat(70.0));
+            }
+        }
+    }
+
+    #[test]
     fn spawned_vehicle_is_discovered_by_vats_and_cleaned_up_on_despawn() {
         let owner = OwnerScope::new(
             SessionEpoch(1),
@@ -278,7 +538,7 @@ mod tests {
         let wp_tok = HandleToken::new(89).unwrap();
 
         let p2d = Phase2dBridge::new();
-        p2d.apply_actions(&[
+        let actions = [
             Phase2dAction::Command {
                 owner: owner.clone(),
                 command: Phase2dCommand::DefineVehicle {
@@ -306,7 +566,8 @@ mod tests {
                     rot: [0.0, 0.0, 0.0, 1.0],
                 },
             },
-        ]);
+        ];
+        p2d.apply_actions(&actions);
 
         let p4b = nvf_codemods::codemod_p4b::Phase4bBridge::new();
         p4b.execute(Phase4bCommand::RegisterVatsPart {
@@ -340,6 +601,17 @@ mod tests {
         // 1. Run production `drive_vehicles` (NO manual bind_vehicle_ref or collider setup!).
         app.update();
 
+        // A new host can reuse the same token and asset without an intervening render tick.
+        let old_body = p2d.render_snapshot()[0].phys_id;
+        assert_eq!(p4b.vehicle_token_for_hit(old_body), Some(veh_tok));
+        p2d.restore_from_save(None);
+        p2d.apply_actions(&actions);
+        let new_body = p2d.render_snapshot()[0].phys_id;
+        assert_ne!(old_body, new_body);
+        app.update();
+        assert_eq!(p4b.vehicle_token_for_hit(old_body), None);
+        assert_eq!(p4b.vehicle_token_for_hit(new_body), Some(veh_tok));
+
         // 2. Run production VATS candidate discovery (`classic_targets_for` via `classic_vats_discover_objects`).
         let discovered = {
             let mut phys = app.world_mut().resource_mut::<nvf_play::phys::PhysState>();
@@ -357,6 +629,20 @@ mod tests {
         assert_eq!(p4b.vehicle_token_for_ref(ref_id), Some(veh_tok));
         assert!(p4b.bound_object_pose(ref_id).is_some());
 
+        // The player in another place: not drawn, not a target, no box there or beyond the door.
+        let outside = app.world().resource::<nvf_play::phys::PhysState>().location();
+        p2d.set_here(outside);
+        app.update();
+        p2d.set_here(nvf_play::Location { interior: Some(0x900), ..outside });
+        app.update();
+        assert_eq!(p4b.vehicle_token_for_ref(ref_id), None);
+        assert!(app.world().resource::<CodemodVehiclesRenderState>().vehicles.is_empty());
+        assert!(!app.world_mut().resource_mut::<nvf_play::phys::PhysState>().world.remove_ref(ref_id));
+        p2d.set_here(outside);
+        app.update();
+        let ref_id = app.world().resource::<CodemodVehiclesRenderState>().vehicles[&veh_tok].ref_id;
+        assert_eq!(p4b.vehicle_token_for_ref(ref_id), Some(veh_tok), "back with the player");
+
         // 3. Despawn vehicle via Phase2dBridge + production `drive_vehicles` -> binding AND PhysWorld collider removed!
         p2d.apply_actions(&[Phase2dAction::Scope(ScopeEvent::HandlesReleased {
             owner,
@@ -364,6 +650,7 @@ mod tests {
         })]);
         app.update();
 
+        assert_eq!(p4b.vehicle_token_for_hit(new_body), None);
         assert_eq!(p4b.vehicle_token_for_ref(ref_id), None, "despawned vehicle binding must be removed");
         assert_eq!(p4b.bound_object_pose(ref_id), None, "despawned vehicle pose must be removed");
         let removed_again = app
@@ -372,5 +659,223 @@ mod tests {
             .world
             .remove_ref(ref_id);
         assert!(!removed_again, "despawned vehicle PhysWorld collider must already be removed");
+    }
+
+    #[test]
+    fn synthetic_nif_vehicle_missing_model_retires_without_placeholder_box() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-nif-missing",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(199).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "nif_buggy".into(),
+                        name: "Missing NIF Vehicle".into(),
+                        asset: "game:/meshes/missing_dlc_test.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "nif_buggy".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d.clone())
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            !state.vehicles.contains_key(&tok),
+            "missing NIF vehicle must not enter rendered state with a placeholder box"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "no fallback Cuboid mesh may be spawned");
+    }
+
+    #[test]
+    fn double_dot_filename_nif_vehicle_missing_model_spawns_no_placeholder_box() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-nif-doubledot",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(200).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "nif_doubledot".into(),
+                        name: "Double Dot NIF Vehicle".into(),
+                        asset: "game:/meshes/part..v2.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "nif_doubledot".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d.clone())
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            !state.vehicles.contains_key(&tok),
+            "missing double-dot NIF vehicle must not enter rendered state"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "no fallback Cuboid mesh may be spawned");
+    }
+
+    #[test]
+    fn legacy_package_nif_vehicle_uses_fallback_box_while_broken_game_nif_fails() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-legacy-nif",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok_legacy = HandleToken::new(301).unwrap();
+        let tok_broken = HandleToken::new(302).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "legacy_pkg_car".into(),
+                        name: "Legacy Package NIF Vehicle".into(),
+                        asset: "assets/meshes/legacy_car.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "broken_game_car".into(),
+                        name: "Broken Game NIF Vehicle".into(),
+                        asset: "game:/../escape.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok_legacy,
+                    vehicle_key: "legacy_pkg_car".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok_broken,
+                    vehicle_key: "broken_game_car".into(),
+                    pos: [200.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d)
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            state.vehicles.contains_key(&tok_legacy),
+            "legacy package assets/*.nif vehicle must reach the compatibility fallback box"
+        );
+        assert!(
+            !state.vehicles.contains_key(&tok_broken),
+            "malformed game:/ .nif vehicle must fail strictly without entering rendered state"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 1, "only legacy package assets/*.nif vehicle spawns a fallback box");
     }
 }

@@ -31,6 +31,7 @@ use mods::{
 };
 mod parts;
 pub(crate) mod pictures;
+mod post_head;
 mod styles;
 pub(crate) mod scan;
 mod themes;
@@ -314,6 +315,9 @@ pub struct App {
     /// The style in use, and whether it was picked just now (src/app/styles.rs).
     skins: crate::skin::Skins,
     style_retry: bool,
+    anim_gov: crate::skin_anim::Governor,
+    anim_epoch: Option<std::time::Instant>,
+    anim_ticking: bool,
     /// Custom heading font loader and transition tracker (phase 5, src/app/styles.rs).
     theme_fonts: styles::ThemeFonts,
     heading_fonts: crate::fonts::HeadingFonts,
@@ -531,8 +535,8 @@ pub struct App {
     profile_choices: Vec<(String, PathBuf)>,
     /// The profile chosen in the list.
     profile_pick: Option<String>,
-    /// Delete is asking before it removes that profile. Mod folders stay.
-    profile_delete_ask: bool,
+    /// Delete is asking before moving that profile (with its cached save count) to [`BIN`]. Mod folders stay.
+    profile_delete_ask: Option<usize>,
     /// A mod waiting for a new folder name.
     mod_rename: Option<usize>,
     mod_rename_text: String,
@@ -1112,6 +1116,9 @@ impl App {
             pictures: pictures::Pictures::default(),
             skins: crate::skin::Skins::new(crate::skin::STYLES),
             style_retry: false,
+            anim_gov: crate::skin_anim::Governor::default(),
+            anim_epoch: None,
+            anim_ticking: false,
             theme_fonts: styles::ThemeFonts::default(),
             heading_fonts: crate::fonts::HeadingFonts::default(),
             words: catalog::step_words(),
@@ -1217,7 +1224,7 @@ impl App {
             profile_name: String::new(),
             profile_choices: Vec::new(),
             profile_pick: None,
-            profile_delete_ask: false,
+            profile_delete_ask: None,
             mod_rename: None,
             mod_rename_text: String::new(),
             mod_recycle: None,
@@ -1917,7 +1924,7 @@ impl App {
         ui.label(RichText::new(COOP_ABOUT).color(theme::p().weak));
         ui.add_space(8.0);
         let running = self.child.is_some() || self.bench.is_some();
-        ui.add_enabled_ui(self.exe.is_some() && !running, |ui| {
+        ui.add_enabled_ui(self.exe.is_some() && !running && !self.install_running(), |ui| {
             if big_button(ui, "Play Co-Op", "the main menu: then host or join", true, 58.0).clicked() {
                 self.start_coop(ui.ctx());
             }
@@ -2083,7 +2090,7 @@ impl App {
         }
         let ttw = self.ttw_benchmark();
         let suites = crate::bench::suites(ttw);
-        let busy = self.child.is_some() || self.bench.is_some();
+        let busy = self.child.is_some() || self.bench.is_some() || self.install_running();
         skin_paint::heading(ui, "Benchmark");
         ui.label(RichText::new(BENCH_ABOUT).color(theme::p().weak));
         ui.add_space(8.0);
@@ -2271,10 +2278,19 @@ impl eframe::App for App {
         self.poll_install(ctx);
         self.poll_mod_scan(ctx);
         self.poll_script_scan(ctx);
+        // Receive results even off the Code Mods page or while waiting to quit.
+        if self.code_mods.poll_background() {
+            ctx.request_repaint();
+        }
+        if self.code_mods.install_running() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.auto_refresh(ctx);
         #[cfg(windows)]
         self.poll_ffx();
+        let frame_start = std::time::Instant::now();
         let running = self.running();
+        self.tick_animations(ctx, running);
         self.poll_update(ctx, running);
         self.poll_home_move(ctx);
         if self.upd.refuses_close() && ctx.input(|i| i.viewport().close_requested()) {
@@ -2367,6 +2383,7 @@ impl eframe::App for App {
             }
             Page::Mods => self.mods_page(ui),
             Page::CodeMods => {
+                self.code_mods.set_mod_install_running(self.install_job.is_some());
                 self.code_mods.page(ui, self.home.as_ref(), &self.ini_text);
                 // Read again for its text only: `reload_ini` would drop unsaved settings.
                 if self.code_mods.take_ini_changed() {
@@ -2398,6 +2415,7 @@ impl eframe::App for App {
                     }
                 })
             });
+        self.record_animation_frame(frame_start);
         if !pending || self.warning.waiting_for(mods_warning::Dialog::Separator) {
             self.separator_window(ctx);
         }
@@ -2808,11 +2826,11 @@ impl App {
                         let (title, sub, start) = match &self.newest {
                             _ if running && self.bench.is_some() => ("Benchmarking…".to_string(), "the benchmark window is open".to_string(), None),
                             _ if running => ("Running…".to_string(), "the game is open".to_string(), None),
-                            _ if self.install_job.is_some() => ("Installing…".to_string(), "play when the install ends".to_string(), None),
+                            _ if self.install_running() => ("Installing…".to_string(), "play when the install ends".to_string(), None),
                             Some(s) => ("Continue".to_string(), format!("{} · {}", s.name, s.detail), Some(Start::Load(s.path.clone()))),
                             None => ("Play".to_string(), "new game from the main menu".to_string(), Some(Start::MainMenu)),
                         };
-                        let ready = !running && self.install_job.is_none();
+                        let ready = !running && !self.install_running();
                         let (coop, menu) = (self.exe.is_some() && ready, self.newest.is_some() && ready);
                         // A style's higher bar would push the buttons out of a narrow window.
                         let bar_h = if style_h.is_some() {
@@ -2823,7 +2841,10 @@ impl App {
                         } else {
                             bar_h
                         };
-                        if big_button(ui, &title, &sub, true, bar_h).clicked() {
+                        let play = big_button(ui, &title, &sub, true, bar_h);
+                        if let Some(summary) = self.code_mods.install_summary() {
+                            play.on_hover_text(summary);
+                        } else if play.clicked() {
                             if let Some(s) = start {
                                 self.start(ctx, s);
                             }
@@ -3551,6 +3572,65 @@ fn part_text(v: f32) -> String {
     }
 }
 
+/// Resolve a completed Frame Rate Limit text edit (Enter, blur, or Escape) without
+/// mutating committed settings while the player is still typing. Returns the text to show
+/// in the box and an optional new committed value.
+fn finish_frame_cap_edit(draft: &str, canonical: &str, raw_value: &str, cancelled: bool) -> (String, Option<String>) {
+    if cancelled {
+        return (canonical.to_string(), None);
+    }
+    match menu::parse_frame_cap(draft) {
+        Some(cap) => {
+            let formatted = menu::format_frame_cap(cap);
+            let picked = (formatted != canonical || raw_value.trim() != formatted).then_some(formatted.clone());
+            (formatted, picked)
+        }
+        None => (canonical.to_string(), None),
+    }
+}
+
+/// Frame rate limit: direct numeric input (15-1000, or 0 / Off) beside the preset dropdown
+/// (`Off`, `30`, `60`, `90`, `120`, `144`), accepting custom caps and legacy float INI parts.
+/// Draft text stays separate from committed settings until Enter or a valid blur.
+fn frame_cap_control(ui: &mut egui::Ui, v: &str, control_w: f32) -> Option<String> {
+    let canonical = menu::parse_stored_frame_cap(v).map(menu::format_frame_cap).unwrap_or_else(|| v.trim().to_string());
+    let id = egui::Id::unique("frame-cap-draft");
+    let (mut last_canonical, mut draft) = ui
+        .data(|d| d.get_temp::<(String, String)>(id))
+        .filter(|(last, _)| last == &canonical)
+        .unwrap_or_else(|| (canonical.clone(), canonical.clone()));
+    let mut picked: Option<String> = None;
+    let input_w = 110.0;
+    let combo_w = (control_w - input_w - 16.0).max(80.0);
+    let presets: Vec<String> = menu::FRAME_CAP_PRESETS.iter().map(|&c| menu::format_frame_cap(c)).collect();
+    let preset_label = if presets.contains(&canonical) { canonical.as_str() } else { "Custom" };
+    ui.allocate_ui_with_layout(Vec2::new(control_w, 0.0), Layout::left_to_right(Align::Center), |ui| {
+        let edit = ui
+            .add(theme::text_line(&mut draft).desired_width(input_w).hint_text("Off / 15-1000").char_limit(8))
+            .on_hover_text("Type any FPS limit (15-1000, or 0 / Off for unlimited) and press Enter.");
+        if edit.lost_focus() {
+            let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (next_draft, next_picked) = finish_frame_cap_edit(&draft, &canonical, v, cancelled);
+            draft = next_draft;
+            last_canonical = draft.clone();
+            picked = next_picked;
+        }
+        egui::ComboBox::from_id_salt("frame-cap-preset").width(combo_w).selected_text(preset_label).show_ui(ui, |ui| {
+            for name in &presets {
+                if ui.add(theme::selectable(theme::Kind::Regular, canonical == *name, name.as_str())).clicked()
+                    && (canonical != *name || v.trim() != *name)
+                {
+                    draft = name.clone();
+                    last_canonical = name.clone();
+                    picked = Some(name.clone());
+                }
+            }
+        });
+    });
+    ui.data_mut(|d| d.insert_temp(id, (last_canonical, draft)));
+    picked
+}
+
 // ---- The pages ----
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -3618,13 +3698,8 @@ impl App {
                         let w = ui.available_width();
                         ui.add(egui::Image::from_bytes(format!("bytes://news/{i}/{}", post.title), Bytes::Shared(bytes)).max_width(w).max_height(300.0).corner_radius(4));
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&post.title).font(crate::fonts::title(24.0)).color(theme::p().accent_text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let by = [post.shown_date(), post.author.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                            ui.label(RichText::new(by).small().color(theme::p().weak));
-                        });
-                    });
+                    let by = [post.shown_date(), post.author.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    post_head::post_head(ui, &post.title, &by);
                     let open = self.expanded.contains(&i);
                     let (text, cut) = preview(&post.body, open);
                     // Room between lines and paragraphs: a bigger body size (the font's own
@@ -3975,6 +4050,8 @@ impl App {
                     } else if key == nvf_settings_layout::gpu::KEY {
                         // This PC's cards, not the game's menu file's (those of its last start).
                         self.gpu_control(ui, &v, control_w)
+                    } else if key == "frame-cap" {
+                        frame_cap_control(ui, &v, control_w)
                     } else if let Some(kind) = kind.filter(|k| menu_fits(k, &v)) {
                         // The game's own row (its menu file) whenever the INI's value is one it
                         // takes: before the launcher's lists below, which are copies that can
@@ -4837,22 +4914,32 @@ impl App {
 
     fn delete_picked_profile(&mut self) {
         let Some(dir) = self.picked_profile_dir() else {
-            self.profile_delete_ask = false;
+            self.profile_delete_ask = None;
             self.message = Some(("Choose a profile.".into(), true));
             return;
         };
         let Some(home) = self.home.clone() else { return };
-        self.profile_delete_ask = false;
+        self.profile_delete_ask = None;
         if !self.profile_owned(&dir) {
             self.message = Some(("That profile is only read. It was not deleted.".into(), true));
             return;
         }
-        match Self::remove_profile_dir(&dir) {
-            Ok(()) => {
-                let parent = home.root.join("profiles");
-               self.profile_choices = Self::profile_folders(&parent);
+        if self.game().as_ref().is_some_and(|g| self.dir_is_under(&home.root, &g.root))
+            || Self::under_original_documents(&home.root)
+            || self.dir_is_under(&home.root, &home.mods())
+        {
+            self.message = Some(("Recycle was not used. The home is in the game folder, the original game's documents, or the mods folder.".into(), true));
+            return;
+        }
+        let name = self.profile_pick.clone().unwrap_or_default();
+        let profiles_root = home.root.join("profiles");
+        let recycle = home.root.join("recycle").join("profiles");
+        let moved = Self::remove_profile_dir(&dir, &profiles_root, &recycle, &name);
+        match moved {
+            Ok(said) => {
+                self.profile_choices = Self::profile_folders(&profiles_root);
                 self.profile_pick = None;
-                self.message = Some(("Deleted that profile. Mod folders were left.".into(), false));
+                self.message = Some((said, false));
             }
             Err(e) => self.message = Some((e, true)),
         }
@@ -7351,6 +7438,146 @@ mod tests {
         let grid: Vec<String> = ["Off", "5 x 5", "7 x 7", "9 x 9"].map(String::from).to_vec();
         assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(f64::from(1.0f32 / 3.0)), Some(1.0), Some(0.0)));
         assert_eq!((menu::typed_percent("75"), menu::typed_percent(" 75 % "), menu::typed_percent("lots")), (Some(0.75), Some(0.75), None));
+        assert_eq!(finish_frame_cap_edit("Off", "60", "60", false), ("Off".into(), Some("Off".into())));
+        assert_eq!(finish_frame_cap_edit("0", "60", "60", false), ("Off".into(), Some("Off".into())));
+        assert_eq!(finish_frame_cap_edit("165", "60", "60", false), ("165".into(), Some("165".into())));
+        assert_eq!(finish_frame_cap_edit("1", "60", "60", false), ("15".into(), Some("15".into())), "typed 1 clamps to 15");
+        assert_eq!(finish_frame_cap_edit("60", "60", "60", false), ("60".into(), None), "unchanged value does not rewrite");
+        // Cancel (Escape) and invalid blur restore the original committed value without mutating settings.
+        assert_eq!(finish_frame_cap_edit("165", "60", "60", true), ("60".into(), None), "Escape cancels draft");
+        assert_eq!(finish_frame_cap_edit("165x", "60", "60", false), ("60".into(), None), "invalid blur restores committed FPS");
+        assert_eq!(finish_frame_cap_edit("abc", "60", "60", false), ("60".into(), None));
+        assert_eq!(finish_frame_cap_edit("", "60", "60", false), ("60".into(), None));
+        // Legacy stored "1" decodes as 144 and restores cleanly on cancel.
+        let legacy = menu::parse_stored_frame_cap("1").map(menu::format_frame_cap).unwrap();
+        assert_eq!(legacy, "144");
+        assert_eq!(finish_frame_cap_edit("165", &legacy, "1", true), ("144".into(), None));
+        assert_eq!(finish_frame_cap_edit("144", &legacy, "1", false), ("144".into(), Some("144".into())));
+    }
+
+    #[test]
+    fn frame_cap_control_defers_commits_until_enter_or_valid_blur() {
+        struct CapDriver {
+            ctx: egui::Context,
+            time: f64,
+        }
+
+        impl CapDriver {
+            fn new() -> Self {
+                Self { ctx: egui::Context::default(), time: 0.0 }
+            }
+
+            fn frame(&mut self, events: Vec<egui::Event>, v: &str) -> (Option<String>, Words) {
+                self.time += 0.5;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    time: Some(self.time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut got = None;
+                let out = self.ctx.run_ui(input, |ui| got = frame_cap_control(ui, v, 260.0));
+                let mut words = Vec::new();
+                for c in &out.shapes {
+                    collect_words(&c.shape, &mut words);
+                }
+                out.drop_without_applying_deltas();
+                (got, words)
+            }
+
+            fn draft(&self) -> String {
+                self.ctx
+                    .data(|d| d.get_temp::<(String, String)>(egui::Id::unique("frame-cap-draft")))
+                    .map(|(_, s)| s)
+                    .unwrap_or_default()
+            }
+
+            fn click(&mut self, pos: egui::Pos2, v: &str) -> Vec<String> {
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                [
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![press(true)],
+                    vec![press(false)],
+                    vec![],
+                ]
+                .into_iter()
+                .filter_map(|e| self.frame(e, v).0)
+                .collect()
+            }
+        }
+
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let replace_with = |text: &str| {
+            vec![
+                key(egui::Key::End),
+                key(egui::Key::Backspace),
+                key(egui::Key::Backspace),
+                egui::Event::Text(text.into()),
+            ]
+        };
+
+        let mut d = CapDriver::new();
+        let (got, words) = d.frame(Vec::new(), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "60");
+        // Leftmost "60" belongs to the TextEdit; ComboBox sits to its right.
+        let edit_pos = words
+            .iter()
+            .filter(|(t, _)| t == "60")
+            .map(|(_, p)| *p)
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("frame-cap text input drawn");
+        let outside = egui::pos2(800.0, 500.0);
+
+        // 1. Focus and type "165" across frames: no intermediate commits while typing.
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("1"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "1");
+        let (got, _) = d.frame(vec![egui::Event::Text("6".into())], "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "16");
+        let (got, _) = d.frame(vec![egui::Event::Text("5".into())], "60");
+        assert_eq!(got, None, "valid intermediate FPS must not commit while typing");
+        assert_eq!(d.draft(), "165");
+
+        // 2. Press Escape: no commit and draft restores "60".
+        let (got, _) = d.frame(vec![key(egui::Key::Escape)], "60");
+        assert_eq!(got, None, "Escape cancels draft without committing");
+        assert_eq!(d.draft(), "60");
+        assert_eq!(d.frame(Vec::new(), "60").0, None);
+        assert_eq!(d.draft(), "60");
+
+        // 3. Type invalid "165x" and blur: no commit and draft restores "60".
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("165x"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "165x");
+        assert!(d.click(outside, "60").is_empty(), "invalid blur must not commit");
+        assert_eq!(d.draft(), "60");
+
+        // 4. Type "165" and press Enter: commits Some("165").
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("165"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "165");
+        let (got, _) = d.frame(vec![key(egui::Key::Enter)], "60");
+        assert_eq!(got, Some("165".into()), "Enter commits valid draft");
+        assert_eq!(d.draft(), "165");
+        assert_eq!(d.frame(Vec::new(), "165").0, None);
+        assert_eq!(d.draft(), "165");
     }
 
     #[test]
@@ -7622,12 +7849,57 @@ mod tests {
             assert!(super::App::trash_mod(&mods, "Linked").is_err());
             assert!(mods.join("Linked").exists());
             std::os::unix::fs::symlink(&saved, profiles.join("LinkedProfile")).unwrap();
-            assert!(super::App::remove_profile_dir(&profiles.join("LinkedProfile")).is_err());
+            assert!(super::App::trash_profile_dir(&profiles.join("LinkedProfile"), &profiles).is_err());
         }
-        super::App::remove_profile_dir(&copy).unwrap();
+        // Outside-profiles and root paths are refused before asking the system bin.
+        assert!(super::App::trash_profile_dir(&profiles, &profiles).is_err());
+        assert!(super::App::trash_profile_dir(&outside_check(&root), &profiles).is_err());
+        std::fs::create_dir_all(copy.join("saves").join(fnv_install::NIGHTLY_SAVES)).unwrap();
+        std::fs::create_dir_all(copy.join("saves").join(fnv_install::PROFILER_SAVES)).unwrap();
+        std::fs::write(copy.join("saves").join("one.nvfsave"), b"1").unwrap();
+        std::fs::write(copy.join("saves").join("ignore.txt"), b"x").unwrap();
+        std::fs::write(copy.join("saves").join(fnv_install::NIGHTLY_SAVES).join("TWO.NVFSAVE"), b"2").unwrap();
+        std::fs::write(copy.join("saves").join(fnv_install::PROFILER_SAVES).join("three.nvfsave"), b"3").unwrap();
+        assert_eq!(super::App::count_profile_saves(&copy), 3);
+        assert_eq!(super::App::count_profile_saves(&saved), 0);
+        assert_eq!(super::App::profile_delete_prompt("Road", 0, false), format!("Move profile Road to {}?", super::BIN));
+        assert_eq!(super::App::profile_delete_prompt("Road", 0, true), "Move profile Road to recycle/profiles?");
+        assert_eq!(super::App::profile_delete_prompt("Road", 1, true), "Move profile Road to recycle/profiles? It holds 1 save.");
+        assert_eq!(super::App::profile_delete_prompt("Road", 3, true), "Move profile Road to recycle/profiles? It holds 3 saves.");
+        #[cfg(unix)]
+        {
+            let link_saves = profiles.join("LinkSaves");
+            std::fs::create_dir_all(&link_saves).unwrap();
+            std::os::unix::fs::symlink(copy.join("saves"), link_saves.join("saves")).unwrap();
+            assert_eq!(super::App::count_profile_saves(&link_saves), 0);
+        }
+        // A profile with saves goes straight to recycle/profiles without calling the system bin.
+        let recycle_profiles = recycle.join("profiles");
+        let said = super::App::remove_profile_dir(&copy, &profiles, &recycle_profiles, "Road copy").unwrap();
+        assert!(said.contains(&recycle_profiles.display().to_string()), "{said}");
+        let moved = recycle_profiles.join("Road copy");
         assert!(!copy.exists());
+        assert!(moved.join("saves").join("one.nvfsave").is_file());
+        assert!(moved.join("saves").join(fnv_install::NIGHTLY_SAVES).join("TWO.NVFSAVE").is_file());
+        assert!(moved.join("saves").join(fnv_install::PROFILER_SAVES).join("three.nvfsave").is_file());
+        // A profile whose saves/ folder holds only a .fos file (0 .nvfsave count) also bypasses the bin.
+        let fos_profile = profiles.join("OldFos");
+        std::fs::create_dir_all(fos_profile.join("saves")).unwrap();
+        std::fs::write(fos_profile.join("saves").join("save1.fos"), b"fos").unwrap();
+        assert_eq!(super::App::count_profile_saves(&fos_profile), 0);
+        assert!(super::App::profile_has_saves_dir(&fos_profile));
+        let fos_said = super::App::remove_profile_dir(&fos_profile, &profiles, &recycle_profiles, "OldFos").unwrap();
+        assert!(fos_said.contains(&recycle_profiles.display().to_string()), "{fos_said}");
+        assert!(!fos_profile.exists());
+        assert!(recycle_profiles.join("OldFos").join("saves").join("save1.fos").is_file());
         assert!(saved.join("notes.txt").is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn outside_check(root: &Path) -> PathBuf {
+        let p = root.join("not-a-profile");
+        std::fs::create_dir_all(&p).unwrap();
+        p
     }
 
     #[test]

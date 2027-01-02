@@ -47,6 +47,7 @@ pub mod local_map_service;
 pub mod projected_ui;
 pub mod modern_minimap;
 mod item_menu;
+mod key_hints;
 pub mod dialog_menu;
 pub mod draw;
 mod global_image_metrics;
@@ -424,6 +425,7 @@ struct HudTiles<'w> {
     scope: Option<Res<'w, crate::aim_zoom::Scope>>,
     combat: Option<Res<'w, crate::combat::Combat>>,
     target: Option<Res<'w, crate::activate::Target>>,
+    consumed: Option<Res<'w, crate::codemod_hooks::ControlConsumeState>>,
     bindings: Option<Res<'w, crate::bindings::Bindings>>,
     enemy: Option<Res<'w, crate::hud_target::HudTarget>>,
     vats: Option<Res<'w, crate::vats_mode::VatsMode>>,
@@ -498,7 +500,17 @@ impl HudTiles<'_> {
         // The glance up while still playing: no crosshair (`reticle::draw`) [observed:
         // buckallobill, in game].
         let pip_up = crate::reticle::pipboy_hides_crosshair(self.glance.as_deref());
-        let info = reticle && !locks.rollover && self.target.as_ref().and_then(|t| t.0.as_ref()).is_some_and(|t| t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id)));
+        let hide_prompt = self
+            .consumed
+            .as_deref()
+            .is_some_and(|c| c.holds_prompt_off());
+        let target = self.target.as_ref().and_then(|t| t.0.as_ref());
+        let info = reticle
+            && !locks.rollover
+            && !hide_prompt
+            && target.is_some_and(|t| {
+                t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id))
+            });
         // corner_messages::draw and quest_messages::draw [design].
         let notices = !driven && *self.state.get() != PlayState::Dialogue && !self.panel.as_ref().is_some_and(|p| p.view.is_some());
         let quest = self.quests.as_ref().and_then(|q| q.showing());
@@ -564,7 +576,7 @@ impl HudTiles<'_> {
         let condition_shift = vanilla::condition_shift(&abbrev, f64::from(fonts.hud_width(&abbrev)));
         let ammo_label = if shown.ammo_label { abbrev } else { String::new() };
         vanilla::Corner {
-            hp: top(labels[0], 0.0),
+            hp: top((crate::hud::HP_LABEL_END, labels[0].1), 0.0),
             ap: top(labels[1], shift),
             cnd: top(labels[2], shift),
             ammo: top(labels[3], shift),
@@ -724,7 +736,7 @@ pub(crate) fn settle_hud_for_test(world: &mut World, eager: bool) -> bool {
 #[derive(Default)]
 struct MenusWritten {
     message: Option<(menus::BoxShown, (Option<usize>, usize))>,
-    quantity: Option<(fnv_ui::TileId, menus::Amount)>,
+    quantity: Option<(fnv_ui::TileId, menus::Amount, [key_hints::KeyHint; 2])>,
     quantity_text_scale:Option<f32>,
     /// T15b: the Wait / Sleep menu.
     sleep_wait: Option<wait_menu::Shown>,
@@ -817,6 +829,7 @@ impl MenuTiles<'_, '_> {
             || self.inventory.as_ref().is_some_and(|i| i.ready.is_some()));
         let quantity = self.quantity().filter(|_| menus::quantity_tiled(switch.quantity, game, true, container_tiled));
         let prompt = game.ui_tree.menu(menus::QUANTITY_MENU).zip(quantity);
+        let prompt_hints = (prompt.is_some() || recipe_qty.is_some()).then(|| menus::quantity_hints(game));
         // Which showing the box on screen is (counted up for every box shown, one alike
         // included): its rows are made again for another (`menus::another_box`).
         let showing = game.front_box().map(|b| b.serial);
@@ -859,14 +872,15 @@ impl MenuTiles<'_, '_> {
         if (switch.quantity || container_tiled) && prompt_open {
             written.warn_fallback(menus::QUANTITY_MENU, menus::quantity_built(ui));
         }
-        match prompt {
-            Some((menu, q)) => {
+        match prompt.zip(prompt_hints.clone()) {
+            Some(((menu, q), hints)) => {
                 let amount = menus::Amount { amount: q.amount, most: q.max };
                 if written.quantity_text_scale!=Some(text_scale) {
                     written.quantity_text_scale=Some(text_scale);written.sizes[1].clear();
                 }
-                if written.quantity != Some((menu, amount)) {
+                if written.quantity.as_ref() != Some(&(menu, amount, hints.clone())) {
                     menus::write_quantity(ui, amount);
+                    menus::write_quantity_hints(ui, &hints);
                     // The amount's text follows from the meter: worked out before its size.
                     ui.update();
                 }
@@ -874,17 +888,18 @@ impl MenuTiles<'_, '_> {
                 let size = fonts.menu_measure(&menus::fonts_of(ui, &texts));
                 menus::write_text_sizes_of(ui,&texts,&mut written.sizes[1],&|font,text,wrap|
                     crate::menu::readability::measured(&size,text_scale,font,text,wrap));
-                if written.quantity != Some((menu, amount)) {
+                if written.quantity.as_ref() != Some(&(menu, amount, hints.clone())) {
                     info!("{}", menus::describe_quantity(ui));
-                    written.quantity = Some((menu, amount));
+                    written.quantity = Some((menu, amount, hints));
                 }
             }
-            None => match ui.menu(menus::QUANTITY_MENU).zip(recipe_qty) {
-                Some((menu, amount)) => {
-                    if written.quantity != Some((menu, amount)) {
+            None => match ui.menu(menus::QUANTITY_MENU).zip(recipe_qty).zip(prompt_hints) {
+                Some(((menu, amount), hints)) => {
+                    if written.quantity.as_ref() != Some(&(menu, amount, hints.clone())) {
                         menus::write_quantity(ui, amount);
+                        menus::write_quantity_hints(ui, &hints);
                         ui.update();
-                        written.quantity = Some((menu, amount));
+                        written.quantity = Some((menu, amount, hints));
                     }
                 }
                 None => written.quantity = None,
@@ -906,11 +921,12 @@ impl MenuTiles<'_, '_> {
             return;
         };
         let Some(menu) = game.ui_tree.menu(wait_menu::SLEEP_WAIT_MENU) else { return };
-        let now = wait_menu::Shown { menu, view: model.view(words, &cal) };
+        let now = wait_menu::Shown { menu, view: model.view(words, &cal), hints: wait_menu::hints(game) };
         let ui = &mut game.ui_tree;
         let changed = written.sleep_wait.as_ref() != Some(&now);
         if changed {
             wait_menu::write(ui, &now.view);
+            wait_menu::write_hints(ui, &now.hints);
             ui.update();
         }
         let texts = menus::texts(ui, menu);
@@ -1144,7 +1160,7 @@ fn write_tutorial(
     let pages = crate::tutorial_menu::pages_with(game, tutorial_menu::body_text, bindings.as_deref());
     let (Some(menu), false) = (game.ui_tree.menu(tutorial_menu::TUTORIAL_MENU), pages.is_empty()) else { return };
     let at = view.page.min(pages.len() - 1);
-    let now = tutorial_menu::Shown { menu, page: pages[at].clone(), at, of: pages.len() };
+    let now = tutorial_menu::Shown { menu, page: pages[at].clone(), at, of: pages.len(), hints: tutorial_menu::hints(game) };
     let changed = written.shown.as_ref() != Some(&now);
     let ui = &mut game.ui_tree;
     if changed {
@@ -1224,16 +1240,14 @@ fn write_container(
     let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
-    // The load order's setting over NVForever's label.
-    // With a controller the button that takes all (X, `crate::pad::menu_buttons`) [#1662].
-    let hint = if due { crate::pad::game_hint(&fnv_game::ui_loading::game_string(game, container_menu::TAKE_ALL_HINT), &[KeyCode::KeyR], crate::pad::at_menu(crate::script::MENU_CONTAINER)) } else { String::new() };
+    let hints = if due { container_menu::hints(game) } else { Default::default() };
     let new = due.then(|| {
         if forms.is_none() {
             *forms = play.as_ref().map(|p| crate::pipboy::stats::read::Forms::new(p.lo, p.schema));
         }
         let note = crate::menu::note(m);
         let info = m.selected_row(m.focus).map(|r| crate::pipboy::items::info_of(r, combat.as_deref(), sim.bypass_change_detection(), forms.as_mut(), Some(script.bypass_change_detection())));
-        container_menu::Snapshot::of(m, info.as_ref(), note, hint)
+        container_menu::Snapshot::of(m, info.as_ref(), note, hints)
     });
     let Some(rt) = script.rt.as_mut() else { return };
     let ui = &mut rt.game.ui_tree;
@@ -1404,6 +1418,10 @@ impl Plugin for TilesPlugin {
             .add_systems(Update, projected_ui::draw.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(Update, hud_mod_states::tell.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(PostUpdate, vanilla::hide_hand_built.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        // A test aid, off unless its times are set.
+        if let Some(at) = key_hints::tell_at() {
+            app.insert_resource(at).add_systems(Update, key_hints::tell.in_set(PlaySet::Ui).after(draw::draw));
+        }
     }
 }
 
@@ -1413,6 +1431,12 @@ impl Plugin for TilesPlugin {
 pub(crate) fn install_quantity_writer_for_touch_tests(app:&mut App) {
     app.init_resource::<draw::TileFonts>().init_resource::<crate::pause::ModsEntry>()
         .add_systems(Update,write.before(crate::menu::normal_touch::Dispatch));
+}
+
+/// The writers of the message, Wait, quantity and tutorial menus, for a test of what they write.
+#[cfg(test)]
+pub(crate) fn install_menu_writers_for_tests(app: &mut App) {
+    app.init_resource::<TutorialScrollCheck>().add_systems(Update, (write, write_tutorial).chain());
 }
 
 #[cfg(test)]

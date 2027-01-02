@@ -264,7 +264,7 @@ impl Gen<'_> {
                 }
                 let args = self.xargs(p, &f)?;
                 depth = args.iter().map(|a| a.depth_capped(CAP)).fold(depth, usize::max) + 1;
-                left = XExpr::Call { call: XCall { on: Some(Box::new(left)), func: f.func, args } };
+                left = XExpr::Call { call: XCall { on: Some(Box::new(left)), func: f.func, args, cache: Default::default() } };
                 continue;
             }
             if t.is(XKind::Op, "->") && POSTFIX >= min {
@@ -518,7 +518,7 @@ impl Gen<'_> {
             if let (Some(f), Some((q, v))) = (self.xfunction(fname), target.split_once('.')) {
                 let on = self.remote(q, v)?;
                 let args = self.xargs(p, &f)?;
-                return Some(XExpr::Call { call: XCall { on: Some(Box::new(val_expr(on))), func: f.func, args } });
+                return Some(XExpr::Call { call: XCall { on: Some(Box::new(val_expr(on))), func: f.func, args, cache: Default::default() } });
             }
         }
         let (head, name) = match w.split_once('.') {
@@ -542,14 +542,14 @@ impl Gen<'_> {
                         // that returns a reference"; observed: the projectile set's
                         // proj.reg rows compile in the original, #2036].
                         None => match self.xfunction(h) {
-                            Some(hf) => Some(Box::new(XExpr::Call { call: XCall { on: None, func: hf.func, args: Vec::new() } })),
+                            Some(hf) => Some(Box::new(XExpr::Call { call: XCall { on: None, func: hf.func, args: Vec::new(), cache: Default::default() } })),
                             None => return self.xerr("unresolved_name", h.to_string()),
                         },
                     },
                     None => None,
                 };
                 let args = self.xargs(p, &f)?;
-                return Some(XExpr::Call { call: XCall { on, func: f.func, args } });
+                return Some(XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } });
             }
         }
         // `Ref.Name args` or `Quest.refVar.Name args` where nothing knows `Name`, in a
@@ -621,7 +621,7 @@ impl Gen<'_> {
         self.diag("unknown_function", false, name.to_string());
         let f = XFn { func: FuncId::Name(name.to_string()), params: None, opcode: None, aware: false };
         let args = self.xargs(p, &f)?;
-        Some(XExpr::Call { call: XCall { on, func: f.func, args } })
+        Some(XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } })
     }
 
     /// Whether the catalogue gives `f` a first parameter that is not optional.
@@ -720,7 +720,7 @@ impl Gen<'_> {
         let f = XFn { func: FuncId::Opcode(opcode), params: Some(params), opcode: Some(opcode), aware: false };
         let mut p = P::new(toks);
         let args = self.xargs(&mut p, &f)?;
-        Some((XExpr::Call { call: XCall { on, func: f.func, args } }, p.i))
+        Some((XExpr::Call { call: XCall { on, func: f.func, args, cache: Default::default() } }, p.i))
     }
 
     fn xargs(&mut self, p: &mut P<'_>, f: &XFn) -> Option<Vec<XExpr>> {

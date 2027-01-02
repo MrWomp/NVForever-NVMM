@@ -11,15 +11,25 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.coop_replaying {
         return none();
     }
+    // A lesson the other player had first: this XP went to every player there (`crate::lessons`).
+    if g.lesson_paid() {
+        return none();
+    }
     let n = a.num(0)?.trunc();
     // The revision's XP given back: the experience was never taken (`crate::revision`).
     if crate::revision::keeps(ctx, FormId::PLAYER_REF, || format!("the experience ({n} XP not given again)")) {
         return none();
     }
+    let challenge = matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. }));
+    // [design] The host shares positive gains from scripts the item sets off.
+    // The item's own XP, challenge rewards and losses still belong to this player.
+    if n > 0.0 && !challenge && g.coop_rewards.choice.unit.as_ref().is_some_and(|item| *item != ctx.unit) {
+        return none();
+    }
     crate::experience::award(g, crate::experience::Source::Script, n);
     // For co-op guests: part of a completed quest's reward, or script XP of its own
     // (`crate::coop_rewards`). A challenge's reward is the host's own.
-    if !matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. })) {
+    if !challenge {
         g.coop_rewards.gain(g.frame, n, 0);
     }
     none()
@@ -36,6 +46,11 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// and mine and trap scripts ask `ActionRef.HasPerk LightStep` and `Self.HasPerk
 /// Stonewall` of NPCs; hypothesis: an NPC's perk has no level-up side (no Quest + Stage
 /// effects run for it), and the forTeammates flag means nothing on an NPC].
+///
+/// On a co-op host another player's actor also holds, for a script that asks, the perks that
+/// player's game told of ([`Game::coop_has_perk`]) [design]. A condition counts them only
+/// while that player's own hit is tested for a knockdown: an effect that depends on the perk
+/// could else count twice, on the actor here and on the player in its own game [hypothesis].
 pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
@@ -43,7 +58,8 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return yes(g.coop_has_perk(r, perk));
     }
     if r != FormId::PLAYER_REF {
-        return yes(g.held_perks(r).iter().any(|&(p, _)| p == perk));
+        let told = !ctx.in_condition && g.coop_has_perk(r, perk);
+        return yes(told || g.held_perks(r).iter().any(|&(p, _)| p == perk));
     }
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));
@@ -553,7 +569,7 @@ pub fn set_pc_can_use_power_armor(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
 pub fn refuse_power_armor(g: &mut Game) -> Option<FormId> {
     // SetMessageDisabled keeps it from showing (`crate::nvse_jip6`).
     let m = g.data.by_edid("PowerArmorMessage").filter(|&m| !g.message_disabled(m))?;
-    let text = g.data.messages.get(&m).and_then(|d| d.text.clone());
+    let text = g.message_text(m).map(std::borrow::Cow::into_owned);
     g.emit(crate::trace::EventKind::MessageShown { message: m, text, buttons: Vec::new(), hidden: Vec::new() });
     g.show_box(m);
     Some(m)

@@ -16,7 +16,7 @@ use fnv_extender::traits::*;
 use crate::script::ScriptState;
 use crate::settings::{add_choice_list, add_setting, choice_index, choice_of, choice_part, ChoiceList, Setting, Slider};
 use bevy::prelude::*;
-use fnv_game::tweaks::Tweaks;
+use fnv_game::tweaks::{SkillTags, Tweaks};
 
 /// The settings page's group (its tab) for the tweaks.
 pub const GROUP: &str = "Tweaks";
@@ -845,6 +845,23 @@ fn take_date_style(world: &mut World, text: &str) -> bool {
     let Some(i) = choice_of(text, &names, |v| choice_index(v, crate::wait::model::DATE_STYLES.len())) else { return false };
     if let Some(mut t) = world.get_resource_mut::<TweakSettings>() {
         t.date_style = i;
+        true
+    } else {
+        false
+    }
+}
+
+fn skill_tags_name(world: &World) -> String {
+    world.get_resource::<TweakSettings>().map_or(SkillTags::Full, |t| t.game.skill_tags).name().to_string()
+}
+
+/// A choice of Skill Check Tags by its name, or the switch's 1 or 0 of an older INI
+/// ([`SkillTags::from_switch`]).
+fn take_skill_tags(world: &mut World, text: &str) -> bool {
+    let names: Vec<String> = SkillTags::ALL.iter().map(|s| s.name().to_string()).collect();
+    let Some(i) = choice_of(text, &names, |v| SkillTags::from_switch(v > 0.0) as usize) else { return false };
+    if let Some(mut t) = world.get_resource_mut::<TweakSettings>() {
+        t.game.skill_tags = SkillTags::ALL[i];
         true
     } else {
         false
@@ -1732,7 +1749,28 @@ impl Plugin for TweaksPlugin {
         amount!(app, "grabbing-is-theft-min-value", "Grabbing Is Stealing: Min Value", "Lowest item value (caps) that makes grabbing an owned item a crime; 0 counts any item. (Stewie's Tweaks bGrabbingItemsIsCrime, fMinValue)", 500.0, f32, game.grabbing_is_theft_min_value);
         switch!(app, "vendor-lists", "Merchants Keep to Their Lists", "A merchant buys from the player only what its list says it deals in. (Stewie's Tweaks bBarterCheckActorBuySellFlags)", game.vendor_lists_both);
         switch!(app, "key-name", "Name the Key", "A lock that needs a key names it. (Stewie's Tweaks bLockNeedsKeyShowName)", game.lock_needs_key_name);
-        switch!(app, "no-skill-tags", "No Skill Tags", "Dialogue topics show no skill or perk tag. (Stewie's Tweaks bNoSkillTags)", game.no_skill_tags);
+        // The key is the switch's the row was before, so what a player chose then still loads.
+        add_choice_list(
+            app,
+            Setting {
+                key: "tweak-no-skill-tags",
+                group: GROUP,
+                label: "Skill Check Tags",
+                note: "What a dialogue choice shows of its skill or perk check. Skill only and Hidden do not show whether you would fail it. (Stewie's Tweaks bNoSkillTags)",
+                switches: "",
+                get: |_| false,
+                set: |_, _| {},
+                slider: None,
+            },
+            ChoiceList {
+                names: |_| SkillTags::ALL.iter().map(|s| s.name().to_string()).collect(),
+                chosen: skill_tags_name,
+                pick: take_skill_tags,
+                save: skill_tags_name,
+                load: take_skill_tags,
+                ask_keep: false,
+            },
+        );
         switch!(app, "no-npc-addiction", "No NPC Addiction", "Only the player becomes addicted to chems. (Stewie's Tweaks bPreventNPCAddiction)", game.no_npc_addiction);
         switch!(app, "pickpocket-fleeing", "Pickpocket the Fleeing", "An actor running away can be pickpocketed. (Stewie's Tweaks bPickpocketFleeingActors)", game.pickpocket_fleeing);
         switch!(app, "full-reload-swaps", "Full Reload Swaps Ammo", "Reloading a full magazine changes to the next ammo. (Stewie's Tweaks bReloadingWithFullClipSwitchesAmmoType)", game.full_reload_swaps_ammo);
@@ -1796,7 +1834,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "teammates-meltdown", "Meltdown for Companions", "Teammates' energy weapon kills use the player's Meltdown perk. (Stewie's Tweaks bAllowTeammatesUseMeltdown)", game.teammates_meltdown);
         switch!(app, "speed-scales-jump", "Speed Scales the Jump", "The player's Speed Mult (and armour's pace) scales the jump's height. (Stewie's Tweaks bSpeedMultScalesJumpHeight)", game.speed_scales_jump);
         // ---- batch 15 ----
-        switch!(app, "no-tutorials", "No Minigame Help", "Lockpicking, blackjack, roulette and the slots show no first-time help. (Stewie's Tweaks bDisableTutorialMessages)", game.no_tutorials);
+        switch!(app, "no-tutorials", "No Minigame Help", "Lockpicking shows no first-time help. (Stewie's Tweaks bDisableTutorialMessages)", game.no_tutorials);
         switch!(app, "no-knockdown-god", "No Knockdowns in God Mode", "In god mode the player is never knocked down. (Stewie's Tweaks bNoKnockdownInGodmode)", game.no_knockdown_in_god_mode);
         switch!(app, "show-current-skill", "Say My Skill", "When a lock or terminal needs more skill, the line says the player's own. (Stewie's Tweaks bLockpickHackingMessageShowsCurrentSkill)", game.show_current_skill);
         amount!(app, "min-splatter", "Blood Only on Big Hits", "Hits that take less health than this put no blood on the screen; 0 changes nothing. (Stewie's Tweaks bMinBloodSplatterHealthDamage)", 50.0, f32, min_splatter_damage);
@@ -1830,6 +1868,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "grenade-indicator-destructibles", "Mark Objects About to Explode", "Burning objects that will explode, such as cars on fire, get a grenade mark too. (Stewie's Tweaks bExplodingDestructibleIndicator)", grenade_indicator_destructibles);
         // ---- batch 17: menus ----
         switch!(app, "keep-acting-notes", "Keep Acting Notes", "Spoken lines keep their {acting notes} in the subtitles. (Stewie's Tweaks bDialogueKeepVoiceActingNotes)", game.keep_acting_notes);
+        switch!(app, "show-line-speaker", "Show Who Is Speaking", "A line that belongs to someone else in the room, such as the Think Tank's, shows their name and turns the view to them.", game.show_line_speaker);
         switch!(app, "hide-completed-quests", "Hide Finished Quests", "The Pip-Boy lists only quests under way. (Stewie's Tweaks bHideCompletedQuests)", game.hide_completed_quests);
         switch!(app, "hide-marker-reputation", "No Reputation on Map Markers", "Map markers show no reputation line. (Stewie's Tweaks bHideMapMarkerFactionReputation)", game.hide_marker_reputation);
         switch!(app, "no-show-quest-location", "No Show Location", "The quests page has no Show Location button. (Stewie's Tweaks bDisableShowQuestLocation)", game.no_show_quest_location);
@@ -3199,6 +3238,7 @@ fn keys(
     mut to_main: MessageWriter<crate::pause::MainMenuRequest>,
     mut exit: MessageWriter<AppExit>,
     (pip, mut inventory): (Option<ResMut<crate::pipboy::PipBoy>>, MessageWriter<crate::menu::OpenInventory>),
+    mut commands: Commands,
 ) {
     use crate::bindings::Control;
     use crate::pipboy::Page;
@@ -3234,12 +3274,15 @@ fn keys(
     if input.just_pressed(Control::ToggleSneakLabel) {
         tweaks.no_sneak_label = !tweaks.no_sneak_label;
         info!("tweaks: sneak label {}", if tweaks.no_sneak_label { "hidden" } else { "shown" });
+        // For this run: the page's No Sneak Label row keeps what the INI has.
+        let was = !tweaks.no_sneak_label;
+        commands.queue(move |world: &mut World| crate::settings::keep_saved(world, "tweak-no-sneak-label", was));
     }
     if input.just_pressed(Control::ToggleMenus) {
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-            let c = &mut rt.game.ui.camera;
-            c.menus_hidden = !c.menus_hidden;
-            info!("tweaks: menus {}", if c.menus_hidden { "hidden" } else { "shown" });
+            use fnv_game::functions::toggles::{switch, Toggle};
+            switch(&mut rt.game, Toggle::Menus);
+            info!("tweaks: menus {}", if rt.game.ui.camera.menus_hidden { "hidden" } else { "shown" });
         }
     }
     if let Some(mut n) = noclip {
@@ -3248,6 +3291,12 @@ fn keys(
             info!("tweaks: no collision (key held)");
         } else if input.just_released(Control::NoCollision) {
             n.0 = false;
+            // `tcl` typed before the hold is over too.
+            commands.queue(|world: &mut World| {
+                if let Some(mut s) = world.get_resource_mut::<crate::console_carry::Switched>() {
+                    s.drop_toggle(fnv_game::functions::toggles::Toggle::Collision);
+                }
+            });
             info!("tweaks: collision again");
         }
     }
@@ -3737,6 +3786,23 @@ mod tests {
         for s in settings.list() {
             assert_eq!(crate::settings::note_over_budget(s.note), None, "{}: {}", s.key, s.note);
         }
+    }
+
+    #[test]
+    fn skill_check_tags_take_their_names_and_the_older_switch() {
+        let mut world = World::new();
+        world.init_resource::<TweakSettings>();
+        assert_eq!(skill_tags_name(&world), "Skill and number");
+        for (text, now) in [("Skill only", SkillTags::NameOnly), ("1", SkillTags::Hidden), ("0", SkillTags::Full), ("hidden", SkillTags::Hidden), ("Skill and number", SkillTags::Full)] {
+            assert!(take_skill_tags(&mut world, text), "{text}");
+            assert_eq!(world.resource::<TweakSettings>().game.skill_tags, now, "{text}");
+            // What the INI keeps reads back as the same choice.
+            let kept = skill_tags_name(&world);
+            assert!(take_skill_tags(&mut world, &kept));
+            assert_eq!(world.resource::<TweakSettings>().game.skill_tags, now, "{kept}");
+        }
+        assert!(!take_skill_tags(&mut world, "some"));
+        assert_eq!(world.resource::<TweakSettings>().game.skill_tags, SkillTags::Full);
     }
 
     #[test]
@@ -4399,6 +4465,44 @@ mod tests {
             .insert_resource(sim)
             .add_message::<crate::RefChanged>();
         (app, W1, W2)
+    }
+
+    /// The Show/Hide Sneak Label key switches the No Sneak Label row's state for the run: a
+    /// change of another row does not write it.
+    #[test]
+    fn the_sneak_label_key_is_not_saved_with_another_row() {
+        use crate::bindings::{Binding, Bindings, Control};
+        use crate::settings::{add_setting, flip, Setting, Settings, SettingsFile, SECTION};
+        #[derive(Resource, Default)]
+        struct Other(bool);
+        let dir = std::env::temp_dir().join(format!("nvf-sneak-label-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut bindings = Bindings::default();
+        bindings.set(Control::ToggleSneakLabel, Binding { key: Some(KeyCode::KeyX), mouse: None });
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(crate::PlayState::Playing)
+            .insert_resource(bindings)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<super::TweakSettings>()
+            .init_resource::<Other>()
+            .insert_resource(SettingsFile(Some(path.clone())))
+            .add_message::<crate::pause::MainMenuRequest>()
+            .add_message::<crate::menu::OpenInventory>()
+            .add_systems(Update, super::keys);
+        let row = |key, get, set| Setting { key, group: "Test", label: "Row", note: "On: a row.", switches: "", get, set, slider: None };
+        add_setting(&mut app, row("tweak-no-sneak-label", |w| w.resource::<super::TweakSettings>().no_sneak_label, |w, on| w.resource_mut::<super::TweakSettings>().no_sneak_label = on));
+        add_setting(&mut app, row("other", |w| w.resource::<Other>().0, |w, on| w.resource_mut::<Other>().0 = on));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        app.update();
+        assert!(app.world().resource::<super::TweakSettings>().no_sneak_label, "the key works in this run");
+        let other = app.world().resource::<Settings>().index("other").unwrap();
+        flip(app.world_mut(), other);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&text, SECTION, "tweak-no-sneak-label").as_deref(), Some("0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Last Weapon does nothing while drinking and swaps back to the prior weapon once the

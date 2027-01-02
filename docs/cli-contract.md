@@ -737,7 +737,7 @@ and reports the intro chain's coverage (scripts.md §7).
 # Dialogue (Layer 6, steps D1 and D2)
 
 `fnvtool dialogue topics` (`fnv.dialogue.topics/1`), `dialogue lines`
-(`fnv.dialogue.lines/1`) and `dialogue talk` (`fnv.dialogue.actions/1` →
+(`fnv.dialogue.lines/1`), `dialogue said-for` (`fnv.dialogue.said-for/1`) and `dialogue talk` (`fnv.dialogue.actions/1` →
 `fnv.dialogue.trace/1`: a scripted conversation run headless) are defined in
 docs/spec-notes/dialogue.md §8. Texts are game data and are printed only with `--text`.
 

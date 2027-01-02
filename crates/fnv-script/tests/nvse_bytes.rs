@@ -244,7 +244,7 @@ fn case_13_call_token_with_a_reference_argument() {
         Some(_) => FuncId::Opcode(0x1550),
         None => FuncId::Name(t.ext_name(0x1550).expect("ar_Size is catalogued").to_string()),
     };
-    let want = XExpr::Call { call: XCall { on: None, func, args: vec![XExpr::Ref { r: RefIndex(1) }] } };
+    let want = XExpr::Call { call: XCall { on: None, func, args: vec![XExpr::Ref { r: RefIndex(1) }], cache: Default::default() } };
     assert_eq!(b, vec![Stmt::Let { expr: assign(XAssign::Set, var(1), want) }]);
 }
 
@@ -271,7 +271,7 @@ fn case_15_begin_function_with_parameters_is_a_function_block() {
     assert_eq!(p.blocks[0].params, Some(vec![pv(1), pv(2)]));
     let t = table();
     let func = FuncId::Name(t.ext_name(0x1546).expect("SetFunctionValue is catalogued").to_string());
-    assert_eq!(p.blocks[0].body, vec![Stmt::Eval { expr: XExpr::Call { call: XCall { on: None, func, args: vec![var(1)] } } }]);
+    assert_eq!(p.blocks[0].body, vec![Stmt::Eval { expr: XExpr::Call { call: XCall { on: None, func, args: vec![var(1)], cache: Default::default() } } }]);
 }
 
 #[test]
@@ -312,8 +312,8 @@ fn case_20_inline_expression_as_a_base_game_argument() {
     let code = cat(&[&[0x1C, 0x00], &u16le(1)[..], &stmt(0x100F, &params)]);
     let b = body(&gamemode(&code));
     let on = Some(Box::new(XExpr::Ref { r: RefIndex(1) }));
-    let get = XExpr::Call { call: XCall { on: on.clone(), func: FuncId::Opcode(0x100E), args: vec![XExpr::Enum { code: 0x10 }] } };
-    let want = XCall { on, func: FuncId::Opcode(0x100F), args: vec![XExpr::Enum { code: 0x10 }, bin(XOp::Add, get, num(50))] };
+    let get = XExpr::Call { call: XCall { on: on.clone(), func: FuncId::Opcode(0x100E), args: vec![XExpr::Enum { code: 0x10 }], cache: Default::default() } };
+    let want = XCall { on, func: FuncId::Opcode(0x100F), args: vec![XExpr::Enum { code: 0x10 }, bin(XOp::Add, get, num(50))], cache: Default::default() };
     assert_eq!(b, vec![Stmt::Eval { expr: XExpr::Call { call: want } }]);
 }
 

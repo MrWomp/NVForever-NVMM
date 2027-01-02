@@ -468,6 +468,7 @@ pub(crate) fn test_streamer(interior: Option<u32>) -> Streamer {
         centre: None,
         waiting: default(),
         model_overrides: default(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     }

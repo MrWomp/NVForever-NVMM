@@ -264,7 +264,7 @@ pub fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     }
     let Ok(formula) = g.world.formula_capacity(actor) else { return };
     let Ok(capacity) = actor_value(g, actor, CARRY_WEIGHT) else { return };
-    let capacity = if actor == FormId::PLAYER_REF { g.entry_point(actor, crate::perks::GET_MAX_CARRY_WEIGHT, capacity).0 } else { capacity };
+    let capacity = if actor == FormId::PLAYER_REF { g.player_weight_entry(crate::perks::GET_MAX_CARRY_WEIGHT, capacity) } else { capacity };
     g.world.set_carry_bonus(actor, capacity - formula as f64);
 }
 
@@ -296,12 +296,12 @@ pub(crate) fn change_effect_modifier(
 /// before the write, not after it (aid-endurance-release.md).
 pub(crate) fn endurance_before_aid_release(g: &Game, actor: FormId) -> Option<f64> {
     use crate::actor_values::{ENDURANCE, HEALTH};
-    let stats = g.stats_def(actor)?;
+    let (stats_id, stats) = g.stats_source(actor)?;
     if g.coop_guest
         || g.world_logic_off
         || g.as_player(actor) == FormId::PLAYER_REF
         || &stats.sig != b"NPC_"
-        || stats.base_health <= 0
+        || g.base_health_of(stats_id, stats) <= 0.0
         || stats.attributes.is_none()
         || !g.present(actor)
         || g.is_dead(actor)
@@ -936,8 +936,16 @@ pub fn get_dead_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 
 /// The factions and ranks the records give an actor: its base's `SNAM` list, or its
 /// template's with the template flag "Factions" (docs/spec-notes/factions.md §2).
-pub fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
-    base_of(g, r).and_then(|b| g.template_source(b, r, |d| d.template_factions)).map_or(&[], |(_, d)| &d.factions)
+pub fn base_factions<'d>(g: &'d Game, r: FormId) -> std::borrow::Cow<'d, [(FormId, i8)]> {
+    use std::borrow::Cow;
+    let Some(base) = base_of(g, r) else { return Cow::Borrowed(&[]) };
+    if let Some(factions) = g.data.runtime_face_factions(base) {
+        return Cow::Owned(factions);
+    }
+    match g.template_source(base, r, |d| d.template_factions) {
+        Some((_, d)) => Cow::Borrowed(&d.factions),
+        None => Cow::Borrowed(&[]),
+    }
 }
 
 /// Faction rank of an actor: a run-time change, else the records' ([`base_factions`]);
@@ -1081,6 +1089,17 @@ pub fn remove_from_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     g.extra.entry(r).or_default().factions.insert(a.form(0)?, -1);
     forget_factions(g, r);
     none()
+}
+
+/// Put `r`'s run-time rank in `f` back to `rank`; `None`: no script had changed it, so the
+/// records' counts again.
+pub(crate) fn restore_faction(g: &mut Game, r: FormId, f: FormId, rank: Option<i8>) {
+    let Some(e) = g.extra.get_mut(&r) else { return };
+    match rank {
+        Some(rank) => e.factions.insert(f, rank),
+        None => e.factions.remove(&f),
+    };
+    forget_factions(g, r);
 }
 
 /// A script changed `r`'s factions: the kept lists of them go ([`FactionKeep`]).

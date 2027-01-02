@@ -1,7 +1,8 @@
 //! Loading a save, or going back to the main menu, while playing, without the window
 //! closing and another opening (docs/design/save-load.md, "Loading while playing").
 //! NVForever still starts again, so a save always lands in a world built fresh from the
-//! plugins and nothing of the run before carries over; the change of program is hidden
+//! plugins and nothing of the run before carries over but what scripts changed for the
+//! session (`nvf_play::session_edits`, #11202, #11228); the change of program is hidden
 //! behind a loading screen [design, owner 2026-10-16]. The two runs overlap only for the
 //! new run's first moments, not for its whole load [owner 2026-11-01, #1357: the old run
 //! held its whole game, about 3.7 GB, while the new one loaded]:
@@ -67,6 +68,10 @@
 //! Adaptive quality's step in force goes on in the new run (`--adaptive-quality-step`,
 //! quality_governor.rs, #8572), so the picture does not go back to the rows' full values
 //! after each load and step down again a little later.
+//!
+//! The console toggles in force go on in the new run (`--console-toggles`,
+//! `nvf_play::console_carry`), after a load and in the main menu, as they do in the original,
+//! where the program goes on.
 //!
 //! A timed run (`--run-seconds`) keeps its limit across the hand-over: the new run is given
 //! the seconds left ([`Budget`]), and a run whose time is up ends instead of handing over
@@ -565,6 +570,17 @@ fn not_the_launchers_pipe(command: &mut std::process::Command, launcher_pipe: bo
     }
 }
 
+/// The new run goes on with the picture this one's screen comes to, so that it changes once in
+/// the load (`nvf_play::loading::HANDED_SCREEN_ENV`, #11297); with none (the main menu,
+/// no records) a name this run was given itself goes no further.
+#[cfg(any(not(target_os = "android"), test))]
+fn hand_screen(command: &mut std::process::Command, screen: Option<u32>) {
+    match screen {
+        Some(id) => command.env(nvf_play::loading::HANDED_SCREEN_ENV, format!("{id:08X}")),
+        None => command.env_remove(nvf_play::loading::HANDED_SCREEN_ENV),
+    };
+}
+
 /// Where the save starts, for the loading screen's picture.
 fn destination_of(r: &LoadRequest, here: nvf_play::Location) -> Option<fnv_world::loadscreen::Destination> {
     let f = fnv_save::read_header(&r.path).ok()?;
@@ -633,6 +649,17 @@ fn ready_file() -> PathBuf {
     std::env::temp_dir().join(format!("nvforever-handoff-{}-{nanos}.ready", std::process::id()))
 }
 
+/// The scripts' edits of forms for the new run (`nvf_play::session_edits`, #11202); none
+/// from a co-op guest in the host's world (`solo`: its own game is kept beside it).
+fn session_edits_arg(script: Option<&nvf_play::script::ScriptState>, sim: Option<&nvf_play::sim::SimState>, solo: Option<&nvf_play::save::SoloBase>, ready: &Path) -> Option<String> {
+    let edits = script?.edits_to_carry(&sim?.world, solo.is_some())?;
+    edits.write(&nvf_play::session_edits::file(ready)).inspect_err(|e| warn!("load: the scripts' edits of forms are not handed over: {e}")).ok()
+}
+
+/// What goes on in the new run: adaptive quality's step, and the console toggles in force
+/// and those still waiting for a game, and the scripts' edits of forms ([`session_edits_arg`]).
+type GoesOn<'w> = (Option<Res<'w, crate::quality_governor::Governor>>, Option<Res<'w, nvf_play::console_carry::Switched>>, Option<Res<'w, nvf_play::console_carry::Carried>>, Option<Res<'w, nvf_play::script::ScriptState>>, Option<Res<'w, nvf_play::sim::SimState>>, Option<Res<'w, nvf_play::save::SoloBase>>);
+
 /// The old run's side (module notes, steps 1 and 3): loads asked for while playing
 /// (`LoadRequest`) and the pause menu's return to the main menu (`MainMenuRequest`).
 /// A save not yet on disk (its thumbnail, its writer thread) is waited for.
@@ -640,19 +667,19 @@ fn ready_file() -> PathBuf {
 pub fn leave<H: crate::seams::LeaveHold>(
     (mut asked, mut to_menu, mut refused): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>),
     (writes, hold, run_time): (Res<SaveWrites>, Option<Res<H>>, Option<Res<RunTime>>),
-    governor: Option<Res<crate::quality_governor::Governor>>,
+    (governor, toggles, waiting, script, sim, solo): GoesOn,
     mut handoff: ResMut<Handoff>,
     (mut cover, mut uncover): (MessageWriter<CoverRequest>, MessageWriter<Uncover>),
     #[cfg(not(target_os = "android"))]
     mut exit: MessageWriter<AppExit>,
-    location: Res<nvf_play::Location>,
+    (location, loading): (Res<nvf_play::Location>, Option<Res<Loading>>),
     window: Query<(Entity, &Window), With<PrimaryWindow>>,
     #[cfg(not(target_os = "android"))]
     mut winit: ResMut<WinitSettings>,
     _main_thread: NonSendMarker,
 ) {
     #[cfg(target_os = "android")]
-    let _ = &run_time;
+    let _ = (&run_time, &loading);
     let handoff = &mut *handoff;
     let why = refused.read().last().map(|r| r.0.clone());
     let request = asked.read().last().cloned().map(Some).or(to_menu.read().last().map(|_| None)).or(why.is_some().then_some(None));
@@ -713,6 +740,8 @@ pub fn leave<H: crate::seams::LeaveHold>(
                 args.truncate(args.len() - 2);
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 args.extend(crate::quality_governor::carry_args(governor.as_deref()));
+                args.extend(session_edits_arg(script.as_deref(), sim.as_deref(), solo.as_deref(), &file));
+                args.extend(toggles.as_deref().map(|t| t.args(waiting.as_deref())).unwrap_or_default());
                 match crate::android::restart(&args) {
                     Ok(()) => { *h = Leaving::HandedOver(None); }
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
@@ -727,6 +756,8 @@ pub fn leave<H: crate::seams::LeaveHold>(
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 // Adaptive quality's step goes on in the new run (quality_governor.rs, #8572).
                 args.extend(crate::quality_governor::carry_args(governor.as_deref()));
+                args.extend(session_edits_arg(script.as_deref(), sim.as_deref(), solo.as_deref(), &file));
+                args.extend(toggles.as_deref().map(|t| t.args(waiting.as_deref())).unwrap_or_default());
                 std::env::current_exe()
                     .map_err(|e| format!("cannot find this program to start it again: {e}"))
                     .and_then(|exe| {
@@ -735,6 +766,7 @@ pub fn leave<H: crate::seams::LeaveHold>(
                         // The whole line, so a report shows what the new run was given (#1903).
                         info!("load: the new run's command line: {} {}", exe.display(), args.join(" "));
                         remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+                        hand_screen(&mut cmd, loading.as_deref().and_then(|l| l.screen_shown));
                         not_the_launchers_pipe(&mut cmd, std::env::var_os(fnv_install::LAUNCHER_STDERR_ENV).is_some());
                         cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))
                     })
@@ -748,6 +780,7 @@ pub fn leave<H: crate::seams::LeaveHold>(
                     *h = Leaving::Waiting(Successor { child, file, started: Instant::now(), settings, handed_over: false });
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_file(nvf_play::session_edits::file(&file));
                     warn!("load: {e}; staying");
                     uncover.write(Uncover);
                 }
@@ -799,6 +832,7 @@ pub fn leave<H: crate::seams::LeaveHold>(
                 },
                 Err(e) => format!("cannot tell whether the new run is still going ({e})"),
             };
+            let _ = std::fs::remove_file(nvf_play::session_edits::file(&s.file));
             warn!("load: {ended}; staying");
             *winit = s.settings.clone();
             uncover.write(Uncover);
@@ -942,7 +976,7 @@ static OLD_HANDLE: std::sync::Mutex<Option<(u32, usize)>> = std::sync::Mutex::ne
 static OLD_RUN_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the old run was seen to end before this run's GPU device opened.
-fn old_run_ended() -> bool {
+pub fn old_run_ended() -> bool {
     OLD_RUN_ENDED.load(Ordering::Relaxed)
 }
 
@@ -1425,6 +1459,18 @@ mod tests {
         assert_eq!(old_pid(Path::new("nvforever-handoff-x-1.ready")), None);
         let f = ready_file();
         assert_eq!(old_pid(&f), Some(std::process::id()), "{}", f.display());
+    }
+
+    #[test]
+    fn the_new_run_is_told_the_screen_shown_or_none() {
+        let given = |screen| {
+            let mut c = std::process::Command::new("x");
+            hand_screen(&mut c, screen);
+            let found = c.get_envs().find(|(k, _)| *k == nvf_play::loading::HANDED_SCREEN_ENV).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            found
+        };
+        assert_eq!(given(Some(0x1A2B)), Some(Some("00001A2B".to_string())));
+        assert_eq!(given(None), Some(None), "taken out of what the new run inherits");
     }
 
     #[test]

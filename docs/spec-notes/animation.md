@@ -880,6 +880,15 @@ track) on `Fallout - Meshes.bsa` and `Update.bsa`.
     (cocked); `1hpattack5.kf` goes 0° to 45°; `1hpreloadxstart.kf` lowers it to 0°
     and opens `##LoadingGate` 85°, `1hpreloadx.kf` closes the gate and cocks the
     hammer again; the draw clip cocks it (0° to 45°) as the 9mm's.
+  - The reloads that load round by round (`1hpreloadx.kf`, `2hrreloadx.kf`,
+    `2hrreloady.kf`, `2hrreloadz.kf`, first person): at a round's `Hit` key the arms are
+    where the clip starts, within 0.03 units and 0.7°; the parts need not be (`##357Cylinder`
+    60° on, `##Shell01` 3.7 units off). The `start` clips end with the parts at the
+    round's start and the arms 0.9 to 4.7 units off it [observed: the clips sampled at those
+    times, 2026-12-31]. Of 102 such clips in replacement packs 41 step a part by more than a
+    unit from round to round, 27 by more than 5 [observed: the same]. So Animation Smoothing
+    eases nothing from round to round, and at the first round the arms only
+    (`player_body::round_step`, #11174) [design].
   - Cowboy Repeater (`Attack5`, `ReloadZ`) and lever-action shotgun (`Attack5`,
     `ReloadX`): the `2hr` aim clips hold `##CRHammer` at 91° and `##LASHammer` at
     61.3°; the attack and the reload clips end there; the draw clip keys neither.

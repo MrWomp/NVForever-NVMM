@@ -160,7 +160,7 @@ it asks through `Game::console_requests`, which the console carries out. Wording
 | `Show <global>` (`tst`) | a global's value by Editor ID [documented: GECK wiki Show, "special or global variable"]; the special ones (`GameHour`, `GameDaysPassed`, `TimeScale`) are globals of the masters [observed: FalloutNV.esm GLOB] |
 | `PersistentRefCount` (`prc`) | how many persistent references there are [documented: the catalogue's summary]: placed ones flagged persistent or in a persistent group, and the player, those deleted left out; references made while playing are not counted [hypothesis] |
 | `TestRaceSexTerimnal` (the catalogue's spelling) | the race menu, as ShowRaceMenu [documented: the catalogue's summary] |
-| `ClearScreenBlood` | the blood on the screen goes, as ClearScreenSplatter: the scripts' splats and the player's hurts are one layer here (nvf-play `screen_splatter`) [documented: the catalogue's summary] |
+| `ClearScreenBlood` | the blood on the screen goes: the scripts' splats, as ClearScreenSplatter, and the player's hurts too, which that function leaves (nvf-play `screen_splatter`) [documented: the catalogue's summary] |
 | `clr` | as `cls` [documented: GECK wiki Clr] |
 | `rbat`, `rbat <file>` | starts (or cancels) recording the console's statements, then writes them to the file for `bat`; up to 20 [documented: GECK wiki Rbat]; later ones not kept [hypothesis]. The file is a plain name in NVForever's folder (`Documents\My Games\NVForever`), `.txt` added without an extension; never a path, so nothing is written elsewhere [design] |
 | `SetConsoleOuputFile <file>` (`scof`, the catalogue's spelling) | every console line from then on, typed and printed, is added to the file, appended when it exists [documented: GECK wiki SetConsoleOuputFile]; in NVForever's folder as `rbat`'s, not the game's, where the original writes [design]; `scof` without a name stops it |
@@ -254,8 +254,23 @@ list is what the test prints (`cargo test -p fnv-game --lib registered_names --
 Each is a function of the table, typed by name or alias, and prints its new state
 (`Collision off`, `Grass on`, …) instead of a value. The game switches its own
 (`fnv_game::functions::toggles::Toggles`); the engine switches the rest
-(`console::replies`, nvforever's `console_toggles.rs`). They are not saved: a load
-starts with the game's toggles on [design].
+(`console::replies`, nvforever's `console_toggles.rs`). A toggle lasts until the game is
+closed, through loads and the main menu, and is not saved [observed: spec-notes/console-toggles.md]. Our
+load and our return to the main menu start the program again, so the toggles in force go to
+the new run on its command line (`--console-toggles`, `engine/nvf-play/src/console_carry.rs`) and are switched again
+once the save is restored, or when a new game begins [hypothesis: the original's New after
+the main menu was not measured for toggles]. Left out: `tscr` [design: the new run still has
+its scripts' start to do]. The God Mode Off on
+Load tweak still ends god mode at a load.
+
+Not saved holds for the toggles that are also rows
+of the settings page (`tgm`, `tg`, `ToggleLODLand`, `ToggleNavmesh`, `tlik`, `Con_TFIK`):
+changing another row writes every row to `NVForever.ini`, but such a row is written as it
+was before the console switched it, until the player changes it on the page or presses
+Defaults there
+(`settings::keep_saved`). One exception: `tgm` turning god mode off also takes a saved
+`god-mode=1` out of the file (`settings::save_off`), so the next start does not bring it back
+[design].
 
 | Command | What it does |
 |---|---|

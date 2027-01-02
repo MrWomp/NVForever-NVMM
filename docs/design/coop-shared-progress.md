@@ -132,6 +132,15 @@ otherwise it is taken back with the rest of the host's story, so the own save ne
 stage its own story has not reached. XP and caps are not hand-outs: they stay (experience is never
 lost on leaving) [design].
 
+**Gear that stays inside** [design]: Dead Money's quests hand a guest nothing while its own things are
+not in the Sierra Madre's container, as that gear belongs there (`Game::coop_checkpoint_of`). The
+plugin is known by its name. Others with a scene that takes the player's things hand out everywhere:
+Fallout3.esm (SCPT 0x000254C9 and 0x00036558 in that file), Anchorage.esm, ThePitt.esm and Zeta.esm
+[observed: the copies Tale of Two Wastelands installs, `fnvtool script decompile`], and mods.
+A known effect: a guest also gets what other lines and stages give during such a scene, and keeps
+it when the scene takes the host's away as a whole, as Anchorage.esm's SCPT 0018D6 does [observed:
+the same]. What the run that empties the host gives is not shared (`RewardLedger::close_script`).
+
 **Lent items** [design]: when a quest or dialogue script takes back an item the quest lent
 (`RemoveItem` on the player), the copies of the other players go too, whoever ran the script
 (`fnv_game::coop_loans`). Each character keeps what it was lent, and the host what its world lent

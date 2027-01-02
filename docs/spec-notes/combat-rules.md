@@ -14,11 +14,11 @@ them.
   combat-data.md §3]. `Rules::defaulted` lists which came from defaults.
   `fCombatDistance` has no documented default; 107 units is fitted to the original's
   NPC swings (§10, Reach) [observed fit; hypothesis that the setting is that value].
-- `CombatTuning`: every [design] number below, in one place:
+- `CombatTuning`: every [design] number below, in one place (`dt_floor` is a game setting's):
 
 | Value | Default | Shapes |
 |---|---|---|
-| `dt_floor` | 0.2 | Armour never removes more than 80 % of a hit [observed: damage-armour.md §2] |
+| `dt_floor` | `fMinDamMultiplier`, 0.2 | Armour never removes more than 80 % of a hit [observed: damage-armour.md §2] |
 | `headshot_unaware_crit` | true | a headshot on an unaware target is a critical |
 | `bloom_per_shot`, `bloom_per_min_spread`, `bloom_auto_mult` | 0.08 + 0.04 × Min Spread, × 0.5 for automatics | spread added per shot (spread units) |
 | `bloom_max`, `bloom_recovery` | 1.0 (about 6° of deviation, 3° of cone), 2.0 /s | bloom cap; how fast it shrinks once settling |
@@ -27,7 +27,6 @@ them.
 | `recoil_base_deg`, `recoil_per_damage_deg`, `recoil_auto_mult` | 0.6°, 0.04°/damage, × 0.5 for automatics | view kick up per shot, with Camera Recoil on (off by default) |
 | `recoil_jitter`, `recoil_side_share`, `recoil_lean_flip` | ±25 %, up to 0.4 × the kick up, 30 % per shot | the climb's random pattern |
 | `melee_window`, `melee_rays`, `melee_arc_deg` | 0.1 s, 5, 35° | melee swing |
-| `explosion_edge` | 0.25 | blast damage at the edge of the radius |
 | `default_bounce` | 0.3 | lobbers whose PROJ has no bounce value |
 | `auto_reload`, `fallback_reload` | true, 2 s | empty-trigger reload; reload without a clip length |
 | `stagger_cooldown` | 3 s | after a hit reaction ends, how long hits on a crippled part start no other (§12) |
@@ -121,7 +120,9 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - The body part's multiplier comes last, on what armour let through.
    - DR, DT, the floor and the part in this order are the original's without JIP LN's
      patches [observed 2026-12-29: damage-armour.md §2, the player with DR 20 to 70 as the target;
-     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DT first [design].
+     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DR, DT and the floor in
+     this order too [observed 2026-12-31: a frag grenade's and a frag mine's blast at DR 50, the same §2;
+     hypothesis: other explosions].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
      perks [hypothesis: as step 3; that it raises both, and the order] (`Target::nerve`). Its energy and fire resistances are not changed.
 8. **Child flag.** A target whose race has the Child flag takes nothing.
@@ -131,7 +132,7 @@ Also in `damage.rs`:
 - Knockdown chance for explosions [documented: Explosion Knockdown Formula, with both
   health thresholds].
 - Melee knockback force [documented: Melee Knockback Formula].
-- Blast damage falloff [design].
+- Blast damage falloff [observed, §11].
 
 Perks: the `PerkHooks` trait has one method per combat entry point (weapon damage,
 critical chance and damage, enemy critical chance, DT attacker/defender, gun spread),
@@ -571,8 +572,11 @@ between them in the original [observed: owner playtest, #2739].
     fit over the nine throws' figures, rms 124 units against 157 for the 0.9 and e^(−0.66 t)
     fitted before to o26 frag0, whose speeds were misread]; the taps, which kept only a
     third, roll about 150 units too far, and the 60-loop throw, which skimmed on at its
-    full speed, about 400 short (smoke `frag-grenade-roll`, `frag-grenade-tap`). `fGrenadeFriction` (5.0 in FalloutNV.esm) is
-    not used [hypothesis: a Havok friction; our grenade is no rigid body]. The grenade
+    full speed, about 400 short (smoke `frag-grenade-roll`, `frag-grenade-tap`). `fGrenadeFriction`: the 140 is
+    for FalloutNV.esm's 5.0 [observed], and the roll loses its speed as many times faster or
+    slower as a load order's value is above or below that [design: a Havok friction in the
+    original, our grenade is no rigid body; Vanilla SWEEP.esp sets 2000 with its -1000, meant
+    to keep it where it lands [hypothesis]]. The grenade
     model's own body (`GrenadeFrag.NIF` bhkRigidBody: mass 5, friction 0.5, restitution
     0.4, linear damping 0.1, angular damping 0.05) is not used either [observed values].
   - **Throw speed: by how long attack is held** (issue #1785). In the original a thrown
@@ -605,8 +609,8 @@ between them in the original [observed: owner playtest, #2739].
   world blocks that ray (walls, ground, doors); another body, living or dead, does not,
   or the front of a pack shielded all behind it (`CombatWorld::cover_ray`) [design;
   owner's playtest 2026-10-23, a grenade into a mantis swarm killed half]. The damage
-  falls off [design]; the push is away from the centre with the EXPL force. In play the
-  player counts, at the middle of its capsule (design/combat.md §5.8).
+  falls off with the square of the distance (§11) [observed]; the push is away from the
+  centre with the EXPL force. In play the player counts (design/combat.md §5.8).
 
 ## 6. CLI contract
 
@@ -826,6 +830,13 @@ Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 
 - **Health** (`crates/fnv-game/src/combat.rs`). Health's base (actor value 16) is the
   actor's maximum health whenever no script has set it, so `GetAV Health` and
   `GetHealthPercentage` see combat.
+  - Base Health, and a creature's Health, are what `SetObjectHealth` gave the form that
+    supplies the stats, else its record's (`Game::base_health_of`) [hypothesis: that the
+    original's setter works on actors' forms, and reaches actors already placed]. Health
+    lost stays lost. The change lasts for the session; it is not saved [design]. Damage is
+    saved: someone raised from 50 to 500 who lost 200 has 50 and the 200 still lost after a
+    restart, below zero until a script sets the value again [by reading; what the original
+    does there is not known].
   - NPC: Base Health + (Endurance − 1) × `fAVDNPCHealthEnduranceMult` (5), plus
     (level − 1) × `fAVDNPCHealthLevelMult` (5) for an NPC with "Auto-calc stats"; a
     hand-set NPC's level adds nothing [observed: the AI observer's captures, fifteen
@@ -1100,7 +1111,8 @@ Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 
     standing, `AttackForwardPower`, `AttackBackPower`, `AttackLeftPower`,
     `AttackRightPower` (an axis past 0.3; forward and back win a tie) [observed: those
     clips for `h2h`, `1hm`, `2hm` in both rigs; owner's account of the original,
-    2026-10-11; thresholds design]. Sneaking, only the standing one has a sneak form.
+    2026-10-11; thresholds design]; the forward one plays the weapon's own clip where it
+    has one (weapon-data-fields.md §7). Sneaking, only the standing one has a sneak form.
     Damage: base × `fDamagePowerAttackStandBonus` (3.0), `…ForwardBonus`,
     `…BackBonus` or `…SideBonus` (2.0 each) [observed: FalloutNV.esm values;
     hypothesis: that they multiply the damage, from their names]. `fDamagePowerAttackBonus`
@@ -1116,7 +1128,11 @@ Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 
 - **Reach** (`damage::melee_reach`) = `fCombatDistance` × scale × the WEAP Reach
   [documented formula]. The masters lack `fCombatDistance`; ours is **107**, fitted to
   the measurement below (until #1334 a placeholder of 150) [hypothesis, tunable]. A
-  Reach of 0 (the Fists) counts as 1 [hypothesis]. The reach is counted from the
+  Reach of 0 (the Fists) counts as 0.5 (`damage::NO_REACH`; 1 before #11386): in the
+  original the player's fists and a knife (Reach 0.5) both hit a settler straight ahead at
+  62 to 98 units, every 4 units, and both miss at 102, two ordinary blows each [observed:
+  the original, 2027-01-02, p523]. That NPCs' fists, other weapons with a Reach of 0 and
+  V.A.T.S. do the same is [hypothesis]. The reach is counted from the
   attacker's body [hypothesis: the reading of the 45 below]: an NPC strikes within its
   reach plus the two bodies' radii centre to centre (`npc_combat::melee_spacing`; two
   people, 22 + 22: knife 97.5, sledgehammer 124, super sledge 151, bumper sword 172,
@@ -1383,10 +1399,37 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
 
 - **The pace is not steady.** Between blows comes a pause that varies from blow to blow, up
   to several seconds, on top of the attack itself (action 2 and 3 together 0.34 s in the
-  median for the gecko, 0.94 for the radscorpion, 0.78 for the mutant). What chooses its
-  length was not found. In NVForever the mutant strikes like a clock, and the mole rat,
+  median for the gecko, 0.94 for the radscorpion, 0.78 for the mutant). Part of it is the
+  hit's push: it moves the standing player back over about a second (some 80 to 90
+  units), often out of reach, while a slow creature stands through its swing and then
+  walks up again [observed: the recordings of 2026-12-28, below]. What chooses the rest was
+  not found. In NVForever the mutant strikes like a clock, and the mole rat,
   the giant rat, the gecko and the mutant land 1.7 to 2.7 times as many blows a second as in
   the original; the night stalker's pace is the same, the deathclaw's nearly.
+- **Creatures seldom chain blows** [observed: campaigns `creature_blows` and
+  `creature_idles`, recorded anew 2026-12-28, one creature at a time against a standing
+  player who was not in god mode, #9452]. The shortest gaps
+  fall on the clips' `a:` keys: 0.97 s for the deathclaw, 1.0 the cazador, 0.54 the fire
+  gecko, 1.38 the night stalker, so creatures do go on at the key. But of the 204 blows that
+  found the player still within reach at the key (within the distance nine in ten of that
+  fight's swings began from), 28 were followed by one there: deathclaw 8 of 89, cazador 9 of
+  45, fire gecko 5 of 13, night stalker 4 of 8, radscorpion 2 of 38, mole rat 0 of 9, giant
+  rat 0 of 2; the gecko never had the player in reach then. The 204 count every blow, power
+  attacks too: the recordings do not say which kind a blow was. The player stood in the open,
+  out of reach by the key after 510 of all 714 blows, so the share holds for the open, not
+  for a player who can't be pushed away. Another count, of left and right attacks alone, has 15 of 27 go on for a player
+  free to be pushed, 81 of 123 with a fence behind the player and 295 of 388 with the player
+  put back on one spot every frame [observed: BruTalc's recordings, on #10898, 2026-12-31].
+  NVForever uses one chance for all creatures, 0.14 [design: it gives about the right pace in
+  the open, and is too low where the player can't be pushed away, a known gap, #9452;
+  docs/design/combat-ai.md §15.1].
+- **Walk or run back after a blow** [observed: the same recordings]. A creature whose hit
+  pushed the player out of reach walks up again when the player is no more than about 100
+  units beyond where its swings begin (gecko at 48 units/s, mole rat 38, giant rat 54), and
+  runs from farther off, usually until it is there. That one distance tells 569 of 630 such
+  choices; the night stalker often ran from nearer. NVForever:
+  `fnv_ai::alert::creature_pace` [the one distance for all: design]. How it follows a
+  player who keeps walking away was not recorded.
 - **Damage of a hit.** Every blow that was no critical did the same amount: for a creature
   with its own attack, its CREA DATA Damage whole. NVForever does the same. The mutant's
   varied from one spawned mutant to the next (45.2, 49.8; NVForever's did 55.3), never within a
@@ -1673,6 +1716,62 @@ poison; a moving player; third person; co-op.
     before its fuse ran out. Throw arcs and bounce are part of the planned projectile
     captures.
 
+### 11.1 How a blast falls off [observed, #11176]
+
+**damage × (1 − (distance / radius)²)**, and nothing at the radius or beyond. The distance is
+from the explosion to the point the target stands on (its reference's position), in all three
+axes; its size and the part nearest to the blast do not count.
+
+Measured in the original (Fallout: New Vegas 1.4.0.525, xNVSE, JIP LN; jobs p391 and p392,
+December 31, 2026): explosions placed at the runway of the Searchlight Airport, no armor, DT
+and DR 0, Normal; Health lost and `GetHitBaseWeaponDamage` agree. A restrained NCR trooper, a
+deathclaw and the player gave the same numbers to 0.01, on two sides, and with the blast at the
+feet, level with the body and straight overhead.
+
+Distances as a share of the explosion's radius, losses as a share of its damage:
+
+| GrenadeFragExplosion: distance / radius | Lost / damage | MineFragExplosion: distance / radius | Lost / damage |
+|---|---|---|---|
+| 0.071 | 0.995 | 0.026 | 0.999 |
+| 0.260 | 0.932 | 0.333 | 0.889 |
+| 0.504 | 0.745 | 0.500 | 0.748 |
+| 0.670 | 0.550 | 0.667 | 0.556 |
+| 0.837 | 0.300 | 0.781 | 0.389 |
+| 0.947 | 0.103 | 0.938 | 0.123 |
+| 0.991 | 0.017 | 0.990 | 0.021 |
+| 1.024 and more | 0 | 1.026 and more | 0 |
+
+- One older reading does not fit: 0.820 of the mine's damage at a noted distance of
+  0.837 of its radius (jip-hit-info.md §1, probe `w4d_13_explosion_falloff_outdoor`), which is
+  this rule's value at 0.424. That run placed the marker and set off the blast a frame or two apart and read the
+  distance only to the marker; why it differs is not known.
+- Before, ours fell in a straight line to a quarter at the radius, over the distance to the
+  nearest body part. The new rule is stronger up to three quarters of the radius and weaker
+  beyond.
+- **A second, independent measurement** by BruTalc gave the same rule: 199 blasts around the
+  player, an NCR trooper and a giant radscorpion, placed with `PlaceAtMe` at the same runway
+  [observed: the original, December 31, 2026, 3:56 to 4:02 PM and 8:09 to 8:10 PM US Eastern,
+  1.4.0.525, xNVSE 6.4.8, JIP LN 57.30 with its game patches off, no other plugin; JIP LN's
+  script runner ran the steps; `tools/capture/blast_falloff`, its README.md for the steps,
+  `counts/` for every blast]. 145 of them had a damage and a radius of our own (radius 200, 400
+  and 800), the rest the grenade's and the mine's. The 119 hits on the player and the trooper
+  are within 0.00001 of the rule, as a share of the damage before armor. The radscorpion's are
+  within 0.0015, but for one blast that went off while it was still being moved and is not
+  counted; it kept shifting a little, which may be why it is less exact [hypothesis]. None hit
+  from the radius on, none inside it missed. East, north, west, northeast and straight up gave
+  the same. The push was set to 0. First told in
+  https://github.com/Forever-Engine/NVForever/issues/11176#issuecomment-8270471908.
+- Every EXPL uses this rule [hypothesis: two were measured].
+- Destructible objects, references without a body and corpses use the same rule here, but that
+  was not measured for them [design]. Their distance is a different one, too: for an object the
+  one to its collision, for a corpse the one to its nearest part [design].
+- A co-op player's stand-in is met where its hit volume is, not where its drawn body is
+  [design].
+- The Explosion Radius Buff tweak keeps its own line (docs/design/tweaks.md) and is nowhere
+  weaker than this.
+- Code: `fnv_combat::damage::explosion_damage`, `projectile::blast`,
+  `CombatWorld::stands_at`.
+
 ## 11a. Mines
 
 Mines are the placed explosives of the plugins (PGRE, 297 across the masters) and the ones
@@ -1681,11 +1780,11 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
 
 - **The records** [observed: `fnvtool combat form`, `esm decode`, FalloutNV.esm]:
   - `MineFragProjectile` (0x43FA): Lobber; flags Explosion, Alt. Trigger, Can Be Disabled,
-    Can Be Picked Up; proximity 100, timer 3; explosion `MineFragExplosion` (100 damage,
-    radius 192, Knock Down By Formula); countdown sound `WPNMineTick`, disable sound
+    Can Be Picked Up; proximity 100, timer 3; explosion `MineFragExplosion`
+    (Knock Down By Formula); countdown sound `WPNMineTick`, disable sound
     `WPNMineDisarm`; Bouncy Mult 1.0; its weapon `WeapMineFrag` (0x433C, Land Mine).
   - It is destructible: DEST health 5, one stage at 0 % that disables and destroys it and
-    sets off `MediumExplosion` (75 damage, radius 220).
+    sets off `MediumExplosion`.
   - Settings: `fMineExteriorRadiusMult` 1.6, `fMinesDelayMin` 0.2,
     `iProjectileMineShooterCanTrigger` 1, `iMineDisarmExperience` 5.
   - The model (`MineFrag.NIF`) has a `##LightOn` node (a glow and a lit lens) and a
@@ -2745,7 +2844,7 @@ npc-behaviour-compare.md §9.
     Flamer, not the Incinerator the original's drew (both are in his inventory), and
     lost 0.005 a shot from firing (49 shots) but went from 80 % to 61 % condition from
     the troopers' shots on its hit volume.
-- **Explosions** do the EXPL's damage with its falloff, then DT and DR (§11), with no
+- **Explosions** do the EXPL's damage with its falloff, then DR and DT (§11), with no
   skill or condition. They are their cause's hits (§11). The Incinerator does damage
   only this way: its WEAP damage is 1, its glob's NVIncineratorFireBurst does 20 in 212
   units, and its enchantment burns. The original's burn from it drained NPCs 1–2

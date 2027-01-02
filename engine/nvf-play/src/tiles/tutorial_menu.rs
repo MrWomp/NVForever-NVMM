@@ -28,9 +28,11 @@
 //!   draws new text with an old scroll or the other way round. A page a script adds in the
 //!   frame's own `run_scripts` reaches the tree the next frame (tutorial-menu.md §5).
 
+use super::key_hints::KeyHint;
 use super::layout::Rect;
 use super::menus::{SizesWritten, Tiled};
 use crate::tutorial_menu::{Command, Page, TutorialView};
+use bevy::prelude::KeyCode;
 use fnv_ui::{TileId, Ui, Value};
 
 /// The menu's name [documented: tutorial_menu.xml].
@@ -91,6 +93,16 @@ pub struct Shown {
     pub page: Page,
     pub at: usize,
     pub of: usize,
+    /// Next's, Previous's and Close's keys ([`hints`]).
+    pub(super) hints: [KeyHint; 3],
+}
+
+/// The keys beside Next, Previous and Close: the file's strings, and with a controller the
+/// buttons that press them (#11277).
+pub(super) fn hints(game: &fnv_game::Game<'_>) -> [KeyHint; 3] {
+    let at = crate::pad::at_menu(fnv_game::game::menus::TUTORIAL);
+    let hint = |setting, keys: &[KeyCode]| KeyHint::of_game(game, setting, keys, at);
+    [hint("sPCMenuHintA", &[KeyCode::KeyA]), hint("sPCMenuHintS", &[KeyCode::KeyS]), hint("sPCMenuHintE", &[KeyCode::KeyE, KeyCode::Escape])]
 }
 
 fn set(ui: &mut Ui, path: &str, name: &str, v: Value) {
@@ -145,6 +157,9 @@ pub fn write(ui: &mut Ui, shown: &Shown) {
     set(ui, PREVIOUS, "visible", on(many));
     set(ui, NEXT, "target", on(at + 1 < *of));
     set(ui, PREVIOUS, "target", on(*at > 0));
+    for (path, hint) in [NEXT, PREVIOUS, CLOSE].into_iter().zip(&shown.hints) {
+        hint.write(ui, path);
+    }
     set(ui, BACKGROUND, "alpha", Value::Num(BACKING_ALPHA));
     set(ui, DEPTH, super::layout::OWN_ALPHA, Value::Num(1.0));
 }
@@ -437,7 +452,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn shown(ui: &Ui, title: &str, text: &str, at: usize, of: usize) -> Shown {
-        Shown { menu: ui.menu(TUTORIAL_MENU).unwrap(), page: Page { message: FormId(0x72358), title: title.into(), text: text.into() }, at, of }
+        Shown { menu: ui.menu(TUTORIAL_MENU).unwrap(), page: Page { message: FormId(0x72358), title: title.into(), text: text.into() }, at, of, hints: hints(&crate::script::ScriptState::over_no_plugins().rt.as_ref().unwrap().game) }
     }
 
     /// Font 1's height of `lines` lines [observed: 36 + (n - 1) x 31, menus-findings F].

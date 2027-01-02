@@ -64,10 +64,10 @@ with the row they belong to:
 
 Group (rows) › category (rows): row labels in the page's order.
 
-### Gameplay (201)
+### Gameplay (202)
 
-- **Character and Experience** (21): Perks per Level; Free Wild Wasteland; Frenzied Kills Earn Experience; Merge Race Hairs and Eyes; No Skill Tags; Share Playable Hairs and Eyes; Own Skill Points Rule; ↳ Skill Points: Base; ↳ Skill Points: per Intelligence; Skills Capped by S.P.E.C.I.A.L.; ↳ Skill Cap Spares Tagged Skills; ↳ Skill Cap Base; ↳ Skill Cap Most; ↳ Skill Cap per Attribute Point; ↳ Skill Cap per Luck Point; Experience Earned; Experience for Keys; Experience for Passwords; Kill XP by Level; Level Cap; S.P.E.C.I.A.L. Points
-- **Movement and Jumping** (18): Armour Causes Sinking; Full Pace While Aiming; Jump Swims Upwards; Speed Scales the Jump; Action Points per Jump; ↳ Action Points per Jump: Only in Danger; ↳ Action Points per Jump: Allow Low AP; Action Points per Second Running; Action Points per Second Sneak-Running; ↳ Sneak-Running AP: Endurance Factor; Agility Moves Faster; Agility Scales Jump Height; Backward Pace; Jumping on a Crippled Leg; Sideways Pace; Slow Breath Regen; Steepest Walkable Slope; Wading Pace
+- **Character and Experience** (21): Perks per Level; Free Wild Wasteland; Frenzied Kills Earn Experience; Merge Race Hairs and Eyes; Skill Check Tags; Share Playable Hairs and Eyes; Own Skill Points Rule; ↳ Skill Points: Base; ↳ Skill Points: per Intelligence; Skills Capped by S.P.E.C.I.A.L.; ↳ Skill Cap Spares Tagged Skills; ↳ Skill Cap Base; ↳ Skill Cap Most; ↳ Skill Cap per Attribute Point; ↳ Skill Cap per Luck Point; Experience Earned; Experience for Keys; Experience for Passwords; Kill XP by Level; Level Cap; S.P.E.C.I.A.L. Points
+- **Movement and Jumping** (19): Armour Causes Sinking; Full Pace While Aiming; Jump Swims Upwards; Speed Scales the Jump; Action Points per Jump; ↳ Action Points per Jump: Only in Danger; ↳ Action Points per Jump: Allow Low AP; Action Points per Second Running; Action Points per Second Sneak-Running; ↳ Sneak-Running AP: Endurance Factor; Agility Moves Faster; Agility Scales Jump Height; Backward Pace; Jumping on a Crippled Leg; Sideways Pace; Slow Breath Regen; Sprint Speed; Steepest Walkable Slope; Wading Pace
 - **Weapons and Reloading** (27): Aiming Draws the Weapon; Full Reload Swaps Ammo; Hold Breath Through a Scope; ↳ Held Breath: Activate Key; ↳ Held Breath: Down the Sights (#6527); ↳ Held Breath AP; ↳ Held Breath Sway; Jams at Reload Pace; Mouse Wheel Changes Weapon; No Hotkeys While Reloading; No Jams in God Mode; NPCs Keep Spent Cases; Per-Bullet Looping Reloads; ↳ Per-Bullet Reloads: Most Queued; ↳ Per-Bullet Reloads: Rounds a Press; Power Attack From a Block; Ready Does Not Draw; Reload Only When Empty; Reload While Firing; Shots Spare Weapons; Spare the Blade on the Dead; Wheel Zooms Scopes; Melee Reach; Others' Weapon Volume; Scope Zoom Time; Semi-Auto Shot Queue; Your Weapon Volume
 - **V.A.T.S.** (7): Target Projectiles in V.A.T.S.; ↳ Target Projectiles: Mines Too; ↳ V.A.T.S. Ignores Non-Explosive Projectiles; ↳ V.A.T.S. Targets Your Own Projectiles; V.A.T.S. Drops Shots at a Lost Weapon; V.A.T.S. Hip Fire; V.A.T.S. Throwables Use Visibility
 - **Explosives** (11): Contact Mines (Others); Contact Mines (Player); Disarming Needs Skill; ↳ Disarm Chance Multiplier; ↳ Set-Off Chance Multiplier; Explosion Radius Buff; Explosions Leave Items Be; Mine Blasts Are Heard; NPCs Drop Live Grenades; Planting Grenades Needs the Skill; Strength Resists Blasts
@@ -109,7 +109,7 @@ Group (rows) › category (rows): row labels in the page's order.
 - **Prompts and Subtitles** (6): Hide Unknown Names; Mark Unvisited Doors; Show Use Password; Subtitles Name the Speaker; Water Sources Show H2O; Subtitle Distance
 - **Other** (3): Date Format; Facial Hair for Women; No Hotkey Wheel
 
-### Menus (101)
+### Menus (102)
 
 - **Pip-Boy Items** (14): Clicking the Tab Sorts; Compare Armor; Compare Weapons; Mark Other Ammo; No Figures for Quest Items; No Right-Click Drop; One Item's Figures; Q Drops Items; Remember Item List Places; Rounds per Shot; Show Weapon Poison Effects; Skill Book Effects; Usable Ammo First; Virtualize long menu lists
 - **Pip-Boy Stats and Data** (15): 12-Hour Pip-Boy Clock; Detailed Stats; Effect Time Left; Experience as a Percentage; Hide an Empty Reputation List; Hide Finished Quests; Hide Read Notes; Mark Notes Unread; Mark Repeating Challenges; No Show Location; Notes of Every Quest; Quest Text Over the Pip-Boy; Show Fame and Infamy; Sorted Statistics; Tag Skills in Bold
@@ -118,7 +118,7 @@ Group (rows) › category (rows): row labels in the page's order.
 - **Repair and Crafting** (8): Hide Hotkeyed Items in Repair; Recipe Categories in Capitals; Repair All Confirmation; ↳ Repair All Confirmation: From This Price; Repair Items Preview; Repair List: Low Condition First; Repair List: Same Item First; Repairers Take Any Armor
 - **Level-Up and Perks** (6): Level Up: Wheel Sets Skills; Living Anatomy Shows DR; No Ranks for Traits; Perk Plugins; Perks First When No Points; Preview Perks on Level Up
 - **Terminals and Minigames** (8): Blackjack Hand Total; Dim Read Terminal Entries; Lockpicking Follows the Time Speed; Lockpicking With the Movement Keys; Mouse Turns the Lock; No Leaving a Hack; Number Keys on Terminals; Tab Closes Terminals
-- **Messages and Conversations** (4): Custom Popup Icons; Keep Acting Notes; No Pointer in Conversations; No Pointer Over Message Boxes
+- **Messages and Conversations** (5): Custom Popup Icons; Keep Acting Notes; Show Who Is Speaking; No Pointer in Conversations; No Pointer Over Message Boxes
 - **Main and Pause Menus** (4): Continue Shows Its Save; No Loading Tips; Quick Load From the Menus; Tab Goes Back in the Pause Menu
 - **Keys and Mouse** (7): Key Repeat Acceleration; ↳ Key Repeat Acceleration: First Delay; ↳ Key Repeat Acceleration: First Speed; ↳ Key Repeat Acceleration: Second Delay; ↳ Key Repeat Acceleration: Second Speed; WASD as Arrow Keys in Menus; Horizontal Look Speed
 

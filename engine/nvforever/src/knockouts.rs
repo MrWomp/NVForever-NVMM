@@ -31,6 +31,7 @@ use nvf_assets::anim_play::{BlendPlayer, BoundClip};
 use nvf_assets::data::GameData;
 use nvf_play::phys::{PhysState, StandingGround};
 use nvf_play::script::ScriptState;
+use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
 use std::sync::Arc;
 
@@ -462,10 +463,11 @@ fn laid_over(stood: Transform, world: Affine3A, pose: (Vec3, Vec3), lay: (Vec3, 
 /// An actor about to get up, in the frame its clip's first pose is on its bones: laid over
 /// where its ragdoll lay before that frame is drawn. Until then root and bones lie as they
 /// did, whichever of [`show_knockouts`] and `locomotion::drive` ran first.
+#[allow(clippy::type_complexity)]
 fn lay_over(
     time: Res<Time>,
     mut script: Option<ResMut<ScriptState>>,
-    (mut phys, mut residents): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>),
+    (mut phys, mut residents, mut sim): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>, Option<ResMut<SimState>>),
     mut rising: Query<(Entity, &RefVisual, &ActorRig, &mut BlendPlayer, &mut KnockedOut)>,
     mut transforms: Query<&mut Transform>,
     globals: Query<&GlobalTransform>,
@@ -526,13 +528,15 @@ fn lay_over(
             // when it has one: the walker comes along, and the character is made
             // again where it stands when it next walks.
             if let Some(res) = residents.as_deref_mut() {
-                // Only a resident's height goes over to its feet's while it gets up.
-                if !res.put_walker(id, feet, crate::nav::tr_heading(&t)) {
-                    lift = 0.0;
-                }
                 // On another level the way it was on is gone: it takes up its
                 // package afresh from where it stands (#7421).
-                if elsewhere && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| res.got_up_elsewhere(&mut rt.game, id, feet, crate::nav::tr_heading(&t))) {
+                let played = script.as_deref_mut().and_then(|s| s.rt.as_mut()).zip(sim.as_deref_mut());
+                let got = res.gets_up(played, id, feet, crate::nav::tr_heading(&t), elsewhere);
+                // Only a resident's height goes over to its feet's while it gets up.
+                if !got.resident {
+                    lift = 0.0;
+                }
+                if got.afresh {
                     info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
                 }
             }
@@ -752,6 +756,78 @@ mod lay_over_tests {
     #[test]
     fn no_frame_shows_it_where_it_stood() {
         let mut world = World::new();
+        let (e, hips, clip, lay) = lying(&mut world, 7);
+        let place = world_root();
+        let lies = *world.get::<Transform>(e).unwrap();
+
+        world.run_system_once(lay_over).unwrap();
+        assert_eq!(*world.get::<Transform>(e).unwrap(), lies, "the clip is not on the bones yet");
+        assert!(world.get::<KnockedOut>(e).unwrap().stays_put());
+
+        first_pose(&mut world, e, hips, clip);
+        world.run_system_once(lay_over).unwrap();
+        let root = place.compute_affine() * world.get::<Transform>(e).unwrap().compute_affine();
+        let drawn = root.transform_point3(Vec3::new(0.0, -6.0, 9.0));
+        assert!((drawn - lay.0).xz().length() < 0.01, "{drawn} {}", lay.0);
+        assert!(!world.get::<KnockedOut>(e).unwrap().stays_put(), "laid over: its walker has it");
+    }
+
+    /// The played world is the simulation's: between scripts the game holds another one
+    /// (`nvf_play::script::with_world`). Scripts have the actor where it got up, on its own
+    /// level and on another, where only a restrained one's package goes on (#11282, #7421).
+    /// A co-op guest leaves the place and the package to the host.
+    #[test]
+    fn the_played_world_has_it_where_it_got_up() {
+        use crate::residents::brought_tests::{phys, sets_activity, walker_of, with_follower};
+        use fnv_ai::Activity;
+        let from = [100.0, 40.0, 30.0];
+        for (floor, restrained, guest) in [(30.0, true, false), (30.0, false, false), (-100.0, true, false), (-100.0, false, false), (-100.0, false, true)] {
+            let case = format!("floor {floor}, restrained {restrained}, guest {guest}");
+            let (mut residents, mut game, id) = with_follower(from);
+            sets_activity(&mut residents, id, Activity::There);
+            game.extra.entry(id).or_default().restrained = restrained;
+            game.coop_guest = guest;
+            let (forms, refs) = (game.world.forms, game.world.placed);
+            let played = std::mem::replace(&mut game.world, fnv_sim::World::new(forms, refs, Default::default()));
+            let mut script = ScriptState::over_plugins(&[]);
+            script.rt.as_mut().unwrap().game = game;
+
+            let mut world = World::new();
+            let (e, hips, clip, _) = lying(&mut world, id.0);
+            first_pose(&mut world, e, hips, clip);
+            world.insert_resource(SimState { forms, refs, world: played });
+            world.insert_resource(script);
+            world.insert_resource(residents);
+            world.insert_resource(phys(&[([0.0, 0.0, floor - 10.0], [600.0, 600.0, 10.0])]));
+            world.run_system_once(lay_over).unwrap();
+
+            let (feet, activity) = walker_of(world.resource(), id);
+            let (t, sim) = (*world.get::<Transform>(e).unwrap(), world.resource::<SimState>());
+            let s = sim.world.peek(id).unwrap();
+            assert!((feet[0] - from[0]).hypot(feet[1] - from[1]) > 40.0, "{case}: it was thrown, {feet:?}");
+            assert!((feet[2] - floor).abs() < 5.0, "{case}: {feet:?}");
+            assert_eq!([feet[0], feet[1]], [t.translation.x, t.translation.y], "{case}");
+            if guest {
+                assert_eq!(s.pos, from, "{case}");
+            } else {
+                assert_eq!((s.pos, s.rot[2]), (feet, crate::nav::tr_heading(&t)), "{case}");
+            }
+            let afresh = floor < 0.0 && !restrained && !guest;
+            assert_eq!(activity, if afresh { Activity::None } else { Activity::There }, "{case}");
+            let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert!(game.world.peek(id).is_none(), "{case}: the stand-in world is left alone");
+        }
+    }
+
+    /// The clip's first pose, about the actor's own place, is on the bones.
+    fn first_pose(world: &mut World, e: Entity, hips: Entity, clip: Arc<BoundClip>) {
+        world.get_mut::<Transform>(hips).unwrap().translation = Vec3::new(0.0, -6.0, 9.0);
+        world.get_mut::<BlendPlayer>(e).unwrap().layers[0] = Some(Layer { clip, phase: 0.0, weight: 1.0 });
+    }
+
+    /// `reference` about to get up, its ragdoll away from where it stood: its root, its
+    /// hips, its clip and where pelvis and head lie.
+    fn lying(world: &mut World, reference: u32) -> (Entity, Entity, Arc<BoundClip>, (Vec3, Vec3)) {
         world.init_resource::<Time>();
         let place = world_root();
         let top = world.spawn((place, GlobalTransform::from(place))).id();
@@ -760,26 +836,14 @@ mod lay_over_tests {
         let hips = world.spawn((Transform::from_xyz(0.0, -200.0, 9.0), ChildOf(e))).id();
         let head = world.spawn((Transform::from_xyz(0.0, 55.0, 2.0), ChildOf(hips))).id();
         let skel = PreparedSkeleton { parents: vec![None, Some(0), Some(1)], by_name: HashMap::from([("Bip01 Pelvis".to_string(), 1), ("Bip01 Head".to_string(), 2)]), ..Default::default() };
-        let rig = ActorRig { reference: 7, base: 1, body: 1, skeleton: String::new(), skel: Arc::new(skel), nodes: vec![e, hips, head], base_scale: 1.0 };
+        let rig = ActorRig { reference, base: 1, body: 1, skeleton: String::new(), skel: Arc::new(skel), nodes: vec![e, hips, head], base_scale: 1.0 };
         let clip = crate::ragdoll::tests::clip();
         let to_world = |v: Vec3| place.transform_point(v);
         let lay = (to_world(Vec3::new(120.0, -160.0, 39.0)), to_world(Vec3::new(175.0, -160.0, 41.0)));
         let player = BlendPlayer::new(vec![e, hips, head], Arc::new(vec![Transform::IDENTITY; 3]));
         let ko = KnockedOut { stood: Transform::from_xyz(100.0, 40.0, 30.0), face_up: None, left_up: None, phase: Phase::Align { lay, clip: clip.clone(), until: 1.0, turn_over: false } };
-        world.entity_mut(e).insert((RefVisual(7), rig, player, ko));
-
-        world.run_system_once(lay_over).unwrap();
-        assert_eq!(*world.get::<Transform>(e).unwrap(), lies, "the clip is not on the bones yet");
-        assert!(world.get::<KnockedOut>(e).unwrap().stays_put());
-
-        // The clip's first pose, about the actor's own place.
-        world.get_mut::<Transform>(hips).unwrap().translation = Vec3::new(0.0, -6.0, 9.0);
-        world.get_mut::<BlendPlayer>(e).unwrap().layers[0] = Some(Layer { clip, phase: 0.0, weight: 1.0 });
-        world.run_system_once(lay_over).unwrap();
-        let root = place.compute_affine() * world.get::<Transform>(e).unwrap().compute_affine();
-        let drawn = root.transform_point3(Vec3::new(0.0, -6.0, 9.0));
-        assert!((drawn - lay.0).xz().length() < 0.01, "{drawn} {}", lay.0);
-        assert!(!world.get::<KnockedOut>(e).unwrap().stays_put(), "laid over: its walker has it");
+        world.entity_mut(e).insert((RefVisual(reference), rig, player, ko));
+        (e, hips, clip, lay)
     }
 }
 

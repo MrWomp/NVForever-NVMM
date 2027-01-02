@@ -713,6 +713,9 @@ pub const FOLLOW_SLOWEST: f32 = 0.5;
 /// step with: it goes on at the target's pace within its distance rather than stopping
 /// there and setting off again [our choice].
 pub const FOLLOW_MOVING: f32 = 20.0;
+/// How far inside the distance at which it sets off one led by the actor it follows stops
+/// ([`Ai::leads`]), game units [design].
+const LED_STOP_INSET: f32 = 16.0;
 /// In a column of followers ([`Ai::ahead_in_column`]), how near each one after the first
 /// keeps to the one ahead of it, game units, at most the package's own distance [our
 /// choice: the owner's playtest of 2026-10-24 asked for followers of one leader to walk
@@ -759,6 +762,11 @@ pub fn keep_step_speed(target_pace: f32, away: f32, keep: f32, walk: f32, run: f
 /// for again, and not more often than every [`REPLAN_SECONDS`] [our choice].
 const REPLAN_DISTANCE: f32 = 64.0;
 const REPLAN_SECONDS: f64 = 0.5;
+/// How far someone a Travel package leads to may shift and still count as standing still
+/// ([`Ai::travel_after`]), units [design].
+const TRAVEL_STRAYED: f32 = 1.0;
+/// How far off one in another cell counts as in [`Ai::travel_after`], units [design].
+const FAR_OFF: f32 = 4096.0;
 /// How long a greeter stands with its line to the player blocked before it closes in
 /// ([`Ai::close_in_unseen`]), seconds [design: four of the engine's measurements of the
 /// line, which come every 0.25 s; the first may be from before a wait or a load, #10491].
@@ -922,6 +930,8 @@ pub struct Agent {
     /// What it does in a combat state (`crate::alert`): its package's own doings wait
     /// meanwhile.
     pub search: Option<crate::alert::Search>,
+    /// Whether the target it fights keeps moving away from it (creatures, `alert.rs`).
+    pub(crate) leaving: Option<crate::alert::Leaving>,
     /// A target a combat chase or door pursuit found no way to (`Ai::close_in`,
     /// `Ai::door_pursuit_step`), when it may look for one again and how long it waited this
     /// time: until then it holds its ground without a new search (#3785). Cleared when
@@ -930,6 +940,9 @@ pub struct Agent {
     /// A moving non-combat package target that a walk found no way after
     /// ([`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
     pub(crate) follow_no_way: Option<FollowNoWay>,
+    /// Where the one a Travel package led to was seen out of its radius, and since when it
+    /// stands there ([`Ai::travel_after`]).
+    travel_seen: Option<(Place, f64)>,
     /// An Escort package's place without a complete way yet ([`Ai::escort_no_way`]).
     pub escort_no_way: Option<crate::errand::EscortNoWay>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
@@ -947,6 +960,8 @@ pub struct Agent {
     /// A rooted actor that never turns either ([`Ai::fix_heading`]): nothing changes its
     /// heading, in or out of combat.
     pub fixed: bool,
+    /// In a vehicle's seat (`crate::rider`): `rooted` and `fixed` as they were before.
+    pub(crate) ride: Option<(bool, bool)>,
     /// The heading it is to stand facing where it arrived (an idle marker's, a sandbox
     /// spot's): turned to on the spot at the standing turn rate, not taken at once
     /// [design; owner's playtest 2026-10-11: actors turned half about in a frame].
@@ -1217,6 +1232,8 @@ pub struct Ai {
     /// Restrained actors, whose package begins again once they are released
     /// ([`Ai::begin_in_place`]).
     restrained: std::collections::BTreeSet<FormId>,
+    /// Who rides in a vehicle's seat (`crate::rider`).
+    pub(crate) riders: std::collections::BTreeSet<FormId>,
     /// Actors the player woke and who stay up (`Game::woken`).
     woken: std::collections::BTreeSet<FormId>,
     /// Actors put off the furniture their package gave them by a death, a knockout or a
@@ -1408,7 +1425,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), codemod_approach: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), mid_low: Default::default(), coming: Default::default(), loaded: None, also_loaded: Vec::new(), speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), closing_in_sight: Vec::new(), locked_doors: Vec::new(), locked_facts: Default::default(), placed_open: Vec::new(), trigger_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), laid: Default::default(), closed_in: BTreeMap::new(), unseen_for: BTreeMap::new(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), starting: None, restored: BTreeMap::new(), stalled: BTreeMap::new(), lost_ways: Default::default() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), codemod_approach: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), mid_low: Default::default(), coming: Default::default(), loaded: None, also_loaded: Vec::new(), speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), closing_in_sight: Vec::new(), locked_doors: Vec::new(), locked_facts: Default::default(), placed_open: Vec::new(), trigger_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), riders: Default::default(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), laid: Default::default(), closed_in: BTreeMap::new(), unseen_for: BTreeMap::new(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), starting: None, restored: BTreeMap::new(), stalled: BTreeMap::new(), lost_ways: Default::default() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1435,10 +1452,8 @@ impl Ai {
         for (m, user) in self.markers.iter().filter(|(_, u)| **u != actor) {
             held.add(*m, *user);
         }
-        for (user, e) in game.extra.iter().filter(|(u, _)| **u != actor) {
-            if let Some(u) = e.furniture {
-                held.add(u.reference, *user);
-            }
+        for (user, u) in game.furniture_users().into_iter().filter(|(user, _)| *user != actor) {
+            held.add(u.reference, user);
         }
         held
     }
@@ -2046,7 +2061,7 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         let was_in_combat = game.awareness.state(actor).in_combat();
-        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, short_of: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, escort_no_way: None, reach_fails: None, was_in_combat, face_to: None, faced: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
+        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, short_of: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, travel_seen: None, escort_no_way: None, reach_fails: None, was_in_combat, face_to: None, faced: None, following: None, rooted: false, fixed: false, ride: None, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default(), leaving: None });
         Ok(())
     }
 
@@ -2065,6 +2080,21 @@ impl Ai {
             out.push((r, ours));
         }
         out
+    }
+
+    /// Something other than its walk put `actor` at `feet`, facing `heading`: a ragdoll it
+    /// got up over. Its walker stands there, and so does the game's reference, which the
+    /// walk alone would write: never for an actor that does not walk, as a restrained one
+    /// (#11282). What it is doing stays as it was ([`Ai::relocate`] starts that afresh).
+    /// `game` must hold the played world. `Ok(false)` for an actor the AI does not look
+    /// after; the error when the walker stands there and the game refused the place.
+    pub fn stand_at(&mut self, game: &mut Game, actor: FormId, feet: [f32; 3], heading: f32) -> Result<bool, String> {
+        let Some(a) = self.agents.get_mut(&actor) else { return Ok(false) };
+        let w = &mut a.walker;
+        (w.feet, w.heading, w.tri) = (feet, heading, fnv_nav::graph::NONE);
+        let place = Place { space: w.space, pos: feet };
+        let cell = goal::cell_of_place(game.world.placed, &place).or_else(|| game.cell_of(actor));
+        game.set_actor_place(actor, cell, feet, heading).map(|()| true)
     }
 
     /// `actor` was put somewhere by a script: its walker starts again where the game has
@@ -2452,6 +2482,7 @@ impl Ai {
     /// Actors out of the high process get their own, less frequent update
     /// ([`crate::process`]).
     pub fn update_moved(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, open: &mut dyn Mover) {
+        self.carry_riders(game);
         self.step(game, nav, dt, open, false);
         self.update_low(game, nav, dt);
         self.report_eligibility(game);
@@ -2505,6 +2536,9 @@ impl Ai {
     /// is not quiet ([`Ai::update_moved`] gives them their own, now and then), and those
     /// not updated there at all out of every update.
     fn step(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, open: &mut dyn Mover, quiet: bool) {
+        // What was written of the references since the game's tick is filed once, not looked
+        // through again for each actor that asks who sits where (`Game::furniture_users`).
+        game.extra.refresh_index();
         // A StartConversation speaker the AI does not walk (not handed to it yet: its
         // cell has not loaded, or it could not be) talks once it is near the player, a
         // script having moved it or the player having come up; until then its greeting
@@ -2894,6 +2928,9 @@ impl Ai {
         if !alerted && !chatting && !ordered && !backing && matches!(self.agents[&actor].goal, Some(Goal::Follow(_))) {
             self.follow_step(game, nav, actor);
         }
+        if !alerted && !chatting && !ordered && !backing {
+            self.travel_after(game, nav, actor);
+        }
         if !quiet && !alerted && !chatting && !ordered && self.agents[&actor].errand.is_some() {
             self.errand_step(game, nav, actor, dt);
         }
@@ -3201,6 +3238,86 @@ impl Ai {
         }
     }
 
+    /// One update of a walk to a Travel package's place that is a person or a creature: it
+    /// goes where that one is now, not where it stood when the walk began, and is there
+    /// once within the package's radius, measured as `GetDistance` does (the packages that
+    /// take over at the place ask for the same distance). Harkness goes up to Zimmer so,
+    /// who walks about Rivet City meanwhile (#9336) [hypothesis: the original's way to a
+    /// place that moves is not measured, observer check 9336-travel-to-someone-who-walks;
+    /// design: the way is planned again when that one has moved [`REPLAN_DISTANCE`] or a
+    /// tenth of the distance between them, if that is more, at most every
+    /// [`REPLAN_SECONDS`]; one that has arrived sets off again, while the package is still
+    /// its own, when that one is [`REPLAN_DISTANCE`] out of the radius, or stands still at
+    /// any distance out of a radius the package names, or the packages that take over there
+    /// would never have their
+    /// distance: Sheriff Simms stood 258 units from Burke, who had sat down, with 256 asked
+    /// for]. Where there is no
+    /// way to them just now it stands and tries again ([`Ai::no_way`]).
+    fn travel_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
+        let Some((who, package, now, radius)) = self.travel_target(game, actor) else { return };
+        let reach = radius.max(self.cfg.arrive);
+        let a = &self.agents[&actor];
+        let feet = Place { space: a.walker.space, pos: a.walker.feet };
+        let far = if feet.space == now.space { goal::dist(feet.pos, now.pos) } else { FAR_OFF };
+        // No way to them a moment ago: until the retry is due, or they come to it.
+        if a.activity == Activity::There && a.follow_no_way.is_some_and(|r| r.package == package && r.target == who) {
+            if feet.space == now.space && far <= reach {
+                self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+                self.arrived(game, nav, actor);
+            } else if !self.no_way_pending(game, actor, package, who) {
+                self.travel_on(game, nav, actor, package, now);
+            }
+            return;
+        }
+        let Some(Goal::Near { place, .. }) = &a.goal else { return };
+        let gone = if place.space == now.space { goal::dist(place.pos, now.pos) } else { FAR_OFF };
+        let moved = gone > (far / 10.0).max(REPLAN_DISTANCE);
+        // A little way on since this one came to it, and out of the radius by it: it goes up
+        // again once the other has stood still for a moment.
+        let strayed = a.activity == Activity::There && !moved && gone > TRAVEL_STRAYED && radius > self.cfg.arrive && far > reach;
+        let still = a.travel_seen.filter(|(at, _)| at.space == now.space && goal::dist(at.pos, now.pos) <= TRAVEL_STRAYED);
+        let settled = strayed && still.is_some_and(|(_, since)| game.time >= since + REPLAN_SECONDS);
+        let again = match a.activity {
+            Activity::Travelling if feet.space == now.space && far <= reach => return self.arrived(game, nav, actor),
+            Activity::Travelling => moved,
+            Activity::There => settled || moved && (feet.space != now.space || far > reach + REPLAN_DISTANCE),
+            _ => false,
+        };
+        if !strayed {
+            self.agents.get_mut(&actor).expect("listed").travel_seen = None;
+        } else if still.is_none() {
+            self.agents.get_mut(&actor).expect("listed").travel_seen = Some((now, game.time));
+        }
+        let a = &self.agents[&actor];
+        if again && game.time >= a.trip_started + REPLAN_SECONDS {
+            self.travel_on(game, nav, actor, package, now);
+        }
+    }
+
+    /// Plan the walk of [`Ai::travel_after`] to where that one is `now`.
+    fn travel_on(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, now: Place) {
+        if let Some(Goal::Near { place, .. }) = &mut self.agents.get_mut(&actor).expect("listed").goal {
+            *place = now;
+        }
+        self.plan(game, nav, actor, package, now, None);
+        // A way found again: the next failure starts afresh.
+        let a = self.agents.get_mut(&actor).expect("listed");
+        if a.activity == Activity::Travelling {
+            a.follow_no_way = None;
+        }
+    }
+
+    /// For an actor on its own way to a Travel package's place that is an actor: that
+    /// one, the package, where that one is now, and the radius.
+    fn travel_target(&self, game: &Game, actor: FormId) -> Option<(FormId, FormId, Place, f32)> {
+        let a = &self.agents[&actor];
+        let (Some(package), Some(Goal::Near { radius, reference: Some(r), .. })) = (a.package, &a.goal) else { return None };
+        let own = a.errand.is_none() && a.talk.is_none() && a.chat.is_none() && a.search.is_none() && a.walk_up.is_none() && a.weapon_order.is_none() && a.sandbox.is_none();
+        let travels = own && *r != actor && crate::arrive::is_actor(game, *r) && game.package_def(&package).is_some_and(|d| d.ty == PackageType::Travel);
+        let now = goal::place_of_ref(game, *r).filter(|_| travels && game.present(*r))?;
+        Some((*r, package, now, *radius))
+    }
+
     /// One update of a Follow or Accompany package ([`Goal::Follow`]): an actor that
     /// stands sets off after its target once the target is more than its distance away
     /// (in another space: through the doors between), and the way is planned again when
@@ -3258,7 +3375,11 @@ impl Ai {
             self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
         }
         let away = if feet.space == target.space { hdist(feet.pos, target.pos) } else { f32::INFINITY };
-        let keep = f.distance.max(self.cfg.arrive);
+        // Led by the one it follows (an Escort package): it comes up as near as that one
+        // asks for before it goes on, or the two would stand and wait for each other.
+        let led = self.leads(f.target).filter(|l| l.0 == actor).map(|l| l.1);
+        let keep = led.map_or(f.distance, |near| f.distance.min(near)).max(self.cfg.arrive);
+        let slack = if led.is_some() { 0.0 } else { FOLLOW_SLACK };
         if travelling {
             let following = self.agents[&actor].following;
             let moved = following.is_none_or(|(to, _, _)| to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE);
@@ -3266,6 +3387,8 @@ impl Ai {
             // has not stood about since (a second more without the way planned again).
             let in_step = following.is_some_and(|(_, replan, pace)| pace.is_some_and(|v| v >= FOLLOW_MOVING) && (moved || game.time < replan + 1.0));
             let stop_at = follow_stop_at(keep, self.cfg.arrive, in_step, ahead.is_some());
+            // It starts again at `keep`: a little inside, or it starts and stops by turns.
+            let stop_at = if led.is_some() { stop_at.min((keep - LED_STOP_INSET).max(self.cfg.arrive)) } else { stop_at };
             if away <= stop_at && (feet.pos[2] - target.pos[2]).abs() <= 256.0 {
                 let a = self.agents.get_mut(&actor).expect("listed");
                 (a.walker.follower, a.activity, a.following, a.follow_no_way) = (None, Activity::There, None, None);
@@ -3291,7 +3414,7 @@ impl Ai {
         // band: clear prior unreachable retry state so a later departure starts fresh
         // [design].
         if self.agents[&actor].activity == Activity::There
-            && away <= keep + FOLLOW_SLACK
+            && away <= keep + slack
             && (feet.pos[2] - target.pos[2]).abs() <= 256.0
         {
             self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
@@ -3299,8 +3422,17 @@ impl Ai {
         }
         // No way after it a moment ago: it stands until the retry is due (#7047).
         let retry_later = self.no_way_pending(game, actor, package, f.target);
-        if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK && !retry_later {
+        if self.agents[&actor].activity == Activity::There && away > keep + slack && !retry_later {
             self.follow_plan(game, nav, actor, package, f, target, away, lead_away, None, true);
+        }
+    }
+
+    /// The one `leader` leads with an Escort package, and how near that one must come for
+    /// it to go on after a wait ([`crate::errand::ESCORT_SLACK`] inside the distance).
+    fn leads(&self, leader: FormId) -> Option<(FormId, f32)> {
+        match &self.agents.get(&leader)?.goal {
+            Some(Goal::Escort(e)) => Some((e.target, e.distance - crate::errand::ESCORT_SLACK)),
+            _ => None,
         }
     }
 
@@ -3313,19 +3445,25 @@ impl Ai {
     /// behind elsewhere) is passed over. Their order stays as it was; newcomers take
     /// their places at the end, the nearer the leader the further forward, those in
     /// another space last [our choice: a line that kept reordering by distance would
-    /// have followers overtake each other].
+    /// have followers overtake each other]. The one the leader escorts is always the first:
+    /// the leader waits for it, and behind another it never came near enough [design,
+    /// #9336: Zimmer, Harkness and the bodyguard stood in Rivet City's hall for good].
     fn ahead_in_column(&mut self, game: &Game, actor: FormId, leader: FormId, leader_at: Place) -> Option<(FormId, Place, usize)> {
         let member = |id: FormId, a: &Agent| matches!(&a.goal, Some(Goal::Follow(g)) if g.target == leader) && game.present(id) && !game.extra.get(&id).is_some_and(|e| e.dead);
         let members: Vec<FormId> = self.agents.iter().filter(|(id, a)| member(**id, a)).map(|(id, _)| *id).collect();
         if !members.contains(&actor) {
             return None;
         }
+        let led = self.leads(leader).map(|l| l.0);
         let column = self.columns.entry(leader).or_default();
         column.retain(|id| members.contains(id));
         let away = |w: &fnv_nav::Walker| if w.space == leader_at.space { hdist(w.feet, leader_at.pos) } else { f32::INFINITY };
         let mut new: Vec<(f32, FormId)> = members.iter().filter(|id| !column.contains(id)).map(|id| (away(&self.agents[id].walker), *id)).collect();
         new.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         column.extend(new.into_iter().map(|(_, id)| id));
+        if let Some(at) = column.iter().position(|id| Some(*id) == led) {
+            column[..=at].rotate_right(1);
+        }
         let i = column.iter().position(|id| *id == actor)?;
         let mine = self.agents[&actor].walker.space;
         let one = column[..i].iter().rev().copied().find(|id| [leader_at.space, mine].contains(&self.agents[id].walker.space))?;
@@ -4432,15 +4570,21 @@ impl Ai {
         // A block that let it through by name opens the lock for it (`path_params`,
         // `Game::door_script_admits`, #8055).
         let admitted = answer == fnv_game::npc_doors::DoorAnswer::Let && game.door_script_admits(actor, FormId(door));
-        let locked_out = in_place && !open_in_place && !admitted && game.world.own_lock(FormId(door)).is_some_and(|lock| {
-            lock.locked
-                && !unseen
-                && !p.open_locked
-                && !p.owned_doors.contains(&door)
-                && !game.ownership(FormId(door)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))
-                && !lock.key.is_some_and(|key| p.keys.contains(&key.0) || game.world.item_count(actor, key).is_ok_and(|n| n > 0))
+        let lock = game.world.own_lock(FormId(door)).filter(|l| l.locked && in_place && !open_in_place);
+        // It is the door's owner, or carries its key.
+        let its_own = lock.is_some_and(|lock| {
+            p.owned_doors.contains(&door)
+                || game.ownership(FormId(door)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))
+                || lock.key.is_some_and(|key| p.keys.contains(&key.0) || game.world.item_count(actor, key).is_ok_and(|n| n > 0))
         });
+        let locked_out = lock.is_some() && !admitted && !unseen && !p.open_locked && !its_own;
         if open_in_place || (answer != fnv_game::npc_doors::DoorAnswer::Refused && !locked_out) {
+            // Opening it unlocks it, for good, as the player's key does [observed, #11173,
+            // job p396: doors.md §3.1]. One let through by its script's or our own leave
+            // keeps the lock [design: not measured].
+            if its_own {
+                let _ = game.world.unlock(FormId(door));
+            }
             return true;
         }
         // A door planned through on a trigger's promise that no trigger opened: closed to
@@ -5013,10 +5157,18 @@ impl Ai {
     ///
     /// A Find package's walk after an actor ([`Ai::find_chases`]) is not set aside: the
     /// actor moves, so it waits and tries again shortly ([`Ai::follow_no_way`], #7047).
+    /// Nor is a Travel package's to an actor ([`Ai::travel_after`], #9336), except where
+    /// the out of sight rule above puts it there.
     #[allow(clippy::too_many_arguments)]
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
         if let Some(after) = self.find_chases(game, actor) {
             return self.follow_no_way(game, nav, actor, package, after, from, to, e, false);
+        }
+        if let Some((who, _, now, _)) = self.travel_target(game, actor) {
+            let put_there = !self.is_high(actor) && matches!(e, PathError::Unreachable { .. }) && nav.joined_by_doors(from, to) == Some(false);
+            if now == to && patrol_point.is_none() && !put_there {
+                return self.follow_no_way(game, nav, actor, package, who, from, to, e, false);
+            }
         }
         let escorts = matches!(self.agents[&actor].goal, Some(Goal::Escort(_)));
         // The place off the navmesh; or the walk as far as there is a way, not found either.
@@ -5484,6 +5636,8 @@ impl Ai {
             // docs/spec-notes/npc-behaviour-compare.md §8; a Goodsprings settler called
             // from 1,000 units the same, #4935).
             _ if own_walk || a.search.is_some() || a.chat.is_some() || a.walk_up.is_some() => false,
+            // Up to someone: [`Ai::travel_after`] measures it from where they are now.
+            _ if self.travel_target(game, actor).is_some() => false,
             (Some(Goal::Near { place, radius, .. }), _) => *radius > self.cfg.arrive && self.within(feet, *place, *radius),
             (Some(Goal::Inside { space, .. }), _) => feet.space == *space,
             _ => false,
@@ -5521,6 +5675,19 @@ impl Ai {
             a.following = None;
             return;
         }
+        // At the end of the way to someone who has walked on: after them, no sooner than
+        // [`REPLAN_SECONDS`] after the last plan.
+        if let Some((_, package, now, radius)) = self.travel_target(game, actor) {
+            let a = &self.agents[&actor];
+            let gone = matches!(&a.goal, Some(Goal::Near { place, .. }) if *place != now);
+            if gone && a.short_of.is_none() && !self.within(Place { space: a.walker.space, pos: a.walker.feet }, now, radius) {
+                if game.time >= a.trip_started + REPLAN_SECONDS {
+                    self.travel_on(game, nav, actor, package, now);
+                }
+                return;
+            }
+        }
+        let a = self.agents.get_mut(&actor).expect("listed");
         let Some(package) = a.package else {
             // Back where it was placed (`back_home`): it stands there, facing as placed.
             a.activity = Activity::There;
@@ -6573,6 +6740,134 @@ mod tests {
         assert!(admitted > 5 && promised == PROMISED.len(), "at most {admitted} by their scripts and {promised} by a trigger's");
     }
 
+    /// Who holds what is the same as from a walk of every reference with a changed state
+    /// ([`Ai::held`]), whoever sits down, gets up, falls or has a seat or marker kept.
+    #[test]
+    fn what_others_hold_is_what_a_walk_of_every_reference_finds() {
+        fn plain(ai: &Ai, game: &Game, actor: FormId) -> crate::furniture::Held {
+            let mut held = crate::furniture::Held::default();
+            for (user, f) in ai.taken.iter().filter(|(u, _)| **u != actor) {
+                held.add(*f, *user);
+            }
+            for (m, user) in ai.markers.iter().filter(|(_, u)| **u != actor) {
+                held.add(*m, *user);
+            }
+            for (user, e) in game.extra.iter().filter(|(u, _)| **u != actor) {
+                if let Some(u) = e.furniture {
+                    held.add(u.reference, *user);
+                }
+            }
+            held
+        }
+        let who: Vec<FormId> = (0xA00..0xA20).map(FormId).chain([FormId::PLAYER_REF, WALKER]).collect();
+        let things: Vec<FormId> = (0xB00..0xB08).map(FormId).collect();
+        let mut most = 0;
+        for seed in 0..40u32 {
+            let mut state = seed;
+            let mut draw = |n: usize| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 16) as usize % n
+            };
+            with_doors(Vec::new(), &[], |game| {
+                let mut ai = Ai::new(AiConfig::default());
+                for _ in 0..300 {
+                    let (one, thing) = (who[draw(who.len())], things[draw(things.len())]);
+                    let using = fnv_game::game::FurnitureUse { reference: thing, marker_id: 1, state: 3 };
+                    match draw(16) {
+                        0..=4 => game.set_furniture_use(one, Some(using)),
+                        5 | 6 => game.set_furniture_use(one, None),
+                        7 => game.extra.entry(one).or_default().furniture = Some(using),
+                        8 => _ = game.extra.remove(&one),
+                        9 => game.extra.entry(one).or_default().dead = true,
+                        10 => _ = ai.taken.insert(one, thing),
+                        11 => _ = ai.taken.remove(&one),
+                        12 => _ = ai.markers.insert(thing, one),
+                        13 => _ = ai.markers.remove(&thing),
+                        // As an update of the AI begins.
+                        _ => game.extra.refresh_index(),
+                    }
+                    let asks = who[draw(who.len())];
+                    let held = ai.held(game, asks);
+                    assert_eq!(held, plain(&ai, game, asks), "seed {seed}");
+                    most = most.max(things.iter().map(|t| held.users(*t)).sum::<usize>());
+                }
+            });
+        }
+        assert!(most > 10, "at most {most} held");
+    }
+
+    /// The references of an area (`errand::cells_around`) are the placed ones of its cells,
+    /// then those made at run time there, as a walk of all of these finds them: outdoors
+    /// over several cells and in an interior, as they move, go and come back.
+    #[test]
+    fn an_areas_created_references_are_those_a_walk_of_them_all_finds() {
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_game::{game::GameConfig, GameData};
+        use fnv_script::FunctionTable;
+        const WORLD: FormId = FormId(0x700);
+        const MISC: FormId = FormId(0x702);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let functions = root.join("schemas/script/functions.json");
+        let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
+        let order = LoadOrder::new(&[]).unwrap();
+        let mut refs = fnv_sim::RefTable::default();
+        // A square of 5 by 5 cells with one placed reference each, and an interior with one.
+        let mut cells = vec![OF_CELL];
+        for (i, (x, y)) in (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x, y))).enumerate() {
+            let cell = FormId(0x710 + i as u32);
+            refs.world_grid.entry(WORLD).or_default().insert((x, y), cell);
+            refs.cell_world.insert(cell, WORLD);
+            cells.push(cell);
+        }
+        let mut stand: Vec<FormId> = Vec::new();
+        for (i, &cell) in cells.iter().enumerate() {
+            let id = FormId(0x900 + i as u32);
+            let mut r = placed(id, MISC);
+            r.cell = Some(cell);
+            refs.refs.insert(id, r);
+            refs.by_cell.insert(cell, vec![id]);
+            stand.push(id);
+        }
+        let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(MISC, *b"MISC");
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), GameConfig::default());
+        let mut state = 7u32;
+        let mut draw = |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % n
+        };
+        let mut most = 0;
+        for _ in 0..2000 {
+            let cell = [None, Some(cells[draw(cells.len())])][draw(8).min(1)];
+            let one = stand[draw(stand.len())];
+            match draw(6) {
+                0 => stand.push(game.world.place(MISC, cell, [0.0; 3], [0.0; 3], 1).unwrap()),
+                1 => game.world.set_deleted(one, draw(3) != 0).unwrap(),
+                2 | 3 => game.world.get(one).unwrap().cell = cell,
+                _ => {}
+            }
+            let (centre, radius): (Place, f32) = match draw(3) {
+                0 => (Place { space: Space::Interior(OF_CELL.0), pos: [0.0; 3] }, 500.0),
+                _ => (Place { space: Space::World(WORLD.0), pos: [draw(3) as f32 * 4096.0 - 2048.0, 100.0, 0.0] }, [500.0, 6000.0][draw(2)]),
+            };
+            let around: Vec<FormId> = match centre.space {
+                Space::Interior(c) => vec![FormId(c)],
+                Space::World(w) => {
+                    let (x, y) = fnv_world::cell_of(centre.pos[0], centre.pos[1]);
+                    let k = (radius / 4096.0).ceil() as i32;
+                    let square = (-k..=k).flat_map(|dx| (-k..=k).map(move |dy| (x + dx, y + dy)));
+                    square.filter_map(|at| refs.world_grid[&FormId(w)].get(&at).copied()).collect()
+                }
+            };
+            let mut plain: Vec<FormId> = around.iter().flat_map(|c| refs.by_cell[c].iter().copied()).collect();
+            plain.extend(game.world.created().filter(|(_, s)| s.cell.is_some_and(|c| around.contains(&c)) && !s.deleted()).map(|(id, _)| id));
+            assert_eq!(crate::errand::cells_around(&game, centre, radius), plain);
+            most = most.max(plain.len() - around.len());
+        }
+        assert!(most > 20, "at most {most} created references in an area");
+    }
+
     /// What a look for a weapon leaves out by its position alone, the rest of what it asks
     /// leaves out as well: a reference not in the world, in another space, or out of reach.
     #[test]
@@ -6669,6 +6964,7 @@ mod tests {
             let mut ai = Ai::new(AiConfig::default());
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
+                travel_seen: None,
                 first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
@@ -6688,6 +6984,7 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: Some(crate::alert::Search::Holding { target: ENEMY }),
+                leaving: None,
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0, short: false }),
                 escort_no_way: None,
@@ -6697,7 +6994,7 @@ mod tests {
                 faced: None,
                 following: None,
                 rooted: false,
-                fixed: false,
+                fixed: false, ride: None,
                 asked_door: None,
                 weapon_order: None,
                 errand: None,
@@ -6758,8 +7055,10 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: None,
+                leaving: None,
                 no_way_to: Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: None,
+                travel_seen: None,
                 escort_no_way: None,
                 reach_fails: Some((ENEMY, 1)),
                 was_in_combat: false,
@@ -6767,7 +7066,7 @@ mod tests {
                 faced: None,
                 following: None,
                 rooted: false,
-                fixed: false,
+                fixed: false, ride: None,
                 asked_door: None,
                 weapon_order: None,
                 errand: None,
@@ -6800,6 +7099,7 @@ mod tests {
         let seed = |ai: &mut Ai, game: &mut Game, rooted: bool| {
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
+                travel_seen: None,
                 first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
@@ -6819,6 +7119,7 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: None,
+                leaving: None,
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(follow),
                 escort_no_way: None,
@@ -6828,7 +7129,7 @@ mod tests {
                 faced: None,
                 following: None,
                 rooted,
-                fixed: false,
+                fixed: false, ride: None,
                 asked_door: None,
                 weapon_order: None,
                 errand: None,

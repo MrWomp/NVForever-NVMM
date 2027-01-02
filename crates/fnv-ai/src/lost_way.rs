@@ -109,6 +109,14 @@ fn deciding(nav: &NavGraph, params: &PathParams) -> PathParams {
     }
 }
 
+/// `params` without load doors, the fallback's too: a body of its own size looks by those
+/// where its own limits find no way (#11227).
+pub(crate) fn no_load_doors(mut params: PathParams) -> PathParams {
+    params.doors = false;
+    params.fallback = params.fallback.map(|f| Box::new(no_load_doors(*f)));
+    params
+}
+
 /// `params` with its searches, the fallback's too, ending after `triangles` a leg.
 pub(crate) fn within(mut params: PathParams, triangles: usize) -> PathParams {
     params.max_expanded = params.max_expanded.min(triangles);

@@ -60,6 +60,8 @@ mod reports;
 #[cfg(feature = "desktop")]
 mod skin;
 #[cfg(feature = "desktop")]
+mod skin_anim;
+#[cfg(feature = "desktop")]
 pub mod skin_geometry;
 #[cfg(feature = "desktop")]
 mod skin_paint;

@@ -1288,6 +1288,7 @@ mod tests {
             centre: None,
             waiting: Vec::new(),
             model_overrides: HashMap::new(),
+            base_models: Default::default(),
             coop_areas: Vec::new(),
             travels: 0,
         };

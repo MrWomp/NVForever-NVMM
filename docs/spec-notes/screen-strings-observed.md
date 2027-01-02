@@ -120,6 +120,38 @@ A click on a World Map marker (`travel.rs` `OWN_QUESTION`, `Refusal::own_text`):
 The hovered marker is named under its icon with its reputation, "Goodsprings (Neutral)"
 (`o40k_travel.046.plain_m1_hover`); not compared with NVForever's map here.
 
+## Reputation titles
+
+The box that opens when a reputation's title changes (#10912): the reputation's name in the
+frame, the title on the first line, the description under it, one button "Ok". Run `reptitles`
+of 2026-12-31 from a save outdoors ([`tools/capture/reputation_titles`](../../tools/capture/reputation_titles/README.md)):
+one reputation (Primm, scale 30) brought to each pair of levels, 24 boxes, most pairs twice (once
+with fame rising last, once with infamy). No mod that changes text was loaded.
+
+| Fame | Infamy | Title | Description | Shot |
+|---|---|---|---|---|
+| 0 | 0 | Neutral | People don't know enough about you to form an opinion. | `f0i0_loss` |
+| 0 | 1 | Shunned | You've left a poor impression on the community and may be shunned as a result. | `f0i1_infamy` |
+| 0 | 2 | Hated | Now that folks know you're bad, most people outright hate you. | `f0i2_infamy` |
+| 0 | 3 | Vilified | For your overwhelmingly monstrous behavior, you have become vilified by the community. | `f0i3_infamy` |
+| 1 | 0 | Accepted | Folks have come to accept you for your helpful nature. | `f1i0_fame` |
+| 1 | 1 | Mixed | A little bit good mixed with a little bit bad, people haven't figured you out yet. | `f1i1_fame` |
+| 1 | 2 | Sneering Punk | Even though you've done some good for the community, people still think you're a punk. | `f1i2_fame` |
+| 1 | 3 | Merciful Thug | Despite your reputation as a thug, you are known to occasionally show a charitable side. | `f1i3_fame` |
+| 2 | 0 | Liked | Enough news of your good works has been passed around that people like you. | `f2i0_fame` |
+| 2 | 1 | Smiling Troublemaker | People know you're good at heart even though you're occasionally a troublemaker. | `f2i1_fame` |
+| 2 | 2 | Unpredictable | No one's sure what to make of your unpredictable nature, but you've left a strong impression. | `f2i2_fame` |
+| 2 | 3 | Soft-Hearted Devil | (the setting `sRepTitlePosTwoNegThreeDesc`, a record of FalloutNV.esm: read from there, not repeated here) | `f2i3_fame` |
+| 3 | 0 | Idolized | Renowned for your extensive support and goodwill, you are idolized by the community. | `f3i0_fame` |
+| 3 | 1 | Good Natured Rascal | Your reputation as a good-natured friend of the community manages to outshine your dark side. | `f3i1_fame` |
+| 3 | 2 | Dark Hero | Folks still think you're some kind of hero, but you sure can be nasty sometimes. | `f3i2_fame` |
+| 3 | 3 | Wild Child | Your wild, seemingly capricious behavior leaves people scratching their heads in confusion and avoiding close contact. | `f3i3_fame` |
+
+The full stop after "helpful nature" stood under the mouse pointer in these pictures; it was read
+from one more run with the pointer moved away. The description for 2 and 3 is the same as the one FalloutNV.esm holds
+as a setting. The Pip-Boy's page and the map show the same titles: "Neutral" on the map
+(`o40k_travel.046.plain_m1_hover`).
+
 ## Key hints
 
 Every menu seen writes its keyboard hints as the key's letter followed by `)`, after the
@@ -232,10 +264,12 @@ The prompt under the crosshair, the object placed in front of the player (`scree
   `CloseAllMenus`, or during the gecko's attack, did nothing.
 - **"Quest added", a second time.** In run o39k, `StartQuest VMS44` showed no message in
   40 s, so the console route is not reliable.
-- **Key hints in a message box.** Not seen: `HelpBlackjack` (a message box) crashed the
-  game. NVForever gives it the same "X)" shape as the menus seen above, the barter menu
+- **Key hints in a message box.** Not seen: the route tried, `HelpBlackjack` (a message
+  box), crashed the game, and the original does not show that one (blackjack.md §5).
+  NVForever gives it the same "X)" shape as the menus seen above, the barter menu
   among them [hypothesis: the original writes every menu's keyboard hints alike].
-- **The blackjack help labels (#4761).** Not tried: the blackjack route crashed (above).
+- **The blackjack help labels (#4761).** There are none: the original opens blackjack
+  without its help (#11272, blackjack.md §5).
 
 The desktop's own notifications (a chat app's pop-ups) appear in some shots, because the
 picture is copied from the screen. Those shots are not cited.

@@ -545,7 +545,10 @@ fill (the tick picture tiled over the value's part of the meter: one picture, no
 per tick) and the amount's text. The words are the game strings `sHowMany`, `sOK`,
 `sCancel` and the key hints `sPCMenuHintA`/`E` (menu-xml.md §2.4; NVForever's own labels
 when the load order has none). A pointer click on OK, Cancel or an arrow does what the
-keys do; a press on the meter, held as it drags, sets the amount under the pointer; the
+keys do; a press on the meter, held as it drags, sets the amount under the pointer, by the
+meter tile's own place and width whatever kind of tile it is [design]: Vanilla UI Extension
+and Vanilla UI Plus make `QM_AmountMeter` a `<hotrect>`, which draws nothing itself
+[observed: the two mods' `quantity_menu.xml`]; the
 keys stay the ones above (the file's bindings act for a script's MenuTapKey and for the
 controller's buttons that stand in for no key). Smoke `tiles-quantity`,
 `tiles-container-quantity-alone`; the drop aid's
@@ -677,7 +680,7 @@ What the tile path does with these, and where it differs:
   and R takes all, [design: `crate::menu`, tagged there as the owner's screenshot's "R)" and
   our own keys, no owner decision]; the file's A acts only for a script's MenuTapKey.
 - **The words on the tiles**: the hints come from the strings table, as every key hint of the
-  files does: Exit's `sPCMenuHintE` from the file, Take All's `sPCMenuHintR` written in code for
+  files does: Exit's `sPCMenuHintE` and Take All's `sPCMenuHintR`, both written in code for
   the key that works; a GMST wins, else `fnv_ui::strings::BUILT_IN`'s label in its bracket form
   (so not the original's or the hand-built menu's letter and bracket). The prompt over the menu
   reads the same way, from `QuantityMenu`'s file: `sPCMenuHintA` and `sPCMenuHintE` after `sOK`

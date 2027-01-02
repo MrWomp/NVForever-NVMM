@@ -267,7 +267,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 56] = [
+pub const TABLE: [(&str, Entry); 57] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -296,6 +296,8 @@ pub const TABLE: [(&str, Entry); 56] = [
     // How high the archetype clouds stand (greyed unless Volumetric clouds and Physical lighting
     // draw them): no cost of its own beyond the moved plane, unmeasured; no tier changes it.
     ("cloud-height", Entry::AtMost(FREE)),
+    // High by default, the game's picture; the gain of the others is unmeasured (#9463).
+    ("near-dust", Entry::AtMost(FREE)),
     // On in Enhanced, unmeasured: kept.
     ("light-shafts", effect(FREE)),
     // Off in both looks; heat haze, desert haze and aerial perspective together +3.5 ms
@@ -416,13 +418,14 @@ thread_local! {
 
 /// The Graphics rows no tier sets, each with its reason [design: #6473]. The Quality row
 /// itself is not a row it sets.
-pub const LEFT_OUT: [(&str, &str); 6] = [
+pub const LEFT_OUT: [(&str, &str); 7] = [
     ("rt-bounce-look", "a look of the bounce light, not a cost"),
     ("tonemap-preset", "a look (tonemapping and grading), not a cost"),
     ("grade", "a look (the image space's grade, Off for comparisons), not a cost"),
     ("authored-materials", "content: whether a material pack's maps are used"),
     ("texture-streaming", "read once at the start, on by default: it moves video memory to what is on screen, not a cost"),
     ("no-interior-sun-shadows", "a look (no sun shadows in interiors with their own lighting, #5246), not a cost"),
+    ("light-shadows-interior-only", "limits ALCS to interiors (greyed while ALCS is off); turning it on saves frame rate outdoors, not a cost"),
 ];
 
 /// Row `key`'s place now and the place of choice `name` in the row's order (a list's

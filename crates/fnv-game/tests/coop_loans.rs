@@ -7,10 +7,10 @@ use crate::common;
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::coop::Character;
+use fnv_game::coop::{Character, CheckpointGear};
 use fnv_game::coop_joint::ClaimedStage;
 use fnv_game::coop_loans::{Loan, LoanNote};
-use fnv_game::coop_rewards::Outgoing;
+use fnv_game::coop_rewards::{Gift, Outgoing};
 use fnv_game::game::{Game, GameConfig, RunCtx};
 use fnv_game::trace::EventKind;
 use fnv_game::GameData;
@@ -415,4 +415,30 @@ fn a_save_from_before_loans_loads_and_nothing_is_taken() {
     let saved = serde_json::to_value(&host.player).unwrap();
     assert_eq!(serde_json::from_value::<Vec<Loan>>(saved["coop_lent"].clone()).unwrap(), host.player.coop_lent);
     assert_eq!(host.player.coop_lent.len(), 4);
+}
+
+/// A plugin with a scene that puts the player's things in a container: its quests hand out to
+/// a guest all the same. Only Dead Money, which plays wholly inside such a container's
+/// checkpoint, gives nothing to a guest whose things are not in it (#11359).
+#[test]
+fn one_scene_that_takes_the_players_things_does_not_stop_a_plugins_hand_outs() {
+    let mut f = fixture();
+    let (quest, container) = (FormId(0x0100_0900), FormId(0x0100_0050));
+    let gift = Gift { batch: 1, item: FormId(CELLS), count: 5, quest: Some(quest), stage: None };
+    let cases = [("Another.esm", CheckpointGear::Free, 5), ("DeadMoney.esm", CheckpointGear::Out, 0), ("deadmoney.ESM", CheckpointGear::Out, 0)];
+    for (plugin, outside, count) in cases {
+        f.data.load_order = vec!["Loans.esm".into(), plugin.into()];
+        let mut g = game(&f, true);
+        g.strip_containers = Some([container].into());
+        assert_eq!(g.coop_checkpoint_of(quest), outside, "{plugin}");
+        assert_eq!(g.take_coop_gift(&gift, &mut None), Ok(count), "{plugin}");
+        assert_eq!(carried(&g, CELLS), count, "{plugin}");
+        // With this player's things in the container, either plugin's gear is the checkpoint's.
+        let mut inside = game(&f, true);
+        inside.strip_containers = Some([container].into());
+        inside.coop_check_in(container, -1, None);
+        assert_eq!(inside.coop_checkpoint_of(quest), CheckpointGear::In(container), "{plugin}");
+        assert_eq!(inside.take_coop_gift(&gift, &mut None), Ok(5), "{plugin}");
+        assert_eq!(inside.coop_checkpoint_gear[&container], [(FormId(CELLS), 5)], "{plugin}");
+    }
 }

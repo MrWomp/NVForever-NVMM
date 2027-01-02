@@ -149,6 +149,21 @@ fn mark_meter_wrapper_rects(ui: &mut Ui, root: TileId) {
     }
 }
 
+/// A copy whose template is a box (a `<rect>`) round the text or picture drawn, the picture
+/// taking the box's `brightness`, gets the full 255 when the template gives the box none:
+/// a box has no brightness of its own [observed: menu-xml.md §4.2], the picture would take
+/// 0 and be black (#11230). The HUD Editor's templates are built so, and its own pictures
+/// of these texts in its editor are at full brightness, those of the bars at the 175 the
+/// original's read [documented: its `Supported/Vanilla.xml`; hypothesis: the original gives
+/// the copy a brightness; hud.md §14.6]. A template's own value stays, and a later write.
+pub fn give_box_brightness(ui: &mut Ui, tile: TileId) {
+    let t = ui.tile(tile);
+    let plain_box = t.kind.eq_ignore_ascii_case("rect") && t.trait_index("brightness").is_none();
+    if plain_box && t.children.iter().any(|&child| trait_copies_parent(ui, child, "brightness")) {
+        num(ui, tile, "brightness", 255.0);
+    }
+}
+
 /// All HUD code-copy creation goes here [design]. The copies are `Origin::Code`, so
 /// the tile renderer does not draw them as mod tiles.
 /// Includes are already expanded in loaded templates [documented:
@@ -162,6 +177,7 @@ fn code_copy(ui: &mut Ui, at: &str, template: &str, name: &str) -> Option<TileId
     if template == "template_meter" {
         mark_meter_wrapper_rects(ui, tile);
     }
+    give_box_brightness(ui, tile);
     Some(tile)
 }
 
@@ -213,7 +229,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     for (parent, template, name) in [
         ("HitPoints", "template_left_bracket", "left_bracket"),
         ("HitPoints", "template_meter", "meter"),
-        ("HitPoints", "template_justify_left_text", "justify_left_text"),
+        // "HP" is a right-justified text, as "AP" is [documented: The HUD Editor 2.7.3's
+        // `Supported/Vanilla.xml` and templates name it `HitPoints/justify_right_text:0`].
+        ("HitPoints", "template_justify_right_text", "justify_right_text"),
         ("HitPoints", "template_compass_window", "compass_window"),
         ("ActionPoints", "template_right_bracket", "right_bracket"),
         ("ActionPoints", "template_meter", "meter"),
@@ -291,7 +309,7 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // for, are the original's [observed: its HUD's texts read in the running game,
     // docs/spec-notes/hud.md §14.2, 2026-10-29].
     for (path, setting, text) in [
-        ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
+        ("HitPoints/justify_right_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
         ("ActionPoints/justify_right_text:2", "sActionPointsShort", "AP"),
         ("Info/justify_left_text:0", "", "VAL"),
@@ -316,11 +334,22 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
             num(ui, tile, "alpha", 255.0);
         }
     }
-    if let Some(tile) = find(ui, "HitPoints/justify_left_text") {
-        // The left-text template starts hidden [documented: hudtemplates.xml];
-        // showing this label through alpha/visible is a hypothesis [hypothesis: hud.md §14.6].
+    if let Some(tile) = find(ui, "HitPoints/justify_right_text") {
+        // The right-text template writes neither [documented: hudtemplates.xml]; that the
+        // original does is a hypothesis [hypothesis: hud.md §14.6].
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", 255.0);
+    }
+    // The key and the action of the prompt are centred on the same line as the name below
+    // them: the box's own file works `x` out as `_x` less half its width and leaves `_x` at 0
+    // [documented: text_box.xml], and the original's box is at x 72 when 176 wide and at 123
+    // when 74 wide [observed: hud.md §14.1], so `_x` is 160 there (#11194).
+    // A HUD mod may keep the box under `InfoWrap`, as the names' writes allow for.
+    if let Some(tile) = ui
+        .find_tile("HUDMainMenu/Info/justify_center_hotrect")
+        .or_else(|| ui.find_tile("HUDMainMenu/InfoWrap/Info/justify_center_hotrect"))
+    {
+        num(ui, tile, "_x", 160.0);
     }
     // [observed: private jobs hud_prompt2 p0-p8, hud_enemy2 e5; hud.md §14.8].
     for (path, x, y) in [
@@ -523,6 +552,9 @@ fn limb_word(crippled: usize) -> (f64, f64) {
 
 fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
     let Some(hc) = ui.find_child_path(root, "HardcoreMode") else { return };
+    // [observed: menu_text_probe.py, menu-xml.md "Text and zoom"] With UIO, where a text's
+    // zoom counts, the words have none and keep their size.
+    let zoom = if ui.uio.installed { -1.0 } else { 75.0 };
     // [observed: private job hud_hardcore2 hc0-hc11] Fixed places in every mode.
     for (i, (name, x)) in [("Dehydration", 0.0), ("Hunger", 55.0), ("Sleep", 109.0), ("Rads", 162.0), ("LMBs", 218.0)].into_iter().enumerate() {
         let Some(tile) = ui.find_child_path(hc, name) else { continue };
@@ -543,7 +575,7 @@ fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
         };
         num(ui, tile, "x", x);
         num(ui, tile, "y", 0.0);
-        num(ui, tile, "zoom", 75.0);
+        num(ui, tile, "zoom", zoom);
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", alpha);
         num(ui, tile, "systemcolor", colour);

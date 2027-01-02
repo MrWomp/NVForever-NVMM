@@ -267,6 +267,29 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   dropped it at once [observed: jobs `p152a_fixed_condition_beside_10408`,
   `p152b_fixed_condition_away_10408`]. `Game::package_held` does the same until the location
   is reached.
+- **At the end of a Travel package with Must Reach Location or Must Complete** an actor does
+  not wait for its turn [observed, #11069, jobs `p380` to `p384`, two guards of the Honest Hearts intro]:
+  standing at the end of PACK 0x0101000E or 0x0101000D they had their next package within
+  0.05 s of the script's change of state, after waits of 14 to 27 s, and again when put back.
+  At the end of 0x01010015, a Travel without the flag, the same guards changed 17.7 to 19.8 s
+  after taking it. Still walking 0x0101000E, one did not change at once (after 1.9 s and
+  25.2 s). NVForever: `FINISHED_REACH_INTERVAL`, five looks a second
+  in the loaded area, for list packages only [design].
+  - The flags decide, and either will do [observed, #5333, job `p536`, 2027-01-02: the guard
+    0x0100F1A7 at the end of 0x0101000E, the package's flags set by `SetPackageFlag`, the
+    state changed after 6 to 13 s of standing]: with Must Reach Location alone the next
+    package came within 0.03 s, three times of three; with Must Complete alone the same; with
+    neither after 11.2, 7.3 and 0.3 s, twice 20.0 s after the last EvaluatePackage and once
+    6.2 s. Other package types were not measured.
+  - A package with a roll counts there only while its other conditions pass [design]: the slave
+    of The Pitt's steelyard has one for his corpse, and walks on at once while he lives.
+  - An actor with a random roll among its packages' conditions keeps its turn of 20 s
+    [design]: each look would roll again, and the trooper of the Silver Rush warehouse (NPC_
+    0x00173FB5), whose three packages are all such travels, would never stand still. What the
+    original does there was not measured.
+  - Lock and Unlock Doors At Location are done on arrival and then every 20 s as before, not
+    at each of these looks [design]: a lock the player picks is not back within 0.2 s
+    (Hoover Dam, PACK 0x00133EB6 and 0x00133EB7).
 - **How often, built** (`fnv_game::ai`):
   - `PACKAGE_INTERVAL` (20 s) for the loaded area, the game's and `fnvtool`'s: each
     actor's next choice counts from its last one, its choice at loading and
@@ -427,6 +450,29 @@ location, in cell (radius ignored), near reference; the radius is editable.
 - **Travel**: go to the destination, using navmesh preferred triangles "but not in
   interiors"; stop at the edge of the destination radius; the destination must be on the
   navmesh. Package idles play at the destination.
+  - **To a person or creature** (#9336) [hypothesis: the original is not measured, observer
+    check `9336-travel-to-someone-who-walks`]: a location that is an actor ("near
+    reference") is where that actor is now, through doors too, not where it stood when the
+    package began. The way is planned again when it has moved 64 units or a tenth of the
+    distance left, if that is more, at most every 0.5 s [design]. Within the package's
+    radius the walker has arrived (the distance `GetDistance` gives); when it chooses its
+    next package is the same as after any Travel (Must Reach Location, §3). While the package is
+    still the one chosen, it sets off again when that one is 64 units out of the radius
+    [design]. Where there is no way to that one for the moment (a locked door between, off
+    the navmesh; not for a creature that opens no doors with only a load door in the way:
+    its package is set aside at once) it stands, keeps the package and looks again after 2 s, then 4, 8 and 16,
+    for 3 minutes, as a Follow package does (#7047) [design]. Still open: a package that begins
+    with its walker already there measures flat, up to 256 units up or down, so one a floor
+    above that person counts as arrived while `GetDistance` is still over the radius.
+    What speaks for it: `MS08HarknessConfrontZimmerTravel` (TTW 0A063BEA) names `ZimmerRef`
+    himself and holds while `GetDistance ZimmerRef` is over its own radius
+    [observed: `fnvtool ai show --package`]; Zimmer walks between his cabin and the lab by
+    his schedule, so a walk to where he had stood ended in an empty cabin and the scene
+    never played.
+  - **Led and following at once** (#9336) [design]: one that follows the actor whose Escort
+    package leads it (Harkness and Zimmer) comes up as near as the escort asks for, 64 units
+    inside the escort distance, and is the first of that actor's followers. Behind the
+    bodyguard it stood 160 units off for good, with the escort waiting for it from 150.
   - **At an xMarkerHeading** (built 2026-11-08) [documented: GECK wiki, NPC population,
     level-design.md: the heading version "shows which way an actor standing there will
     face"]: an actor whose package location resolves to a placed xMarkerHeading (the
@@ -615,6 +661,25 @@ location, in cell (radius ignored), near reference; the radius is editable.
   arrived wanders as a sandbox with only wandering on (actor-behaviour.md §5.5); a radius
   of 0, and a Guard with Remain Near Reference to Guard (§7.7), stand as before
   [design, #2027]. How often and how far it moves is ours (observer check 115).
+  **Without a location** (20 of FalloutNV.esm's 175 [observed: the PACK records without a
+  PLDT]): the Strip's gatekeeper 0x00119793 on VFSSecuritronStayAtEditorLocation (Must Reach
+  Location, target the linked reference, distance 0), put about 2,000 units off by a script,
+  walked back by itself in 10 to 15 s and stopped 12 units from its linked reference, 43 from
+  its editor place, the package current throughout; led off by a fight, it was back 5 s after
+  StopCombat [observed: #11288]. So its post is the linked
+  reference (`PackageDef::posted_at_linked_ref`). The station Securitron 0x00112644 on
+  DefaultGuardNPC (0x000AA7A4: no Must Reach Location, target the linked reference, distance
+  128), put about 2,500 units off, was back within a few units of where it had stood in 20 to
+  25 s and stayed [observed: #11288, once]; its linked reference is 8 units from its editor
+  place, so which of the two it went to is not told apart: here the linked reference, for
+  every Guard without a location that guards it [hypothesis]. Of the actors FalloutNV.esm
+  places whose own base lists such a package (templates not followed), eight have a linked reference: the five at the gate (53 to 305
+  units from it) and the three at the station (8, 27 and 34). One without a linked reference,
+  and a Guard of something else without a location, stay where they stand [design: not
+  measured].
+  A Securitron on VStripSecuritronDefaultStand (0x00179A47, a Travel near its linked
+  reference, radius 128), put 2,400 units off, stopped 127 units from it: the radius's edge, as
+  above [observed: #11288].
 - **Follow / Accompany / Escort**: keep a distance to a target actor (follow walks
   behind it; accompany paths to its destination; escort leads it to a destination);
   follow can have start and end locations. NVForever does not carry out a Follow's
@@ -975,7 +1040,7 @@ normal package behavior"]:
     reached within three times the arrival distance), then buys one: the cheapest such
     item it can pay for (lowest form ID on a tie), among what the vendor sells by its
     services (vendor-services.md §4; 2026-10-21). The price is what the player would
-    pay at the actor's own Barter skill: the item's value (SetItemValue's, else the
+    pay at the actor's own Barter skill: the item's value (a script's, else the
     record's; condition not counted) times `fBarterBuyBase + Barter × fBarterBuyMult /
     100`, never under the value, rounded to the nearest cap, halves up. Its caps go into
     the merchant container, where the vendor's caps are, and the item comes out of it.
@@ -1063,7 +1128,24 @@ ambush location, then will drop out of combat and perform the normal package beh
 - In the original an ambusher on QJDeathclawAmbushPackage did not spring on the player
   hidden inside its ambush location, nor on the player detected outside it; it sprang
   when the player was both detected and inside [observed: npc-behaviour-compare.md
-  §16.2].
+  §16.2, the player 5,800 units away when outside].
+- **A hostile player near it sets it off wherever the trigger is, undetected** [observed:
+  #6960, the boss 0x00168A39 at the Ivanpah pit stop, his trigger 2,760 units from the player:
+  he attacked at 597 units, normally within 2 s, with GetDetected and GetLineOfSight 0 and a
+  wall between; at 925 units he left his package after 7 s and fought by 8 s, 2 of 2 runs;
+  never at 1,000 units and more, 15 s each]. The same with three packages,
+  0x00168A5E, 0x0011754B and 0x000A8733, so flags, hiding and target do not decide. Sneaking
+  does not help either [observed: one run, still and sneaking at 597 units, in combat by 2 s
+  with GetDetected 0]. Here within 960 units (`AMBUSH_NEAR`, `Game::ambush_near`) [hypothesis:
+  about the middle between 925 and 1,000], without the 7 s at the edge, which are not
+  explained; not for a player it would not attack by itself, or an NPC [design: not measured].
+- **Nothing else the player does far off ends the wait, but a hit on the ambusher itself**
+  [observed: #6960, one loud rifle shot from 2,480 units, 8 runs of 60 s: the boss kept his
+  package when the shot missed (3), when it wounded 0x00168A3A 145 units beside him, who fought
+  (3), and when it killed him (2); GetDetected read 1 on the boss for 4 to 10 s in most runs].
+  So neither noise, nor detecting the player outside the trigger, nor a comrade's fight or
+  death. Here a comrade's call is passed over while the foe is beyond the same 960 units
+  [design: nothing between 600 and 2,480 is measured for it].
 - **Hide While Ambushing** does not make it sneak [observed: §4, IsSneaking 0 in every
   sample of GoodspringsSettler04Ref waiting under GSSettlerAmbushPackage, which sets
   it]; what it does is not known, and here it is only reported.
@@ -2148,6 +2230,21 @@ Five people of the Mojave read every 0.5 s with the player indoors far away [obs
     up to 36 s late, not up to 120 s. A `set GameHour` or an EvaluatePackage still makes them
     choose at once (§9).
   - Not modelled: the shorter delays at a fast clock (above). No rule is made for them.
+
+### 9.2 A package that sends its actor off with a fade (#11207)
+
+- The Strip's walkers between the casino doors run a travel package whose end script calls
+  ResetAI and then MoveToMarkerWithFade [documented: FalloutNV.esm PACK 0x0016BA46 and
+  0x0016BA4A, `fnvtool`]. In the original each kept its package all along and made 6 such
+  moves in 2 h [observed: npc-behaviour-compare.md].
+- The actor stands at the package's end until its fade out is over, 2 s (`FADE_OUT_HOLD`).
+  ResetAI has the package begun afresh, so it was done again at once: the end script ran and
+  the package was chosen in every frame of the wait [observed in NVForever, #11207].
+- **In NVForever** [design: what the original does during the fade is not measured]: a package
+  that ended while its actor waits for such a move does not end again before the move, and
+  the AI takes it up afresh only once the move is made, from the new place
+  (`Game::ended_before_its_move`). Another package given meanwhile runs as usual. The wait is
+  not saved: a load makes the move at once.
 
 ## 10. A Find package for the player: Cachino in Gomorrah (issue #2473)
 

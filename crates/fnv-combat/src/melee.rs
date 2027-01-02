@@ -230,9 +230,11 @@ pub struct MeleeInput<'a> {
     /// Random rolls in 0..1 for the variant and a blank `a:` key.
     pub rolls: [f32; 2],
     /// The weapon's power attack override (WEAP DNAM, `attackcustom3power`;
-    /// `fnv_combat::data::WeaponStats::power_attack_override`): the standing power
-    /// attack plays it instead of `attackpower` [hypothesis: which power attacks it
-    /// replaces is not documented; the directional ones keep their own clips].
+    /// `fnv_combat::data::WeaponStats::power_attack_override`): the forward power attack
+    /// plays it instead of `attackforwardpower`, and the standing one stays the plain
+    /// `attackpower` [observed: #11367, the group that played,
+    /// docs/spec-notes/weapon-data-fields.md §7]; the other directions keep their own clips
+    /// [hypothesis].
     pub power_override: Option<&'a str>,
     /// Block is held: new swings do not start while blocking unless `instant_power` is
     /// also set [observed: player report in #3753; design: pending an original-game
@@ -417,7 +419,7 @@ impl Melee {
             let power = self.power.then(|| PowerDir::of(input.forward, input.right));
             let next = next.filter(|_| self.chained && power.is_none());
             let stem = match (power, input.power_override) {
-                (Some(PowerDir::Stand), Some(o)) => o.to_string(),
+                (Some(PowerDir::Forward), Some(o)) => o.to_string(),
                 (Some(d), _) => d.stem().to_string(),
                 (None, _) => swing_stem(&next.map_or_else(|| input.first.to_string(), |n| n.stem(input.rolls[1])), input.rolls[0]),
             };
@@ -645,15 +647,18 @@ mod tests {
     }
 
     #[test]
-    fn a_power_attack_override_replaces_the_standing_one() {
-        // The Machete Gladius's AttackCustom3Power: standing, the override plays; moving,
-        // the direction's own.
+    fn a_power_attack_override_replaces_the_forward_one() {
+        // The Knife's AttackCustom3Power, which runs 281 units forward (#11367): standing
+        // and backwards the direction's own clip plays; forwards, the override.
         let mut m = Melee::default();
         let s = started(&run_with(&mut m, 2.5, 0.0, Some("attackcustom3power"), |t| t < 1.0));
-        assert_eq!(s, [("attackcustom3power".to_string(), false)]);
+        assert_eq!(s, [("attackpower".to_string(), false)]);
+        let mut m = Melee::default();
+        let s = started(&run_with(&mut m, 2.5, -1.0, Some("attackcustom3power"), |t| t < 1.0));
+        assert_eq!(s, [("attackbackpower".to_string(), false)]);
         let mut m = Melee::default();
         let ev = run_with(&mut m, 2.5, 1.0, Some("attackcustom3power"), |t| t < 1.0);
-        assert!(ev.iter().any(|e| matches!(e, MeleeEvent::Started { stem, power: Some(PowerDir::Forward), .. } if stem == "attackforwardpower")));
+        assert!(ev.iter().any(|e| matches!(e, MeleeEvent::Started { stem, power: Some(PowerDir::Forward), .. } if stem == "attackcustom3power")));
         assert!(ev.contains(&MeleeEvent::Strike { power: Some(PowerDir::Forward) }));
     }
 

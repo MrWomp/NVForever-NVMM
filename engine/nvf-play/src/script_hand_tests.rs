@@ -469,6 +469,24 @@ fn a_pickup_adds_once() {
     assert_eq!(block_runs(rt, "OnAdd", ITEM_SCRIPT), 1);
 }
 
+/// A place a co-op guest reaches first: what a handler gives the player as it loads is in the
+/// played world, and its OnAdd does not run again at the inventory's next look.
+#[test]
+fn a_gift_from_a_guests_place_is_added_once() {
+    let mut state = runtime();
+    let rt = state.rt.as_mut().unwrap();
+    let handler = "SetEventHandler \"OnLoad\" (begin function {ref rOn, ref rSame}\nplayer.AddItem Trinket 1\nend)";
+    rt.game.run_source(handler, Default::default()).unwrap();
+    // The played world outside the runtime, as the engine has it.
+    let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+    let mut sim = SimState { forms, refs, world: World::new(forms, refs, fnv_sim::SimConfig::default()) };
+    swap_world(rt, &mut sim);
+    rt.load_coop_cells(&mut sim, BTreeSet::from([THERE]));
+    with_world(rt, &mut sim, |rt| rt.observe_inventory());
+    assert_eq!(sim.world.peek(P).and_then(|s| s.inventory.as_ref()).map(|i| i.count(ITEM)), Some(1));
+    assert_eq!(block_runs(rt, "OnAdd", ITEM_SCRIPT), 1);
+}
+
 /// "Parent Activate Only" stays a gate of the hand path: no default action, no switch.
 #[test]
 fn a_parent_activate_only_reference_refuses_the_hand() {

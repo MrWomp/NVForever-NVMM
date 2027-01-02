@@ -152,6 +152,8 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    // `sweep` makes its games without them (#11259).
+    fnv_extender::install();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
     let table = FunctionTable::load(&p).unwrap();
     let plugins = vec![Plugin::parse(&plugin_bytes(&table), "Recursion.esm".into()).unwrap()];

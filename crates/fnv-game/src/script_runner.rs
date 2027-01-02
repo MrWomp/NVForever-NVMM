@@ -182,6 +182,13 @@ impl<'a> Game<'a> {
     /// [`Moment::Exit`] is idempotent per [`Game`] instance and returns immediately with no
     /// work when no `gx_` files are discovered or registered [design].
     pub fn run_script_runner(&mut self, m: Moment) -> Vec<SrRun> {
+        if m == Moment::Restart {
+            return self.keep_carried_edits(|g| g.run_files_of(m));
+        }
+        self.run_files_of(m)
+    }
+
+    fn run_files_of(&mut self, m: Moment) -> Vec<SrRun> {
         if m == Moment::Exit {
             if self.sr.exit_ran {
                 return Vec::new();

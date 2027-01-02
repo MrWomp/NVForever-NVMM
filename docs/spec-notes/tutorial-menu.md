@@ -55,7 +55,8 @@ The strings are game settings that are not in the masters (the executable's defa
 - `Game::show_tutorial`: the message is a page of the tutorial menu, which opens over the
   menu that is open and remembers it (`Game::menu_under`); closing the tutorial makes that
   menu the open one again; a message already shown is not added twice; further messages
-  while it is open are more pages [hypothesis]. A message box shown meanwhile waits.
+  while it is open are more pages [hypothesis]. A message box shown meanwhile waits. A page's
+  text is the one a script gave the message, if any (`Game::message_text`, jip-records-6.md §3).
   If the engine closes the menu underneath (the Pip-Boy put away), it is forgotten.
 - MenuMode 1059 while it is open, and not 1001: it is no message box [observed: capture mh1_tutorial, save nvfstrip, 2026-10-18].
   `MenuMode 1` stays true over the Pip-Boy [hypothesis]. A second ShowTutorialMenu while it
@@ -192,9 +193,9 @@ values in interface units; the message 0x0007235B]:
 - **The words after the symbol and the key hints** are `&-sVDSGManual;` and `&-sPCMenuHint*;`
   [documented], which no plugin of the test load order defines: no record in FalloutNV.esm, the nine
   add-ons or the two test plugins [observed: `fnvtool esm decode --edid`]. They read
-  NVForever's own labels (`fnv_ui::strings::BUILT_IN`, menu-xml.md §2.4; LEGAL.md), and no code
-  writes those tiles. The original shows other words, from outside the data files, not
-  transcribed (`_PCButtonText` reads them there [observed: hud_tutorial_more]).
+  NVForever's own labels (`fnv_ui::strings::BUILT_IN`, menu-xml.md §2.4; LEGAL.md). The original shows other words, from outside the data files, not
+  transcribed (`_PCButtonText` reads them there [observed: hud_tutorial_more]). On the tiles the
+  code writes them by the device in use, as on the Pip-Boy's pages (#11277, pipboy.md §5.1.3).
 - **The symbol**: `width` is `filewidth` less 36 and the words after it follow, so the file
   alone reads -36 until the code writes `filewidth` [documented]. The picture is 128 x 64
   [observed: the texture's header, Fallout - Textures2.bsa]; it is read from the name the file gives, once.

@@ -224,7 +224,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Grabbing Is Stealing (+ Min Value, 0–500 caps) | `bGrabbingItemsIsCrime` (`fMinValue`) | `grab::grab` (`Game::grab_triggers_theft`, `Game::player_stole`) |
 | Merchants Keep to Their Lists | `bBarterCheckActorBuySellFlags` | `MenuModel::refresh_trade` (`vendor_lists_both`) |
 | Name the Key | `bLockNeedsKeyShowName` | `lockpick::open` refusal line |
-| No Skill Tags | `bNoSkillTags` | `dialogue` topic tags |
+| Skill Check Tags (Skill and number, Skill only, Hidden; a switch, No Skill Tags, until 2026-12-31) | `bNoSkillTags` (1: Hidden; Skill only is NVForever's own) | `dialogue::choice_check`: "[Speech 35/50]", "[Speech]" or no tag. With Skill only and Hidden a check the player falls short of keeps the plain frame, as the red one would give the result away [design]. The words of a choice stay the data's in every state. The INI key stays `tweak-no-skill-tags`; its older 1 and 0 load as Hidden and Skill and number. A co-op listener sees the tag and frame the speaker's game shows |
 | No NPC Addiction | `bPreventNPCAddiction` | `Game` aid addiction chance |
 | Pickpocket the Fleeing | `bPickpocketFleeingActors` | `Game::pickpocket_refusal` |
 | Full Reload Swaps Ammo | `bReloadingWithFullClipSwitchesAmmoType` | `combat::fire` |
@@ -257,7 +257,7 @@ saves load, and the frame's sync sets them from the settings again.
 
 | Row | INI key | Where |
 |---|---|---|
-| No Minigame Help | `bDisableTutorialMessages` | each minigame's `first_help` |
+| No Minigame Help | `bDisableTutorialMessages` | lockpicking's `first_help` (the casino games show none, #11272) |
 | No Knockdowns in God Mode | `bNoKnockdownInGodmode` | `Game::can_knock_down` |
 | Say My Skill | `bLockpickHackingMessageShowsCurrentSkill` | `lockpick::open`, `terminal` refusal lines |
 | Blood Only on Big Hits (0–50) | `bMinBloodSplatterHealthDamage` | `screen_splatter::take_hurts` |
@@ -286,6 +286,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Row | INI key | Where |
 |---|---|---|
 | Keep Acting Notes | `bDialogueKeepVoiceActingNotes` | `dialogue` spoken line text |
+| Show Who Is Speaking (NVForever's own) | none | `Game::shown_speaker` (`fnv-game/src/line_speaker.rs`): a conversation's line said for somebody else in the room shows that one's name, view, voice and mouth; off by default (docs/spec-notes/dialogue.md §4.1) |
 | Hide Finished Quests | `bHideCompletedQuests` | `pipboy::data::lists` |
 | No Reputation on Map Markers | `bHideMapMarkerFactionReputation` | `pipboy::data::world_map` |
 | No Show Location | `bDisableShowQuestLocation` | `pipboy::data::build` |
@@ -305,7 +306,10 @@ saves load, and the frame's sync sets them from the settings again.
 
 The plugin's hotkeys are controls on the Controls page, not rows of the Tweaks tab:
 eight new `Control`s after Lower Weapon (`bindings::TWEAK_CONTROLS` on), none bound
-unless the player binds them, so nothing changes until then.
+unless the player binds them, so nothing changes until then. A key that switches what a row
+of the settings page also sets (Show/Hide Sneak Label: No Sneak Label; True Iron Sights) does
+so for the run: `NVForever.ini` keeps the row as the page left it
+(`settings::keep_saved`) [design].
 
 | Control | INI key | Where |
 |---|---|---|
@@ -790,7 +794,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bNoLockEncounterZoneLevels` | done |  |  | No Encounter Zone Level Lock: encounter zones recompute their level from the player's current level instead of freezing on first visit (`fnv_sim::zones`, `fnv_game::zones`, `GetZoneLevel`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; don't freeze the level of encounter zones when they are first visited` / `bNoLockEncounterZoneLevels = 0`; no DLL or source consulted]; [design: respects zone `min_level` and `Match PC Below Minimum Level` including session overrides, while already-fixed references keep their fixed levels until cell reset]) |
 | `bNoLockFailedTerminals` | done |  |  | No Terminal Lockout |
 | `bNoPlayerStaggerAnims` | done |  |  | No Player Stagger |
-| `bNoSkillTags` | done |  | 6 | No Skill Tags (the outline, percent and XP options not built) |
+| `bNoSkillTags` | done |  | 6 | Skill Check Tags: Hidden (the percent and XP options not built; the frame is never red with it, no option of its own) |
 | `bNPCsDetectMineExplosions` | done |  |  | Mine Blasts Are Heard |
 | `bNPCsDropLiveGrenades` | done |  |  | NPCs Drop Live Grenades: an NPC that dies holding a grenade (the only ones that throw, `npc_grenades`) lets one fall live from its hand, a throw at 5 % of its speed downwards, in place of the dead weapon dropped |
 | `bNPCsEarnAmmoCasings` | done |  |  | NPCs Keep Spent Cases (the ammo's own chance, no perks) |
@@ -959,7 +963,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bDisableHitShader` | done |  | 1 | already so: NVForever draws no hit shader on the player |
 | `bDisableHolsteredWeaponFOVZoom` | done |  |  | already so: a holstered weapon gives no zoom |
 | `bDisableInteriorFog` | done |  | 1 | No Interior Fog (from the next interior; the threshold option not built) |
-| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick, blackjack, roulette, slots; Caravan not yet) |
+| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick; Caravan not yet) |
 | `bDisableWeaponFOV` | done |  | 1 | No Iron Sight Zoom (the non-sighted option not built) |
 | `bDontSetQuestWhenCompletingObjectives` | done |  |  | No Active Quest After Completing One |
 | `bDontSetQuestWhenObjectivesAdded` | done |  |  | No Active Quest From New Objectives (both quest tweaks keep the Pip-Boy from picking one) |

@@ -272,6 +272,7 @@ struct Data {
     audio_hook_categories: std::collections::BTreeSet<String>,
     audio_clamp_warned: bool,
     api: ApiVersion,
+    has_explosion_callback: bool,
     scope: ownership::TierScope,
     /// `motion-kernels` matrices this instance uploaded.
     kernels: crate::motion_kernels::Matrices,
@@ -663,7 +664,15 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v04 = v04_linker(script_engine)?;
+        let mut script_linker_v04 = v04_linker(script_engine)?;
+        // The interpreter logs recoverable event errors and returns normally to Wasmtime.
+        script_linker_v04
+            .root()
+            .func_wrap("discard-failed-callback", |store, (): ()| {
+                let scope = &store.data().scope;
+                scope.state().discard_failed_callback(&scope.owner);
+                Ok(())
+            })?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -998,6 +1007,19 @@ impl Host {
             "phase 3.1 assets host must be configured before loading mods"
         );
         ownership::lock(&self.scope).set_phase3_1_assets(adapter);
+        Ok(())
+    }
+
+    /// Install the API 0.4 scoped read-only `Data/config/` VFS reader (`vfs-config@0.4.0`).
+    pub fn set_vfs_config_host(
+        &mut self,
+        adapter: Arc<dyn crate::vfs_config::VfsConfigHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "VFS config host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_vfs_config(adapter);
         Ok(())
     }
 
@@ -1719,6 +1741,7 @@ impl Host {
             Data {
                 id: id.clone(),
                 api: manifest.api_version()?,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
                     OwnerScope::new(self.session, id.as_str(), start.generation, tier)
@@ -1790,6 +1813,23 @@ impl Host {
             .transpose()?;
         let on_event = instance
             .get_func(&mut store, "on-event")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        // Older guests may already use this name for an unrelated function.
+        // Require a matching signature only when subscribing to explosions.
+        let on_explosion = if !side
+            && store.data().api >= ApiVersion::V02
+            && manifest.permissions.contains("events")
+        {
+            instance
+                .get_func(&mut store, "on-explosion")
+                .and_then(|f| f.typed(&store).ok())
+        } else {
+            None
+        };
+        store.data_mut().has_explosion_callback = on_explosion.is_some();
+        let on_vehicle_hit = instance
+            .get_func(&mut store, "on-vehicle-hit")
             .map(|f| f.typed(&store))
             .transpose()?;
         let on_event_v02 = instance
@@ -1887,10 +1927,15 @@ impl Host {
             let frame = CallFrame::new(self, mod_index);
             bridge.drive(frame.host, game, async {
                 if let Some(files) = start.scripts {
+                    // Scale script-host compile fuel proportionally to script count (capped at 16x
+                    // INIT_FUEL), then restore exact INIT_FUEL before running guest `on_init`.
+                    let compile_fuel = INIT_FUEL.saturating_mul((files.len() as u64).clamp(1, 16));
+                    store.set_fuel(compile_fuel)?;
                     if let Err(message) = script_host::prepare(&instance, &mut store, files).await?
                     {
                         return Ok(Err(message));
                     }
+                    store.set_fuel(INIT_FUEL)?;
                 }
                 if start.check_only {
                     return Ok(Ok(()));
@@ -1923,6 +1968,8 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_explosion,
+            on_vehicle_hit,
             on_event_v02,
             on_event_v03,
             on_pipboy_input,
@@ -2182,6 +2229,7 @@ impl Host {
             Data {
                 id: scratch_id.clone(),
                 api: ApiVersion::V04,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -2402,7 +2450,11 @@ impl Host {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
                 continue;
             };
-            if tier.on_event_v02.is_none() {
+            if match &wit_event {
+                v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
+                v02::EventCallback::Explosion(_) => tier.on_explosion.is_none(),
+                v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
+            } {
                 continue;
             }
             let data = tier.store.data();
@@ -2416,6 +2468,21 @@ impl Host {
             }
             if (data.extensions.events_v02_mask & kind_bit) == 0 {
                 continue;
+            }
+            if let v02::EventCallback::VehicleHit(hit) = &wit_event {
+                use crate::owned_handles::{HandleKind, HandleToken};
+                let Some(token) = HandleToken::new(hit.vehicle) else {
+                    continue;
+                };
+                if data
+                    .scope
+                    .state()
+                    .handles()
+                    .get(&data.scope.owner, token, HandleKind::Vehicle)
+                    .is_err()
+                {
+                    continue;
+                }
             }
             let _ = self.run_gameplay(
                 index,
@@ -2708,6 +2775,7 @@ impl Host {
             return None;
         }
         let wit_event = v02::to_wit_pre_damage_event(event);
+        let origins = v02::to_wit_damage_origins(event);
         let mut decisions = Vec::new();
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
@@ -2726,7 +2794,7 @@ impl Host {
             if let Ok((bridge::GuestOutput::PreDamage(decision), _)) = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::PreDamage(wit_event),
+                GuestCall::PreDamage(wit_event, origins),
             ) {
                 decisions.push(v02::from_wit_damage_decision(decision));
             }
@@ -2740,7 +2808,12 @@ impl Host {
         ))
     }
 
-    /// Invoke `on-dialogue-choice` on the owning API 0.2 mod for a programmatic
+    /// [design] Before API 0.4, goodbye rows closed without calling the owner.
+    pub fn supports_goodbye_replies(&self, owner_mod_id: &str) -> bool {
+        self.mods.iter().any(|m| m.id == owner_mod_id && m.api >= ApiVersion::V04)
+    }
+
+    /// Invoke `on-dialogue-choice` on the owning API 0.2+ mod for a programmatic
     /// dialogue tree. Returns `None` if the mod is absent, lacks `dialogue.write`,
     /// does not export `on-dialogue-choice`, or traps.
     pub fn run_dialogue_choice(
@@ -3052,6 +3125,7 @@ impl Host {
                 Some(game),
                 GuestCall::Function {
                     id,
+                    returns: signature.returns,
                     args: &args,
                     context: &context,
                 },
@@ -3060,14 +3134,7 @@ impl Host {
         let bridge::GuestOutput::Function(value) = returned else {
             unreachable!("function result");
         };
-        let value = bridge::from_wit(value.map_err(GuestError::from)?);
-        if !signature.returns.accepts(&value) {
-            return Err(GuestError::new(
-                types::ErrorCode::WrongType,
-                "code-mod return value does not match its signature",
-            ));
-        }
-        Ok(value)
+        value
     }
 
     fn purge_faulted_boxes(&mut self, game: Option<&mut Game<'_>>) {
@@ -3499,6 +3566,15 @@ impl Host {
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
                     let mut edits = Vec::new();
+                    // Keep one outer transaction for traps, with a savepoint between
+                    // exports, so a Luau error undoes only its own callback.
+                    let mut ran_export = false;
+                    let mut begin_export = |tier: &Tier| {
+                        if ran_export {
+                            tier.store.data().scope.next_callback();
+                        }
+                        ran_export = true;
+                    };
                     if !started.is_empty() && tier.store.data().audio_hook_registered {
                         if let Some(func) = tier.on_sounds_start {
                             let cats = tier.store.data().audio_hook_categories.clone();
@@ -3511,6 +3587,7 @@ impl Host {
                                 }
                             }
                             if !batch.is_empty() {
+                                begin_export(tier);
                                 let (decisions,) = Bridge::without_game(
                                     func.call_async(&mut tier.store, (batch,)),
                                 )?;
@@ -3529,6 +3606,7 @@ impl Host {
                     }
                     if !stopped.is_empty() {
                         if let Some(func) = tier.on_sounds_stop {
+                            begin_export(tier);
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
@@ -3536,6 +3614,7 @@ impl Host {
                     }
                     if dt > 0.0 && dt.is_finite() {
                         if let Some(func) = tier.on_audio_tick {
+                            begin_export(tier);
                             Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
                         }
                     }
@@ -3606,6 +3685,8 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_explosion: Option<TypedFunc<(v02::events_v02::ExplosionInfo,), ()>>,
+    on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_pipboy_input: Option<TypedFunc<(String,), ()>>,

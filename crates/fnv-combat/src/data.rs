@@ -812,6 +812,12 @@ struct ScriptWeapons {
 }
 
 #[derive(Default)]
+struct ScriptFormLists {
+    originals: BTreeMap<FormId, Option<Vec<FormId>>>,
+    key: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
 struct ScriptAmmo {
     originals: BTreeMap<FormId, Option<AmmoStats>>,
     key: Option<(u64, u64)>,
@@ -843,6 +849,7 @@ pub struct CombatForms {
     pub issues: Issues,
     runtime_originals: CombatRuntimeOriginals,
     script_weapons: ScriptWeapons,
+    script_form_lists: ScriptFormLists,
     script_ammo: ScriptAmmo,
 }
 
@@ -987,6 +994,29 @@ impl CombatForms {
             Some(orig) => orig.as_ref(),
             None => self.weapons.get(&id),
         }
+    }
+
+    /// [design] Last applied list and clone revisions.
+    pub fn script_form_lists_key(&self) -> Option<(u64, u64)> {
+        self.script_form_lists.key
+    }
+
+    /// [design] Undo the prior projection, including session-only lists.
+    pub fn begin_script_form_lists(&mut self, key: (u64, u64)) {
+        for (id, original) in std::mem::take(&mut self.script_form_lists.originals) {
+            if let Some(members) = original {
+                self.form_lists.insert(id, members);
+            } else {
+                self.form_lists.remove(&id);
+            }
+        }
+        self.script_form_lists.key = Some(key);
+    }
+
+    /// [design] Retain the first pre-script value even across repeated writes.
+    pub fn set_script_form_list(&mut self, id: FormId, members: Vec<FormId>) {
+        let before = self.form_lists.insert(id, members);
+        self.script_form_lists.originals.entry(id).or_insert(before);
     }
 
     /// The key of the last [`Self::begin_script_weapons`]; `None` when there was none or a

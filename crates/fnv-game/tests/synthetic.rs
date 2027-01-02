@@ -506,6 +506,8 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_from_bytes(bytes: &[u8]) -> Fixture {
+    // For the tests that use the script runner, which installs nothing (#11259).
+    fnv_extender::install();
     let plugins = vec![Plugin::parse(bytes, "Test.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = schema();
@@ -6700,7 +6702,7 @@ fn console_plm_clm_s1st_setvel_and_the_small_ones() {
     assert!(run(&mut g, "Show", &none, &["NoSuchGlobal"]).is_err());
     assert!(run(&mut g, "prc", &none, &[]).unwrap()[0].starts_with("Persistent references: "));
     run(&mut g, "ClearScreenBlood", &none, &[]).unwrap();
-    assert_eq!(g.ui.splatter.clears, 1);
+    assert_eq!((g.ui.splatter.clears, g.ui.splatter.blood_clears), (1, 1));
     run(&mut g, "TestRaceSexTerimnal", &none, &[]).unwrap();
     assert_eq!(g.race_menu, fnv_game::game::RaceMenu::Creator);
 }

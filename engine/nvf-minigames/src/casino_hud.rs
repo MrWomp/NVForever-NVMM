@@ -122,6 +122,8 @@ pub fn info_fit(width: f32, row_x: f32, value_x: f32, gap: f32, rows: &[(f32, f3
     (column, width + column - value_x)
 }
 
+
+
 /// One side's line on the score panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreRow {

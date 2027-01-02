@@ -610,7 +610,7 @@ fn show(
             tr.translation = p + Vec3::Z * lift;
         }
         if let Ok(mut v) = visibility.get_mut(marker) {
-            v.set_if_neq(if betting && at.is_some() && s.help.is_none() { Visibility::Inherited } else { Visibility::Hidden });
+            v.set_if_neq(if betting && at.is_some() { Visibility::Inherited } else { Visibility::Hidden });
         }
         let valid = s.can_place();
         for (list, show) in [(&drawn.selector, valid), (&drawn.invalid, !valid)] {
@@ -624,7 +624,7 @@ fn show(
     // The pointer over the felt.
     let Ok(w) = window.single() else { return };
     let cursor = w.cursor_position();
-    if cursor == drawn.cursor || !betting || s.help.is_some() {
+    if cursor == drawn.cursor || !betting {
         return;
     }
     drawn.cursor = cursor;

@@ -306,9 +306,11 @@ pub(crate) fn orbit(
     mut cams: Query<&mut Transform, With<PlayerCamera>>,
     mut orbit: ResMut<DialogueOrbit>,
 ) {
-    let conv = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.dialogue.as_ref());
+    let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let conv = game.and_then(|g| g.dialogue.as_ref());
+    let shown = game.and_then(fnv_game::Game::shown_speaker);
     // The face: the drawn head of the conversation's actor, else the close-up's.
-    let drawn = conv.and_then(|c| face.0.filter(|(id, _)| *id == c.actor.0)).map(|(_, p)| p);
+    let drawn = shown.and_then(|a| face.0.filter(|(id, _)| *id == a.0)).map(|(_, p)| p);
     let face_now = drawn.or(zoom.face()).filter(|_| conv.is_some());
     let holds = settings.enabled && conv.is_some() && zoom.wanted() && face_now.is_some();
     orbit.armed = holds;
@@ -607,7 +609,7 @@ fn itr_dialogue_camera(
     let mut mode = 0u8;
     let placed = script.as_deref_mut().and_then(|s| s.rt.as_mut()).and_then(|rt| {
         let (actor, line_info) = match rt.game.dialogue.as_ref() {
-            Some(c) => (Some(c.actor), c.line.as_ref().map(|l| l.info)),
+            Some(c) => (rt.game.shown_speaker(), c.line.as_ref().map(|l| l.info)),
             None => (None, None),
         };
         actor_name = actor.map(|a| rt.game.data.name(a));

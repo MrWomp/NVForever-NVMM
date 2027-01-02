@@ -57,6 +57,269 @@ permissions = ["anim.pose"]
 }
 
 #[test]
+fn luau_take_tune_checks_permission_and_station_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = super::gameplay_tests::WorldFixture::new();
+    let mut game = world.game();
+    let mut host = super::tests::host();
+    host.disable_audio_epoch_limit();
+    struct Radio {
+        recorder: RecordingPhase4bHost,
+        picked: AtomicBool,
+    }
+    impl Phase4bHost for Radio {
+        fn execute(&self, command: Phase4bCommand) -> Result<(), String> {
+            self.recorder.execute(command)
+        }
+
+        fn take_tune(&self, _: &OwnerScope, _: HandleToken) -> bool {
+            self.picked.swap(false, Ordering::Relaxed)
+        }
+
+        fn restore_tune(&self, _: &OwnerScope, _: HandleToken) {
+            self.picked.store(true, Ordering::Relaxed);
+        }
+    }
+    let radio_host = Arc::new(Radio {
+        recorder: RecordingPhase4bHost::default(),
+        picked: AtomicBool::new(false),
+    });
+    host.set_phase4b_host(radio_host.clone()).unwrap();
+    let mut load = |id: &str, permissions: &str, body: &str| {
+        let root = dir.path().join(id);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("codemod.toml"),
+            format!(
+                r#"
+id = "{id}"
+name = "{id}"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Radio selection"
+function-prefix = "{id}_"
+permissions = [{permissions}]
+script-permissions = [{permissions}]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.luau"),
+            format!("function on_init()\n{body}\nend\n"),
+        )
+        .unwrap();
+        let package = Package::open(&root).unwrap();
+        host.load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap();
+    };
+    let radio = r#""audio.radio""#;
+    load(
+        "tuner",
+        r#""audio.radio", "events", "save", "script.functions", "audio.control""#,
+        r#"
+        local r = nvf.radio_audio
+        local function station(key)
+            return assert(r.register_radio_station({
+                key = key, name = key,
+                tracks = {{id = "one", asset = "audio/one.wav", title = "One"}}
+            }))
+        end
+        local h = station("first")
+        local pick, err = r.take_tune(h)
+        assert(pick == false and err == nil)
+        assert(r.unregister_radio_station(h))
+        pick, err = r.take_tune(h)
+        assert(pick == nil and err.code == "not-found")
+        local second = station("second")
+        assert(script.register_function("tuner_Read", {}, "int"))
+        function on_call()
+            assert(r.take_tune(second))
+            return "not an integer"
+        end
+        local retry = false
+        function on_sounds_stop(ids)
+            retry = ids[1] == 2
+            if retry then
+                storage.set("before_error", tostring(r.take_tune(second)))
+                error("retry in the tick")
+            end
+            storage.set("stop", tostring(r.take_tune(second)))
+        end
+        function on_audio_tick()
+            if not retry then error("unrelated tick failure") end
+            storage.set("retry", tostring(r.take_tune(second)))
+        end
+        events.subscribe("tick")
+        local first = true
+        function on_event()
+            local picked = r.take_tune(second)
+            if first then
+                first = false
+                error("retry the pick")
+            end
+            storage.set("picked", tostring(picked))
+        end
+    "#,
+    );
+    let handle = radio_host
+        .recorder
+        .commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            Phase4bCommand::RegisterRadioStation { token, spec, .. } if spec.key == "second" => {
+                Some(token.get())
+            }
+            _ => None,
+        })
+        .unwrap();
+    for (id, permissions, code) in [("foreign", radio, "not-found"), ("denied", "", "denied")] {
+        load(
+            id,
+            permissions,
+            &format!(
+                r#"
+            local pick, err = nvf.radio_audio.take_tune({handle})
+            assert(pick == nil and err.code == "{code}")
+        "#
+            ),
+        );
+    }
+    radio_host.picked.store(true, Ordering::Relaxed);
+    host.gameplay_stage(&mut game, Some(0.016));
+    assert!(host.gameplay_active("tuner"));
+    assert!(radio_host.picked.load(Ordering::Relaxed));
+    for expected in ["true", "false"] {
+        host.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(
+            host.snapshot()["tuner"].storage["picked"],
+            expected.as_bytes()
+        );
+    }
+
+    let ctx = Ctx {
+        unit: "radio".into(), opcode: 0, on: None, self_ref: None, action_ref: None,
+        quest: None, inst: None, in_condition: false,
+    };
+    radio_host.picked.store(true, Ordering::Relaxed);
+    let err = host.call_function(&mut game, "tuner_Read", &ctx, Vec::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WrongType);
+    assert!(radio_host.picked.load(Ordering::Relaxed));
+
+    // A successful stop callback followed by a failed tick, then the reverse.
+    for (id, key) in [(1, "stop"), (2, "retry")] {
+        radio_host.picked.store(true, Ordering::Relaxed);
+        let _ = host.run_audio_decide(0.016, Vec::new(), vec![id]);
+        assert_eq!(host.snapshot()["tuner"].storage[key], b"true");
+        assert!(!radio_host.picked.load(Ordering::Relaxed));
+    }
+    assert_eq!(host.snapshot()["tuner"].storage["before_error"], b"true");
+}
+
+#[test]
+fn luau_keeps_the_manifest_version_and_receives_v04_events_on_patch_releases() {
+    for api in ["0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "patch-events"
+name = "Patch events"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Version compatibility"
+function-prefix = "PatchEvents_"
+permissions = ["events", "save"]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.luau"),
+            r#"
+            function on_init()
+                nvf.events_v04.subscribe("cutscene_finished")
+            end
+            function on_event_v04(event)
+                storage.set(event.kind, event.state)
+            end
+            "#,
+        )
+        .unwrap();
+        let package = Package::open(dir.path()).unwrap();
+        let world = super::gameplay_tests::WorldFixture::new();
+        let mut game = world.game();
+        let mut host = super::tests::host();
+        host.load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap();
+        let data = host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+        assert_eq!(codemod::Host::api_version(data), api);
+        host.dispatch_event_v04(
+            EventV04::CutsceneFinished {
+                owner_mod_id: package.manifest.id.clone(),
+                cutscene: HandleToken::new(1).unwrap(),
+                key: "intro".into(),
+                state: CutsceneState::Completed,
+            },
+            Some(&mut game),
+        );
+        assert_eq!(
+            host.snapshot()["patch-events"].storage["cutscene_finished"],
+            b"completed"
+        );
+    }
+}
+
+#[test]
+fn luau_041_can_poll_a_station_with_a_game_track() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "patchradio"
+name = "Patch Radio"
+version = "1.0.0"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Radio selection"
+function-prefix = "Patch_"
+permissions = ["audio.radio"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.luau"),
+        r#"
+        function on_init()
+            local r = nvf.radio_audio
+            local h = assert(r.register_radio_station({
+                key = "patch", name = "Patch",
+                tracks = {{id = "one", asset = "game:/sound/songs/t.ogg", title = "One"}}
+            }))
+            assert(r.take_tune(h) == false)
+        end
+    "#,
+    )
+    .unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = super::gameplay_tests::WorldFixture::new();
+    let mut game = world.game();
+    let mut host = super::tests::host();
+    host.set_phase4b_host(Arc::new(RecordingPhase4bHost::default())).unwrap();
+    host.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+}
+
+#[test]
 fn validate_radio_station_and_stems_bounds() {
     let valid_station = RadioStationSpec {
         key: "mojave_indie".into(),
@@ -405,17 +668,210 @@ fn destructible_meshes_are_gltf_only_and_take_game_paths() {
     phase4b::validate_destructible(&spec("game:/meshes/a.glb", "assets/m/c.GLB")).unwrap();
     for (r, c) in [
         ("assets/m/a.nif", "assets/m/c.glb"),
-        ("game:/meshes/a.nif", "assets/m/c.glb"),
-        ("assets/m/a.glb", "game:/meshes/c.nif"),
         ("assets/m/a.glb", "assets/m/c.nif"),
-        // Not under `assets/` or `game:/`: the glTF loader reads neither.
+        ("game:/../escape.nif", "assets/m/c.glb"),
+        ("assets/m/a.glb", "game:/../escape.nif"),
+        // Not under `assets/` or `game:/`: the loader reads neither.
         ("m/a.glb", "assets/m/c.glb"),
         ("assets/m/a.glb", "m/c.glb"),
     ] {
-        assert!(phase4b::validate_destructible(&spec(r, c)).is_err(), "{r} {c}");
+        assert!(
+            crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+                phase4b::validate_destructible(&spec(r, c))
+            })
+            .is_err(),
+            "{r} {c}"
+        );
     }
-    let e = phase4b::validate_destructible(&spec("game:/meshes/a.nif", "assets/m/c.glb")).unwrap_err();
-    assert!(e.contains("8779"), "{e}");
+    for (r, c) in [
+        ("game:/meshes/synthetic_prop.nif", "assets/m/c.glb"),
+        ("assets/m/a.glb", "game:/meshes/synthetic_prop.nif"),
+    ] {
+        let e = crate::phase2a::with_asset_api(crate::ApiVersion::V04, || {
+            phase4b::validate_destructible(&spec(r, c))
+        })
+        .unwrap_err();
+        assert!(e.contains("0.4.1"), "{r} {c}: {e}");
+        crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            phase4b::validate_destructible(&spec(r, c))
+        })
+        .unwrap_or_else(|err| panic!("{r} {c}: {err}"));
+    }
+}
+
+#[test]
+fn game_nif_models_across_all_six_apis_gate_on_api_041() {
+    use crate::ApiVersion::{V02, V03, V031, V04, V041};
+    use crate::{phase2a, phase2b, phase2b1, phase2c, phase2d, phase3b, phase3f};
+
+    let good = "game:/meshes/synthetic_prop.nif";
+    let traversal = "game:/../escape.nif";
+    let xform = phase2a::MeshTransform {
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+    };
+    let rgba = phase2b1::Rgba { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+
+    type Check = Box<dyn Fn(&str) -> Result<(), String>>;
+    let checks: Vec<(&str, Check)> = vec![
+        (
+            "vfx-render.spawn-mesh-instance",
+            Box::new(move |path| {
+                phase2a::validate_mesh_instance_spec(&phase2a::MeshInstanceSpec {
+                    asset: path.into(),
+                    transform: xform,
+                    tint: None,
+                    visible: true,
+                })
+            }),
+        ),
+        (
+            "content.model",
+            Box::new(|path| phase2c::validate_optional_model_path(Some(path))),
+        ),
+        (
+            "vehicles.define",
+            Box::new(|path| {
+                phase2d::validate_vehicle_spec(&phase2d::VehicleSpec {
+                    vehicle_key: "veh".into(),
+                    name: "Vehicle".into(),
+                    asset: path.into(),
+                    drive_kind: phase2d::DriveKind::Wheeled,
+                    mass: 1000.0,
+                    half_extents: [10.0, 20.0, 5.0],
+                    com_offset: [0.0; 3],
+                    wheels: vec![],
+                    seats: vec![phase2d::SeatSpec {
+                        role: phase2d::SeatRole::Driver,
+                        local_pos: [0.0; 3],
+                        exit_offset: [1.0, 0.0, 0.0],
+                    }],
+                    trunk_capacity: None,
+                    tuning: None,
+                })
+            }),
+        ),
+        (
+            "world-builder.shell-asset",
+            Box::new(move |path| {
+                phase3b::validate_interior_cell_spec(&phase3b::InteriorCellSpec {
+                    cell_key: "cell_01".into(),
+                    name: "Cell".into(),
+                    bounds_min: [-64.0, -64.0, -16.0],
+                    bounds_max: [64.0, 64.0, 64.0],
+                    ambient_color: rgba,
+                    ambient_intensity: 1.0,
+                    fog_color: rgba,
+                    fog_near: 10.0,
+                    fog_far: 100.0,
+                    ambient_audio: None,
+                    default_spawn: phase3b::SpawnPoint { pos: [0.0, 0.0, 4.0], yaw: 0.0 },
+                    shell_asset: Some(path.into()),
+                    allow_fast_travel: false,
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "world-builder.visual-asset",
+            Box::new(|path| {
+                phase3b::validate_door_portal_spec(&phase3b::DoorPortalSpec {
+                    portal_key: "portal_01".into(),
+                    src_cell: None,
+                    src_pos: [0.0; 3],
+                    src_radius: 64.0,
+                    src_ref: None,
+                    dst_cell: None,
+                    dst_pos: [0.0; 3],
+                    dst_yaw: 0.0,
+                    prompt_text: "Enter".into(),
+                    visual_asset: Some(path.into()),
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "ui-menus.preview-3d",
+            Box::new(move |path| {
+                phase3f::validate_widget_spec(&phase3f::UiWidgetSpec {
+                    widget_id: "prev".into(),
+                    kind: phase3f::UiWidgetKind::Preview3d(phase3f::UiPreview3dSpec {
+                        asset_path: path.into(),
+                        width_px: 256,
+                        height_px: 256,
+                        yaw_deg: 0.0,
+                        pitch_deg: 0.0,
+                        zoom: 1.0,
+                        auto_spin_deg_per_sec: 0.0,
+                        bg_color: rgba,
+                    }),
+                    parent_tab: None,
+                    order: 0,
+                    grid_span: 1,
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "world.destruct.replacement-asset",
+            Box::new(|path| {
+                phase4b::validate_destructible(&DestructibleSpec {
+                    max_hp: 10.0,
+                    stages: vec![FractureStage {
+                        hp_threshold: 0.0,
+                        replacement_asset: Some(path.into()),
+                        sound_asset: None,
+                        vfx_id: None,
+                    }],
+                    debris: None,
+                    invalidate_navmesh: false,
+                    disable_collision_on_breach: false,
+                })
+            }),
+        ),
+        (
+            "world.destruct.chunk-asset",
+            Box::new(|path| {
+                phase4b::validate_destructible(&DestructibleSpec {
+                    max_hp: 10.0,
+                    stages: vec![],
+                    debris: Some(DebrisSpec {
+                        chunk_count: 2,
+                        chunk_asset: Some(path.into()),
+                        impulse_scale: 1.0,
+                        lifetime_secs: 2.0,
+                    }),
+                    invalidate_navmesh: false,
+                    disable_collision_on_breach: false,
+                })
+            }),
+        ),
+    ];
+
+    for (name, check) in &checks {
+        phase2a::with_asset_api(V041, || check(good))
+            .unwrap_or_else(|e| panic!("{name} rejected {good} on 0.4.1: {e}"));
+        for old in [V02, V03, V031, V04] {
+            let err = phase2a::with_asset_api(old, || check(good))
+                .expect_err(&format!("{name} accepted {good} on {old:?}"));
+            assert!(err.contains("0.4.1"), "{name} ({old:?}): {err}");
+        }
+        assert!(
+            phase2a::with_asset_api(V041, || check(traversal)).is_err(),
+            "{name} accepted traversal {traversal}"
+        );
+    }
+
+    // #7980 boundary: bone-prop meshes stay strictly package-only even on api >= 0.4.1.
+    assert!(phase2a::with_asset_api(V041, || {
+        phase2b::validate_attach_prop(0x14, "Weapon", good, xform)
+    })
+    .is_err());
+    assert!(phase2a::with_asset_api(V041, || {
+        phase2b::validate_attach_prop(0x14, "Weapon", "assets/meshes/synthetic_prop.nif", xform)
+    })
+    .is_ok());
 }
 
 /// #8192: the `game:/` gate holds at the real host boundaries (a loaded mod's

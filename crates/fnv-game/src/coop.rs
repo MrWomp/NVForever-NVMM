@@ -1257,6 +1257,7 @@ impl Game<'_> {
         self.coop_host_ended.clear();
         self.coop_host_objectives.clear();
         self.coop_rewards_taken.clear();
+        self.coop_rewards.choice = Default::default();
     }
 
     /// The host's: its story now, for the guests ([`HostStory`]): each quest with a state
@@ -1707,9 +1708,10 @@ impl Game<'_> {
     /// ([`Game::coop_perk_trigger`]), and one that only sets the world up, a random
     /// encounter's among them, for all ([`Game::coop_shared_trigger`]) unless its volume is
     /// its model's (`from_model`: a trap, which that player's own game springs). Every other
-    /// trigger waits for the host's own player.
+    /// trigger waits for the host's own player, but the fighter's in an arena
+    /// ([`Game::bout_admits`]).
     pub fn trigger_admits(&self, t: FormId, actor: FormId, from_model: bool) -> bool {
-        !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && self.coop_shared_trigger(t))
+        !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && (self.coop_shared_trigger(t) || self.bout_admits(t, actor)))
     }
 
     /// Whether a player other than `player` is among the (trigger, actor) pairs `inside`
@@ -1775,7 +1777,7 @@ impl Game<'_> {
         if !def.buttons.is_empty() || self.message_flags(m) & 1 != 0 || self.message_disabled(m) {
             return false;
         }
-        let Some(text) = def.text.as_deref().and_then(|t| crate::functions::misc::format_message(t, &[])) else { return false };
+        let Some(text) = self.message_text(m).and_then(|t| crate::functions::misc::format_message(&t, &[])) else { return false };
         let (icon, seconds) = (def.icon, def.display_seconds);
         let text = self.expand_codes(&text);
         self.emit(crate::trace::EventKind::MessageShown { message: m, text: Some(text.clone()), buttons: Vec::new(), hidden: Vec::new() });
@@ -1783,7 +1785,8 @@ impl Game<'_> {
             Some(fnv_script::vm::XVal::Str(p)) => p,
             _ => String::new(),
         };
-        (crate::ext_calls::EXTENDER.queue_corner_message)(self, &text, &icon, seconds.map_or(crate::ext_state::nvse_hud::CORNER_SECONDS, f64::from));
+        let secs = seconds.filter(|&s| s > 0).map_or_else(|| self.default_corner_seconds(), f64::from);
+        (crate::ext_calls::EXTENDER.queue_corner_message)(self, &text, &icon, secs);
         true
     }
 
@@ -2260,12 +2263,13 @@ impl Game<'_> {
 /// were seen in Dead Money's gear].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointGear {
-    /// Not an add-on checkpoint's: it goes anywhere.
+    /// Not a checkpoint's gear: it goes anywhere.
     Free,
     /// The checkpoint of this container holds this player's items now: it goes, and is
     /// taken away again when the checkpoint gives them back.
     In(FormId),
-    /// An add-on checkpoint's, and this player's items are not in it: it does not go.
+    /// Of the add-on that plays wholly inside its checkpoint, and this player's items are
+    /// not in it: it does not go.
     Out,
 }
 
@@ -2294,6 +2298,12 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
     out
 }
 
+/// The plugin whose whole story plays between its checkpoint's taking and giving back
+/// ([`Game::coop_checkpoint_of`]). By name, as the scripts do not tell it from a plugin with
+/// one such scene: Anchorage.esm has one such container too, and about as many scripts that
+/// give the player items [observed: both masters' scripts, `fnvtool script decompile`; design].
+const STORY_IN_CHECKPOINT: &str = "DeadMoney.esm";
+
 /// An add-on whose story takes the player's whole inventory into a container (Dead
 /// Money's Sierra Madre) owns the gear its story hands out there: its quests' hand-outs
 /// and the story gear of its own forms (the collar, the jumpsuit, the holorifle and its
@@ -2309,7 +2319,9 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
 /// checkpoint gives its items back, as the host does [design: the
 /// original wins]. A guest that joins later, or a host that set the stage outside (a
 /// console `SetStage NVDLC01MQ01 5` in Goodsprings), hands it to no guest.
-/// The base game's own such container (0x000E3669) makes no gear of its quests.
+/// The base game's own such container (0x000E3669) makes no gear of its quests, and neither
+/// does any other plugin's outside that scene ([`STORY_IN_CHECKPOINT`]): for Fallout3.esm or a
+/// mod it is one scene of many, and its quests hand out everywhere [design].
 impl Game<'_> {
     /// Where `form` (a hand-out's quest, or an item of the host's story gear) may go on
     /// this player ([`CheckpointGear`]).
@@ -2325,7 +2337,8 @@ impl Game<'_> {
         }
         match self.coop_checked.keys().find(|c| c.0 >> 24 == plugin && strip.contains(c)) {
             Some(c) => CheckpointGear::In(*c),
-            None => CheckpointGear::Out,
+            None if data.load_order.get(plugin as usize).is_some_and(|n| n.eq_ignore_ascii_case(STORY_IN_CHECKPOINT)) => CheckpointGear::Out,
+            None => CheckpointGear::Free,
         }
     }
 }

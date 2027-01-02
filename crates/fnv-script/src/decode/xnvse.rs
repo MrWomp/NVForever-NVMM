@@ -369,7 +369,7 @@ fn call_args(c: &mut Ctx<'_>, opcode: u16, b: &[u8], base: usize) -> Result<Vec<
 /// A call token inside an extender expression.
 fn inner_call(c: &mut Ctx<'_>, on: Option<Box<XExpr>>, opcode: u16, blob: &[u8], base: usize) -> Result<XExpr, XErr> {
     let args = call_args(c, opcode, blob, base)?;
-    Ok(XExpr::Call { call: XCall { on, func: c.func_id(opcode), args } })
+    Ok(XExpr::Call { call: XCall { on, func: c.func_id(opcode), args, cache: Default::default() } })
 }
 
 /// A lambda: a whole script with one Function block, its variables the enclosing

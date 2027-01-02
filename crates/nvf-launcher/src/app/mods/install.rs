@@ -503,7 +503,7 @@ impl App {
 
     /// An install step running off the UI thread.
     pub(in crate::app) fn install_running(&self) -> bool {
-        self.install_job.is_some()
+        self.install_job.is_some() || self.code_mods.install_running()
     }
 
     /// An install is under way: running, or waiting for the player (Quick Install, the wizard,
@@ -534,7 +534,6 @@ impl App {
     pub(in crate::app) fn poll_install(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
         let Some(job) = &self.install_job else {
-            self.install_quitting = None;
             return;
         };
         let done = match job.rx.try_recv() {

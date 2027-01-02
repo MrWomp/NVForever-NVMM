@@ -87,8 +87,11 @@ ray leaves the prism (a cleared sample or a wall past the shaft counts as that e
 the two integrals by how many samples lie nearer than their middle; when even the nearest
 sample is past the exit the second integral is skipped. The second pass applies a single
 bound, `(1 - exp(-tau)) / (1 - exp(-1))`, before adding the result to the main HDR image.
-The default look follows the display addition used for the ray cards. Physical lighting
-adds in linear light.
+The result is added as the ray cards' light is, in display values: the picture is taken to
+the power 1/2.2, the shafts are added, and the sum goes back to linear. Physical lighting does
+the same, with the same colour [design]: the peak strength 0.20 is a display value, and added
+to the linear picture as it is it would lift a dark room by about three times as many display
+levels.
 
 While the row is High the main view is drawn in HDR everywhere, outdoors as well as
 indoors [design]: the shafts are composed into the fp16 picture, and keeping the picture

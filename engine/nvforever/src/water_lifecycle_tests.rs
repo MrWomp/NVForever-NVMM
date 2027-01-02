@@ -147,6 +147,7 @@ fn setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
         centre: None,
         waiting: Vec::new(),
         model_overrides: HashMap::new(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     };
@@ -736,6 +737,7 @@ fn async_distant_water_reads_land_records_off_main_thread_and_spawns_wet_planes_
         centre: None,
         waiting: Vec::new(),
         model_overrides: HashMap::new(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     };

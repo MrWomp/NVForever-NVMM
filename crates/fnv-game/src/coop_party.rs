@@ -62,8 +62,10 @@
 //!   leave, for the host's story) is said and then those are offered
 //!   ([`Game::party_services_talk`]) instead of "nothing to say".
 //! - **Lines that would act on the host are left out** ([`Game::party_host_only`]): the
-//!   repair, recipe, casino, barber and surgeon menus open on the screen of the game that runs
-//!   the line, which here is the host's, so a guest is not offered them [design].
+//!   casino, barber and surgeon menus open on the screen of the game that runs the line, which
+//!   here is the host's, so a guest is not offered them [design]. The repair and crafting menus
+//!   are offered: such a line is the guest's own ([`Game::guest_lines`]) and runs on its game, as
+//!   without Party mode, and the host refuses to run one itself.
 //! - **A doctor's services are the guest's own** ([`Game::coop_services`], #9275): a heal, a
 //!   cure, a rad removal and an implant (a perk the line gives) are offered as the host's
 //!   world offers them (its conditions read the guest's items and perks), and picking one runs
@@ -247,6 +249,10 @@ pub enum Request {
     /// This player's quest weapon sets off `explosion` at `at` in the host's world, Party mode
     /// or not (`crate::coop_quest_tools`).
     Blast { explosion: FormId, at: [f32; 3] },
+    /// An item chosen in a terminal, whose script the host runs in its world too
+    /// (`crate::coop_terminal`): told, not asked, with Party mode on or off. `items` and
+    /// `told`: what the guest carried and was before the script ran.
+    TerminalChoice { pick: crate::coop_terminal::TerminalPick, items: Vec<(FormId, i32)>, told: Told },
 }
 
 /// The host's record of one guest's conversation.
@@ -502,17 +508,37 @@ pub struct PartyState {
     pub(crate) mechanism_run: Option<FormId>,
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
+    /// Transient marker for the engine. Unlike remote, survives a settings change.
+    pub guest_seen: bool,
     /// The host: party mode is on (its own lobby row). Set by the engine
     /// (`nvf_play::coop_party`); an NPC's own greet of the host then waits for every player
     /// ([`Game::story_gate_npc`]), and another player's hit or kill is the player's in a
     /// world actor's own `OnHit player` and `OnDeath player` blocks ([`Game::party_hit_counts`]).
     pub on: bool,
+    /// The host: the guests whose games take a talk or a box they did not ask for (the optional
+    /// wire feature 9950, set by the engine). For the others nothing changes
+    /// (`crate::coop_party_use`).
+    pub shows_to: BTreeSet<u8>,
+    /// The host: what opens on a guest's screen unasked, in order, for the engine to send.
+    pub shows: Vec<(u8, crate::coop_party_use::Shown)>,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,
     /// The host: the acting guest's actor in this world, while a request of its runs
     /// ([`Game::party_open`], [`Game::party_pick`]): a condition on where the player is
     /// reads that actor's place ([`Game::party_place_of`]).
     pub acting_at: Option<FormId>,
+    /// The host: the terminal item's result script it runs for a guest (its unit's key), whose
+    /// calls on its user are the guest's own (`crate::coop_terminal`).
+    pub terminal_unit: Option<std::sync::Arc<str>>,
+    /// Menus each guest entered through scripted links at the current terminal.
+    pub terminal_child: BTreeMap<u8, (FormId, BTreeSet<FormId>)>,
+    /// The host: its own character while [`PartyState::terminal_unit`] runs, for the stages the
+    /// script sets ([`Game::terminal_stage`]).
+    pub(crate) host_self: Option<crate::coop_terminal::HostSelf>,
+    /// The host: a stage a guest's terminal script set runs now. The items are still the guest's.
+    pub(crate) terminal_staging: bool,
+    /// A guest with a host that runs terminal choices and awards nested script XP.
+    pub terminals_shared: bool,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).
     pub traits: BTreeMap<u8, Traits>,
     /// The host: where each guest is by its own word (space, feet), from the pose the host heard
@@ -627,9 +653,16 @@ pub struct Echo {
     pub queue: VecDeque<(FormId, FormId)>,
     /// The line being said now.
     pub saying: Option<FormId>,
+    /// A device can start one more talk before the ending has even played.
+    pub(crate) next: Option<Box<Echo>>,
 }
 
 impl GuestTalk {
+    /// The host finished the talk, but its final lines are still playing here.
+    pub fn finishing(&self) -> bool {
+        matches!(self.then, Some(Then::Ended))
+    }
+
     /// The line being said is one this game runs itself.
     pub fn is_local(&self) -> bool {
         self.local.is_some()
@@ -718,7 +751,7 @@ pub fn within(a: Option<(FormId, [f32; 3])>, b: Option<(FormId, [f32; 3])>, reac
 /// ShowLoveTesterMenuParams, ShowRaceMenu, ShowTraitMenu and ShowSPECIALBookMenuParams
 /// (`crate::functions`). ShowBarterMenu and ShowCaravanMenu are not here: a guest runs those
 /// itself ([`Game::guest_lines`]).
-const SCREEN_MENUS: [u16; 11] = [0x117A, 0x1250, 0x1254, 0x1256, 0x1252, 0x11F1, 0x11F2, 0x1245, 0x10DA, 0x1268, 0x11EE];
+pub(crate) const SCREEN_MENUS: [u16; 11] = [0x117A, 0x1250, 0x1254, 0x1256, 0x1252, 0x11F1, 0x11F2, 0x1245, 0x10DA, 0x1268, 0x11EE];
 
 /// Whether a program with these `calls` (`crate::intro::calls`) opens one of [`SCREEN_MENUS`].
 pub(crate) fn opens_screen_menu(calls: &BTreeMap<u16, u64>) -> bool {
@@ -728,18 +761,24 @@ pub(crate) fn opens_screen_menu(calls: &BTreeMap<u16, u64>) -> bool {
 /// KillActor ([`GuestTalk::kills_by_script`]).
 const KILL_ACTOR: u16 = 0x108B;
 
-/// [`Game::party_host_only`]: the lines whose scripts call one of [`SCREEN_MENUS`]. A
+/// [`Game::party_host_only`]: the lines whose scripts call one of [`SCREEN_MENUS`], but those
+/// a guest's own game runs ([`Game::guest_lines`]: the repair and crafting menus). A
 /// doctor's service lines (heal, cure, rad removal, an implant: [`Game::coop_services`]) are
 /// not here: a guest's own game runs them, as it does without Party mode ([`Game::party_choose`],
 /// #9275).
 fn host_only_lines(game: &Game) -> BTreeSet<FormId> {
-    let data = game.data;
-    let opens_menu = |u: crate::data::UnitId| {
+    let own = game.guest_lines();
+    game.data.infos.keys().copied().filter(|i| !own.contains(i) && line_opens_menu(game.data, *i)).collect()
+}
+
+/// Whether the scripts of line `info` call one of [`SCREEN_MENUS`].
+fn line_opens_menu(data: &crate::data::GameData, info: FormId) -> bool {
+    let opens = |u: crate::data::UnitId| {
         let mut n = BTreeMap::new();
         crate::intro::calls(&data.unit(u).program, &mut n);
         opens_screen_menu(&n)
     };
-    data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(opens_menu)).map(|(i, _)| *i).collect()
+    data.infos.get(&info).is_some_and(|d| d.begin.into_iter().chain(d.end).any(opens))
 }
 
 impl Game<'_> {
@@ -843,6 +882,8 @@ impl Game<'_> {
     /// returned as a change.
     pub(crate) fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
         let host_talk = std::mem::replace(&mut self.dialogue, conv);
+        // Whose line the host's own talk shows is the host's screen too.
+        let host_line_speaker = self.line_speaker.take();
         let hook = self.ui_dialogue_hook.take();
         // The host's Pip-Boy is the host's screen, not the guest's: it is set aside for the
         // run, so the guest's lines are said through ([`Game::skip_response`] stops under
@@ -973,6 +1014,7 @@ impl Game<'_> {
                 )
         });
         let conv = std::mem::replace(&mut self.dialogue, host_talk);
+        self.line_speaker = host_line_speaker;
         self.ui_dialogue_hook = hook;
         self.party_restore_host_menu(host_menu);
         for loan in std::mem::take(&mut self.party.back) {
@@ -1027,11 +1069,27 @@ impl Game<'_> {
     /// response is skipped over as the player's click would. The lines said since the
     /// conversation had `before` lines are added to `lines`. Stops at the choices, at an end,
     /// or when a menu or loading screen holds the game or [`MAX_STEPS`] lines are said.
-    fn party_run(&mut self, lines: &mut Vec<(FormId, FormId)>, before: u32) {
+    ///
+    /// A message box a line's script shows does not hold the run: it is set aside until the
+    /// run is over and is then the host's to close [design: alone, the player closes the box
+    /// and the talk goes on]. Held by it, the talk ended there: a box shown as a line begins
+    /// lost the line's end script (such lines are INFO 0x0015D3AB and 0x0013A293), and one
+    /// shown as it ends lost what follows the line (0x00163394) [observed: FalloutNV.esm,
+    /// `fnvtool dialogue lines` and `fnvtool script decompile`].
+    pub(crate) fn party_run(&mut self, lines: &mut Vec<(FormId, FormId)>, before: u32) {
         let mut done = before;
+        let mut boxed = None;
         for _ in 0..MAX_STEPS * 4 {
-            let Some(c) = self.dialogue.as_ref() else { return };
-            let Some(l) = c.line.as_ref() else { return };
+            boxed = self.menu.take_if(|m| *m == crate::game::menus::MESSAGE).or(boxed);
+            let Some(c) = self.dialogue.as_ref() else { break };
+            let Some(l) = c.line.as_ref() else {
+                // What follows the line waited for the box alone ([`Game::finish_line`]).
+                if self.menu.is_none() && self.line_after_menu.as_ref().is_some_and(|(a, ..)| *a == c.actor) {
+                    self.update_dialogue(0.0);
+                    continue;
+                }
+                break;
+            };
             if c.lines > done {
                 lines.push((l.topic, l.info));
                 done = c.lines;
@@ -1043,16 +1101,19 @@ impl Game<'_> {
                 break;
             }
         }
-        // Held by a menu, or a chain that does not end: the talk ends here.
+        // Held by another menu, or a chain that does not end: the talk ends here.
         // The guest did not close it, so what its line teaches is not lost (#10550).
         if self.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
             self.teach_cut_line();
             self.end_dialogue_as(ended::LEFT);
         }
+        if self.menu.is_none() {
+            self.menu = boxed;
+        }
     }
 
     /// The reply for a conversation after its lines: the choices, or the end.
-    fn party_then(&mut self, guest: u8, at: Option<FormId>, conv: Option<Conversation>, mut speaker: FormId) -> Then {
+    pub(crate) fn party_then(&mut self, guest: u8, at: Option<FormId>, conv: Option<Conversation>, mut speaker: FormId) -> Then {
         let conv = conv.map(|mut c| {
             let hidden = self.party_host_only();
             c.choices.retain(|ch| !hidden.contains(&ch.info));
@@ -1087,7 +1148,7 @@ impl Game<'_> {
 
     /// The speakers of every conversation but guest `except`'s: the host's own and the other
     /// guests'.
-    fn party_speakers(&self, except: u8) -> Vec<FormId> {
+    pub(crate) fn party_speakers(&self, except: u8) -> Vec<FormId> {
         let own = self.dialogue.as_ref().map(|c| self.talker(c.actor).0);
         own.into_iter().chain(self.party.talks.iter().filter(|(g, _)| **g != except).map(|(_, t)| t.speaker)).collect()
     }
@@ -1266,7 +1327,7 @@ impl Game<'_> {
     /// within [`TALK_REACH`] (or is an activator already), else a talking activator that is, and
     /// that `actor` speaks through ([`Game::talker`]); `actor` when there is none. A guest's
     /// request names the speaker alone (module notes, "A talking activator").
-    fn party_talked_to(&self, guest: u8, at: Option<FormId>, actor: FormId) -> FormId {
+    pub fn party_talked_to(&self, guest: u8, at: Option<FormId>, actor: FormId) -> FormId {
         let Some(from) = self.party_spot(guest, at) else { return actor };
         let near = |r: FormId| self.present(r) && within(Some(from), self.party_where(r).0, TALK_REACH);
         if self.is_talking_activator(actor) || near(actor) {
@@ -1287,6 +1348,12 @@ impl Game<'_> {
     /// names one (StartConversation's topic) [design: the host's world says what the
     /// guest's script asked for, #7518].
     pub fn party_open_topic(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, actor: FormId, topic: Option<FormId>) -> Reply {
+        self.party_begin_topic(guest, at, items, actor, topic, None)
+    }
+
+    /// A follow-up gets no further end hook. The guest may still be announcing
+    /// its previous speaker while the last line plays.
+    pub(crate) fn party_begin_topic(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, actor: FormId, topic: Option<FormId>, previous: Option<FormId>) -> Reply {
         let actor = self.party_talked_to(guest, at, actor);
         let (speaker, through) = self.talker(actor);
         let place = through.unwrap_or(speaker);
@@ -1296,12 +1363,14 @@ impl Game<'_> {
         if self.party_held() {
             return Reply::refused(Refusal::HostBusy);
         }
-        let already = self.party.talks.get(&guest).is_some_and(|t| t.speaker == speaker);
+        let already = previous == Some(speaker) || self.party.talks.get(&guest).is_some_and(|t| t.speaker == speaker);
         let heard: Vec<FormId> = self.coop_talking.iter().map(|t| self.talker(*t).0).collect();
-        if !talk_free(speaker, &self.party_speakers(guest), &heard, already) {
+        if !talk_free(speaker, &self.party_speakers(guest), &heard, already) || through.is_some_and(|r| self.party_use_up_except(r, Some(guest))) {
             return Reply::refused(Refusal::Busy);
         }
-        self.party.talks.remove(&guest);
+        if let Some(old) = self.party.talks.remove(&guest) {
+            self.party_use_dropped(guest, old.conv.through);
+        }
         self.party.forget_direct(guest);
         if let Some(leader) = self.party_leader(at) {
             self.party.hires.remove(&leader);
@@ -1355,6 +1424,9 @@ impl Game<'_> {
             r if conv.is_some() || (r.is_ok() && !lines.is_empty()) => {
                 let then = self.party_then(guest, at, conv, speaker);
                 self.party_echo(guest, speaker, through, at, &lines);
+                if previous.is_none() && matches!(then, Then::Ended) {
+                    self.party_after_talk(guest, at, items, &items_after, (speaker, through));
+                }
                 Reply { lines, then, items: items_after }
             }
             r => {
@@ -1431,6 +1503,7 @@ impl Game<'_> {
         let place = through.unwrap_or(talk.speaker);
         if let Err(why) = self.party_reach(guest, at, place, PICK_REACH) {
             self.party.talks.remove(&guest);
+            self.party_use_dropped(guest, through);
             return Reply::refused(why);
         }
         if self.party_held() {
@@ -1451,12 +1524,14 @@ impl Game<'_> {
             return r;
         }
         // A doctor's service is the guest's own game's to run (module notes): here it would heal
-        // the host and run an implant's procedure on the host's player (#9275).
-        if self.coop_services().lines.contains(&info) {
+        // the host and run an implant's procedure on the host's player (#9275). So is a repair
+        // or crafting line: its menu would open on the host's screen.
+        if self.coop_services().lines.contains(&info) || line_opens_menu(self.data, info) {
             tracing::info!("party mode: guest {guest} asked the host to run the service line {info}: refused, its own game runs it");
             return Reply::refused(Refusal::NotAvailable);
         }
         let before = talk.conv.lines;
+        let bout = self.bout_before(info);
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
         self.party.acting_at = at;
@@ -1476,10 +1551,14 @@ impl Game<'_> {
             }
         });
         self.party.acting_at = None;
+        self.bout_signed(bout, at);
         match picked {
             Ok(()) => {
                 let then = self.party_then(guest, at, conv, talk.speaker);
                 self.party_echo(guest, talk.speaker, through, at, &lines);
+                if matches!(then, Then::Ended) {
+                    self.party_after_talk(guest, at, items, &items_after, (talk.speaker, through));
+                }
                 Reply { lines, then, items: items_after }
             }
             Err(why) => Reply::refused(why),
@@ -1500,6 +1579,7 @@ impl Game<'_> {
         let place = talk.conv.through.unwrap_or(talk.speaker);
         if let Err(why) = self.party_reach(guest, at, place, PICK_REACH) {
             self.party.talks.remove(&guest);
+            self.party_use_dropped(guest, talk.conv.through);
             return Reply::refused(why);
         }
         if self.party_held() {
@@ -1700,6 +1780,7 @@ impl Game<'_> {
         // The line being said ends as it would; the rest is not said.
         if let Some(e) = self.party.echo.get_mut(&guest) {
             e.queue.clear();
+            e.next = None;
         }
         let Some(talk) = self.party.talks.remove(&guest) else { return false };
         // Its Dialogue package is done with the conversation, as when any player leaves one
@@ -1710,10 +1791,10 @@ impl Game<'_> {
 
     /// The host's world says guest `guest`'s reply `lines` after it, `speaker` to the guest's
     /// actor `target` (module notes); what was left of the one before is gone.
-    fn party_echo(&mut self, guest: u8, speaker: FormId, through: Option<FormId>, target: Option<FormId>, lines: &[(FormId, FormId)]) {
+    pub(crate) fn party_echo(&mut self, guest: u8, speaker: FormId, through: Option<FormId>, target: Option<FormId>, lines: &[(FormId, FormId)]) {
         self.party_echo_stop(guest);
         if !lines.is_empty() {
-            self.party.echo.insert(guest, Echo { speaker, through, target, queue: lines.iter().copied().collect(), saying: None });
+            self.party.echo.insert(guest, Echo { speaker, through, target, queue: lines.iter().copied().collect(), saying: None, next: None });
         }
     }
 
@@ -1731,12 +1812,17 @@ impl Game<'_> {
     pub fn party_echo_tick(&mut self) {
         let guests: Vec<u8> = self.party.echo.keys().copied().collect();
         for guest in guests {
-            let Some(e) = self.party.echo.get(&guest) else { continue };
-            let speaker = e.speaker;
-            if self.speech.iter().any(|s| s.speaker == speaker) {
+            let Some(e) = self.party.echo.get_mut(&guest) else { continue };
+            if self.speech.iter().any(|s| s.speaker == e.speaker) {
                 continue;
             }
-            let Some(e) = self.party.echo.get_mut(&guest) else { continue };
+            if let Some(next) = e.next.take_if(|_| e.queue.is_empty()) {
+                *e = *next;
+                if self.speech.iter().any(|s| s.speaker == e.speaker) {
+                    continue;
+                }
+            }
+            let speaker = e.speaker;
             let Some((topic, info)) = e.queue.pop_front() else {
                 self.party.echo.remove(&guest);
                 continue;
@@ -2175,6 +2261,23 @@ impl Game<'_> {
         }
         self.party.out.push(if own { Request::Refresh } else { Request::Pick { index, info: choice.info } });
         Ok(choice.info)
+    }
+
+    /// [design] A new reliable stream has no continuation for the old Party
+    /// screens. Close only the host's UI, without a Leave that could start
+    /// another script on the new stream. This character has not loaded a save.
+    pub fn party_stream_closed(&mut self) {
+        self.party_menu_clear();
+        self.party.refresh_again = false;
+        self.party.refresh_after = 0.0;
+        self.party.opening = None;
+        self.party.opening_forced = None;
+        self.party.opening_through = None;
+        if self.party.guest.take().is_some() {
+            self.end_dialogue();
+        }
+        // None of these needs Party mode or an open screen.
+        self.party.out.retain(|r| matches!(r, Request::Blast { .. } | Request::Mechanism { .. } | Request::TerminalChoice { .. }));
     }
 
     /// Say `choice`, a line of this game's own on the list on screen, here.

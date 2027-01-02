@@ -262,7 +262,7 @@ fn sneaking_and_radiation_show_through_the_childrens_alpha() {
 }
 
 #[test]
-fn script_values_hold_until_the_next_write() {
+fn script_values_hold_until_the_next_write_and_places_until_the_screen_changes() {
     let mut ui = fixture();
     screen(&mut ui, 1280.0, 800.0);
     ui_hud::write(&mut ui, all_shown(), &texts());
@@ -273,8 +273,12 @@ fn script_values_hold_until_the_next_write() {
     assert_eq!(ui.get_float("HUDMainMenu/HitPoints/visible"), Some(17.0));
     ui_hud::write(&mut ui, all_shown(), &texts());
     ui.update();
-    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(1150.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(17.0), "a place a script gave stays (hud.md §14.3)");
     assert_eq!(ui.get_float("HUDMainMenu/HitPoints/visible"), Some(2.0));
+    screen(&mut ui, 1280.0, 720.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(1320.0), "another screen, the piece's own place");
 }
 
 #[test]
@@ -518,7 +522,7 @@ fn copy_tree(omit: &[&str]) -> Ui {
 // Ordering [observed: hud.md §14–§14.4]; uncaptured names (see docs/spec-notes/hud.md §14.6).
 fn assert_copy_paths(ui: &Ui) {
     for (parent, names) in [
-        ("HitPoints", &["compass_window", "justify_left_text", "meter", "left_bracket"][..]),
+        ("HitPoints", &["compass_window", "justify_right_text", "meter", "left_bracket"][..]),
         (
             "ActionPoints",
             &[
@@ -604,6 +608,37 @@ fn copies_exist_by_name_and_index_on_load_and_rebuild() {
         assert!(game.ui_tree.find_tile("HUDMainMenu/HitPoints/Injected").is_none());
         game.ui_tree.inject_text(&MemSource::default(), "HUDMainMenu/HitPoints", r#"<rect name="Injected"/>"#);
         game.ui_tree.set_string("HUDMainMenu/HitPoints/*:1/string", "changed");
+    }
+}
+
+/// The prompt's key and action stand centred over the name: the box at x 72 when 176 wide
+/// and at 123 when 74 wide [observed: hud.md §14.1], its `x` worked out as in
+/// `text_box.xml`, whose `_x` the file leaves at 0 (#11194).
+#[test]
+fn the_prompt_box_is_centred_where_the_original_has_it() {
+    // The second is a HUD mod's layout, with the box under `InfoWrap`.
+    for (open, close, info) in [
+        ("", "", "HUDMainMenu/Info"),
+        (r#"<rect name="InfoWrap">"#, "</rect>", "HUDMainMenu/InfoWrap/Info"),
+    ] {
+        let files = MemSource::default().with(
+            "menus/hud.xml",
+            &format!(
+                r#"<menu name="HUDMainMenu"><class>&hudmainmenu;</class>{open}<rect name="Info"><rect name="justify_center_hotrect">
+          <_horbuf>20</_horbuf><_x>0</_x><x><copy src="me()" trait="_x"/><sub><copy src="me()" trait="width"/><div>2</div></sub></x>
+          <width><copy src="child(button_text)" trait="width"/><add src="me()" trait="_horbuf"/></width>
+          <text name="button_text"><width>156</width></text></rect></rect>{close}</menu>"#
+            ),
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&files, "menus/hud.xml").unwrap();
+        ui_hud::build(&mut ui);
+        let button = ui.find_tile(&format!("{info}/justify_center_hotrect/button_text")).unwrap();
+        for (text, x) in [(156.0, 72.0), (54.0, 123.0)] {
+            ui.set_trait(button, "width", fnv_ui::Value::Num(text));
+            ui.update();
+            assert_eq!(ui.get_float(&format!("{info}/justify_center_hotrect/x")), Some(x), "{info}");
+        }
     }
 }
 
@@ -1007,6 +1042,25 @@ fn enemy_ticks_colour_and_engine_visibility() {
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/reticle_center/systemcolor"), Some(1.0));
 }
 
+#[test]
+fn with_uio_a_huds_text_is_as_wide_as_its_zoom_makes_it_and_the_needs_words_keep_their_size() {
+    for (uio, zoom, width) in [(false, 75.0, 30.0), (true, -1.0, 15.0)] {
+        let mut ui = fixture();
+        if uio {
+            ui.configure_uio(&MemSource::default().with("uio/supported.txt", ""), |_| false);
+        }
+        ui_hud::write(&mut ui, all_shown(), &texts());
+        let words = ui.find_tile("HUDMainMenu/HardcoreMode/Dehydration").unwrap();
+        assert_eq!(ui.tile(words).get("zoom").map(fnv_ui::Value::num), Some(zoom));
+        assert_eq!(ui.text_zoom_scale(words), 1.0);
+        // One of the texts the engine measures, with a mod's zoom.
+        let text = ui_hud::measured_texts(&ui).into_iter().find(|&t| ui.tile(t).get("string").is_some()).unwrap();
+        ui.set_trait(text, "zoom", fnv_ui::Value::Num(50.0));
+        ui_hud::write_text_widths(&mut ui, &|_, _| 30.0);
+        assert_eq!(ui.tile(text).get("width").map(fnv_ui::Value::num), Some(width));
+    }
+}
+
 fn animated_tree() -> Ui {
     let mut ui = fixture();
     let src = MemSource::default();
@@ -1153,6 +1207,8 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
     // A mod that shows the corner messages itself moves the original's off the screen once.
     assert!(ui.set_float("HUDMainMenu/Messages/y", -2000.0));
+    // One with a radiation read-out of its own does the same with the original's meter.
+    assert!(ui.set_float("HUDMainMenu/RadiationMeter/y", -2500.0));
     for _ in 0..3 {
         ui_hud::write(&mut ui, all_shown(), &texts());
         ui.update();
@@ -1160,6 +1216,7 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/Messages/y"), Some(-2000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/RadiationMeter/y"), Some(-2500.0));
     assert_eq!(ui.get_float("HUDMainMenu/Messages/x"), Some(25.0));
     // A screen-size change recomputes the layout and updates the coordinates.
     screen(&mut ui, 1920.0, 1080.0);
@@ -1179,4 +1236,36 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
         built.update();
     }
     assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
+}
+
+/// #11230: a HUD mod's text templates are boxes round the text, which takes the box's
+/// `brightness`; the copies' boxes have one, so no label is black. "HP" is the right-justified
+/// text of `HitPoints`.
+#[test]
+fn a_boxed_label_is_as_bright_as_a_plain_one() {
+    let boxed = |more: &str| {
+        let files = MemSource::default().with(
+            "menus/hud.xml",
+            &format!(
+                r#"<menu name="HUDMainMenu"><rect name="HitPoints"/><rect name="ActionPoints"/>
+                <template name="template_justify_right_text"><rect name="justify_right_text">{more}
+                  <text name="Words"><brightness><copy src="parent()" trait="brightness"/></brightness></text></rect></template>
+                <template name="template_right_bracket"><rect name="right_bracket"><image name="Line"/></rect></template></menu>"#
+            ),
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&files, "menus/hud.xml").unwrap();
+        ui_hud::build(&mut ui);
+        ui.update();
+        ui
+    };
+    let ui = boxed("");
+    for label in ["HitPoints/justify_right_text:0", "ActionPoints/justify_right_text:1"] {
+        assert_eq!(ui.get_float(&format!("HUDMainMenu/{label}/Words/brightness")), Some(255.0), "{label}");
+    }
+    assert_eq!(ui.get_string("HUDMainMenu/HitPoints/justify_right_text:0/string").as_deref(), Some("HP"));
+    // A box whose child doesn't take it stays as its file has it, and so does a given value.
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/right_bracket/brightness"), None);
+    let ui = boxed("<brightness>90</brightness>");
+    assert_eq!(ui.get_float("HUDMainMenu/HitPoints/justify_right_text:0/Words/brightness"), Some(90.0));
 }

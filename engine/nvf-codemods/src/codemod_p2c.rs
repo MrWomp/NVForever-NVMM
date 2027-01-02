@@ -9,15 +9,16 @@ use bevy::prelude::*;
 use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2c::{
-    ActivatorTarget, AiOrderSpec, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
-    EncounterSpawnerSpec, EquipmentChange, FormLayerPatch, Phase2cAction, Phase2cCommand,
-    Phase2cHost, RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, SpawnTarget,
+    ActivatorTarget, AiOrderSpec, ContainerRules, DialogueCheck, DialogueChoice, DialogueResponse,
+    DialogueTarget, EncounterSpawnerSpec, EquipmentChange, FormLayerPatch, Phase2cAction,
+    Phase2cCommand, Phase2cHost, RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, SpawnTarget,
     CODEMOD_RUNTIME_FORM_BASE, CODEMOD_RUNTIME_FORM_END, MAX_NPC_ITEMS,
 };
 use fnv_codemod::ScopeEvent;
 use fnv_save::{RuntimeFormBinding, RuntimeFormsSection};
 use fnv_sim::forms::{BaseData, BaseForm, Entry, Item, ItemKind, LeveledEntry};
 use fnv_sim::FormId;
+use nvf_play::codemod_hooks::{ContainerItemRuleView, ContainerRulesView, ContainerView, HandleId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -83,6 +84,7 @@ pub struct ActiveCodemodDialogue {
     pub choices: Vec<EvaluatedDialogueChoice>,
     pub selected: usize,
     pub close_after_line: bool,
+    pub goodbye_reply: bool,
 }
 
 /// Pending voice line + subtitle + PCM jaw-motion envelope request.
@@ -260,11 +262,26 @@ pub const MAX_PENDING_VOICES: usize = 32;
 /// Maximum simultaneous active codemod voice overlays [design].
 pub const MAX_ACTIVE_VOICES: usize = 64;
 
-fn push_pending_voice_bounded(queue: &mut Vec<CodemodVoiceRequest>, req: CodemodVoiceRequest) {
+struct QueuedVoice {
+    request: CodemodVoiceRequest,
+    goodbye: bool,
+}
+
+fn push_pending_voice_bounded(queue: &mut Vec<QueuedVoice>, request: CodemodVoiceRequest, goodbye: bool) {
     if queue.len() >= MAX_PENDING_VOICES {
         queue.remove(0);
     }
-    queue.push(req);
+    queue.push(QueuedVoice { request, goodbye });
+}
+
+/// Which screen owns this frame's shortcuts, as published in the previous UI pass.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DialogueInput {
+    #[default]
+    Hidden,
+    Offered,
+    // Still consume the previous screen's exit, but never dispatch it to the new rows.
+    Replaced,
 }
 
 #[derive(Default)]
@@ -279,6 +296,10 @@ struct Phase2cState {
     binding_meta: BTreeMap<u32, (String, String, RuntimeFormKind, String, Option<u32>)>,
     /// Active runtime form definitions.
     runtime_forms: BTreeMap<u32, RuntimeFormRecord>,
+    /// Live reference to its defining base and current menu restrictions.
+    container_rules: BTreeMap<u32, (u32, Arc<ContainerRulesView>)>,
+    rules_world: Option<u32>,
+    rules_presence: Option<u64>,
     /// Active spawned world refs.
     spawned_refs: BTreeMap<u32, SpawnedRefRecord>,
     /// Map each active spawn alias to its live `World::place` reference.
@@ -298,6 +319,9 @@ struct Phase2cState {
     /// Dirty forms whose `FormStore` / `GameData` / `CombatForms` overlays need syncing.
     dirty_forms: BTreeSet<u32>,
     removed_forms: BTreeSet<u32>,
+    /// Runtime NPCs defined since this world began: the first definition gives the
+    /// references from its save their face donor again.
+    defined_npcs: BTreeSet<u32>,
     dirty_leveled_add: Vec<LeveledInjectionRecord>,
     dirty_leveled_remove: Vec<(u64, bool)>,
     /// Active AI orders & pending updates to push into `fnv_ai::Ai`.
@@ -335,12 +359,15 @@ struct Phase2cState {
     dialogue_roots: BTreeMap<u64, DialogueRootEntry>,
     pending_open_dialogue: Option<(String, u32, String)>,
     active_dialogue: Option<ActiveCodemodDialogue>,
+    dialogue_input: DialogueInput,
     /// Custom `[E]` activator prompts & custom-activate event queue.
     activator_prompts: BTreeMap<u64, ActivatorPromptEntry>,
     custom_activate_events: Vec<(String, u32, u32)>,
     /// Pending & active `say-line` voice playback + jaw lip-sync state.
-    pending_voice: Vec<CodemodVoiceRequest>,
+    pending_voice: Vec<QueuedVoice>,
     active_voices: BTreeMap<u32, ActiveCodemodVoice>,
+    goodbye_sound: Option<Entity>,
+    goodbye_jaw: Option<u32>,
     /// Visual generation counter so `codemod_content.rs` knows when visuals/swaps changed.
     visual_epoch: u64,
 }
@@ -348,7 +375,49 @@ struct Phase2cState {
 const WORLD_REF_ALIAS_BASE: u32 = fnv_sim::world::WORLD_REF_ALIASES.start;
 const WORLD_REF_ALIAS_END: u32 = fnv_sim::world::WORLD_REF_ALIASES.end;
 
+// Convert once at commit. Open menus share the snapshot until a rule is replaced.
+fn container_rules_view(rules: &ContainerRules) -> ContainerRulesView {
+    ContainerRulesView {
+        only: rules.only.as_ref().map(|rows| {
+            rows.iter()
+                .map(|row| ContainerItemRuleView {
+                    item: row.item,
+                    most: row.most,
+                    text: row.text.clone(),
+                })
+                .collect()
+        }),
+        text: rules.text.clone(),
+        quest_text: rules.quest_text.clone(),
+        max_weight: rules.max_weight,
+        weight_text: rules.weight_text.clone(),
+    }
+}
+
 impl Phase2cState {
+    fn stop_goodbye(&mut self, commands: &mut Commands) {
+        if let Some(entity) = self.goodbye_sound.take() {
+            nvf_play::audio_out::stop_sound(commands, entity, nvf_play::audio_out::StopReason::Voice);
+        }
+        if let Some(actor) = self.goodbye_jaw.take() {
+            self.active_voices.remove(&actor);
+        }
+    }
+
+    fn prune_deleted_containers(&mut self, world: &fnv_sim::World<'_>) {
+        if self.container_rules.is_empty() {
+            self.rules_presence = None;
+            return;
+        }
+        let serial = world.presence_serial();
+        if self.rules_presence.replace(serial) != Some(serial) {
+            self.container_rules.retain(|&id, _| {
+                let id = FormId(id);
+                world.deleted_base(id).is_none() && world.peek(id).is_none_or(|r| !r.deleted())
+            });
+        }
+    }
+
     fn ensure_allocators(&mut self) {
         if self.next_form_id < CODEMOD_RUNTIME_FORM_BASE {
             self.next_form_id = CODEMOD_RUNTIME_FORM_BASE;
@@ -389,6 +458,7 @@ impl Phase2cState {
     }
 
     fn retire_world_target(&mut self, id: u32) {
+        self.container_rules.remove(&id);
         self.clear_actor_target(id);
         if self.ai_orders.remove(&id).is_some() {
             self.pending_ai_clear.push(id);
@@ -444,6 +514,7 @@ impl Phase2cState {
             .map(|(&id, _)| id)
             .collect();
         for id in retired_forms {
+            self.container_rules.retain(|_, (base, _)| *base != id);
             self.runtime_forms.remove(&id);
             self.removed_forms.insert(id);
             self.dirty_forms.remove(&id);
@@ -566,10 +637,11 @@ impl Phase2cState {
             .is_some_and(|d| d.owner_mod_id == *owner.mod_id)
         {
             self.active_dialogue = None;
+            self.dialogue_input = DialogueInput::Hidden;
         }
         // Retire activator prompts & purge pending/active voices for this mod.
         self.activator_prompts.retain(|_, p| &p.owner != owner);
-        self.pending_voice.retain(|v| v.owner_mod_id != *owner.mod_id);
+        self.pending_voice.retain(|v| v.request.owner_mod_id != *owner.mod_id);
         self.active_voices.retain(|_, v| v.owner_mod_id != *owner.mod_id);
     }
 
@@ -583,6 +655,7 @@ impl Phase2cState {
             .map(|(id, _)| id)
         {
             self.runtime_forms.remove(&form_id);
+            self.container_rules.retain(|_, (base, _)| *base != form_id);
             self.removed_forms.insert(form_id);
             self.dirty_forms.remove(&form_id);
         }
@@ -625,6 +698,7 @@ impl Phase2cState {
                 .is_some_and(|d| d.root_token == Some(raw))
             {
                 self.active_dialogue = None;
+                self.dialogue_input = DialogueInput::Hidden;
             }
         }
         if self.activator_prompts.get(&raw).is_some_and(|p| &p.owner == owner) {
@@ -692,6 +766,10 @@ impl Phase2cBridge {
         st.legacy_refs = legacy.into_iter().collect();
         st.world_instance = Some(world_instance);
         st.spawned_refs.clear();
+        st.defined_npcs.clear();
+        st.container_rules.clear();
+        st.rules_world = None;
+        st.rules_presence = None;
         st.bridge_to_world.clear();
         st.world_to_bridge.clear();
         st.pending_despawn_refs.clear();
@@ -716,6 +794,7 @@ impl Phase2cBridge {
         st.dialogue_roots.clear();
         st.pending_open_dialogue = None;
         st.active_dialogue = None;
+        st.dialogue_input = DialogueInput::Hidden;
         st.activator_prompts.clear();
         st.custom_activate_events.clear();
         st.pending_voice.clear();
@@ -918,6 +997,11 @@ impl Phase2cBridge {
         None
     }
 
+    pub(crate) fn takes_dialogue_exit(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.dialogue_input != DialogueInput::Hidden
+    }
+
     /// Return a clone of the active programmatic dialogue conversation, if any.
     pub fn active_dialogue(&self) -> Option<ActiveCodemodDialogue> {
         self.state
@@ -929,10 +1013,13 @@ impl Phase2cBridge {
 
     /// Set or clear the active programmatic dialogue conversation.
     pub fn set_active_dialogue(&self, dlg: Option<ActiveCodemodDialogue>) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_dialogue = dlg;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.dialogue_input = if dlg.is_some() && st.dialogue_input != DialogueInput::Hidden {
+            DialogueInput::Replaced
+        } else {
+            DialogueInput::Hidden
+        };
+        st.active_dialogue = dlg;
     }
 
     /// Take any pending `open-dialogue(npc, node_id)` request.
@@ -1034,6 +1121,10 @@ impl Phase2cBridge {
     ) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+        // A later line on this actor owns its own subtitle and jaw motion.
+        if st.goodbye_jaw == Some(live_actor) {
+            st.goodbye_jaw = None;
+        }
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
             if let Some(evict) = st
                 .active_voices
@@ -1069,13 +1160,8 @@ impl Phase2cBridge {
 
     /// Drain pending `say-line` voice requests.
     pub fn drain_pending_voice(&self) -> Vec<CodemodVoiceRequest> {
-        std::mem::take(
-            &mut self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending_voice,
-        )
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.pending_voice.drain(..).map(|v| v.request).collect()
     }
 
     /// Ingest optional `dialogue-v04` voice lip-sync cues into the live voice/jaw queue.
@@ -1097,6 +1183,7 @@ impl Phase2cBridge {
                     audio_asset: Some(cue.voice_asset),
                     duration_secs: cue.duration_secs,
                 },
+                false,
             );
         }
     }
@@ -1132,6 +1219,42 @@ impl Phase2cBridge {
         (sets, clears)
     }
 
+    /// Apply the known exclusions now. Keep the request until the next world sync
+    /// gives newly spawned references their live IDs (or retires failed spawns).
+    pub(crate) fn take_vehicle_exclusions(&self, request: &mut Option<Vec<u32>>) -> Option<Vec<u32>> {
+        let refs = request.as_ref()?;
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live: Vec<_> = refs
+            .iter()
+            .filter_map(|&id| match st.spawned_refs.get(&id) {
+                Some(rec) => rec.world_ref_id,
+                None => Some(id),
+            })
+            .collect();
+        if live.len() == refs.len() {
+            *request = None;
+        }
+        Some(live)
+    }
+
+    pub(crate) fn container_view(&self, container: u32, base: u32) -> Option<ContainerView> {
+        if !fnv_codemod::phase2c::is_runtime_form_id(base) {
+            return None;
+        }
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let form = st.runtime_forms.get(&base)?;
+        if form.spec.kind() != RuntimeFormKind::WorldContainer {
+            return None;
+        }
+        let rules = st.container_rules.get(&container)
+            .filter(|(expected, _)| *expected == base)
+            .map(|(_, rules)| Arc::clone(rules));
+        Some(ContainerView {
+            definition: HandleId::new(form.token.get())?,
+            rules,
+        })
+    }
+
     /// Translate a spawn alias to its live `World::place` reference.
     pub fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         self.state
@@ -1156,6 +1279,29 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn container_target(&self, owner: &OwnerScope, id: u32) -> Option<(u32, Option<HandleToken>)> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let alias = st.world_to_bridge.get(&id).copied().unwrap_or(id);
+        if let Some(spawn) = st.spawned_refs.get(&alias) {
+            return (&spawn.owner == owner).then_some((spawn.world_ref_id?, Some(spawn.token)));
+        }
+        // An unknown spawn alias is refused. Any other id is a reference of this world.
+        let alias = (WORLD_REF_ALIAS_BASE..WORLD_REF_ALIAS_END).contains(&id) && !st.legacy_refs.contains(&id);
+        (!alias && !st.pending_despawn_refs.contains(&id)).then_some((id, None))
+    }
+
+    fn container_token(&self, owner: &OwnerScope, base: u32) -> Option<HandleToken> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let form = st.runtime_forms.get(&base)?;
+        (&form.owner == owner && form.spec.kind() == RuntimeFormKind::WorldContainer)
+            .then_some(form.token)
+    }
+
+    fn ruled_containers(&self) -> Vec<u32> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.container_rules.keys().copied().collect()
+    }
+
     fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
         if !(WORLD_REF_ALIAS_BASE..WORLD_REF_ALIAS_END).contains(&raw) {
             return SpawnTarget::Live(raw);
@@ -1300,6 +1446,9 @@ impl Phase2cHost for Phase2cBridge {
                                 spec.clone_from(),
                             ),
                         );
+                        if spec.kind() != RuntimeFormKind::WorldContainer {
+                            st.container_rules.retain(|_, (base, _)| *base != *form_id);
+                        }
                         st.runtime_forms.insert(
                             *form_id,
                             RuntimeFormRecord {
@@ -1508,6 +1657,25 @@ impl Phase2cHost for Phase2cBridge {
                             st.revive_items.push((owner.clone(), *load_ordinal, *item));
                         }
                     }
+                    Phase2cCommand::SetContainerRules {
+                        owner,
+                        container,
+                        base,
+                        rules,
+                    } => {
+                        if !st.runtime_forms.get(base).is_some_and(|form| {
+                            &form.owner == owner
+                                && form.spec.kind() == RuntimeFormKind::WorldContainer
+                        }) {
+                            continue;
+                        }
+                        if let Some(rules) = rules {
+                            st.container_rules
+                                .insert(*container, (*base, Arc::new(container_rules_view(rules))));
+                        } else {
+                            st.container_rules.remove(container);
+                        }
+                    }
                     Phase2cCommand::SetCompanion {
                         owner,
                         actor,
@@ -1655,6 +1823,7 @@ impl Phase2cHost for Phase2cBridge {
                                 audio_asset: audio_asset.clone(),
                                 duration_secs: *duration_secs,
                             },
+                            false,
                         );
                     }
                 },
@@ -1849,6 +2018,7 @@ pub fn compute_pcm_envelope(samples: &[f32], sample_rate: u32, channels: u16) ->
 pub(crate) fn sync_phase2c_world(
     mut commands: Commands,
     time: Res<Time>,
+    location: Option<Res<nvf_play::Location>>,
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<nvf_play::sim::SimState>,
     mut script: ResMut<nvf_play::script::ScriptState>,
@@ -1870,6 +2040,19 @@ pub(crate) fn sync_phase2c_world(
                 st.legacy_refs = sim.world.legacy_spawn_ids().collect();
             }
             _ => {}
+        }
+        // A release, world reset or activation can retire the reply between updates.
+        if st.active_dialogue.as_ref().is_none_or(|d| !d.goodbye_reply) {
+            st.stop_goodbye(&mut commands);
+            st.pending_voice.retain(|v| !v.goodbye);
+        }
+        st.prune_deleted_containers(&sim.world);
+        // The first rule may be committed after this sync, just before travel.
+        if let Some(place) = location.as_deref() {
+            let previous = st.rules_world.replace(place.world);
+            if previous.is_some_and(|old| old != place.world) {
+                st.container_rules.clear();
+            }
         }
         if let Some(rt) = script.rt.as_mut() {
             // Who mods hold down (#7405): those let go first, then those held, each time,
@@ -1936,8 +2119,22 @@ pub(crate) fn sync_phase2c_world(
         }
     }
 
-    for (id, spec_opt, layers) in dirty_forms {
+    let mut first_defined = Vec::new();
+    for (id, mut spec_opt, layers) in dirty_forms {
         let fid = FormId(id);
+        // Filter the local copy once so inventory, traits and fallback appearance
+        // all use the same NPC. Keep the original request for the next sync.
+        if let Some(RuntimeFormSpec::Npc(npc)) = &mut spec_opt {
+            if npc.face_from.is_some() {
+                npc.clone_from = npc.clone_from.filter(|&src| {
+                    let id = FormId(src);
+                    sim.forms.bases.get(&id).is_some_and(|base| {
+                        base.sig == *b"NPC_" && matches!(&base.data, BaseData::Actor(_))
+                    }) && script.rt.as_ref().and_then(|rt| rt.game.data.actors.get(&id))
+                        .is_some_and(|actor| actor.sig == *b"NPC_")
+                });
+            }
+        }
         // Build or clone BaseForm for `FormStore`.
         let mut base = if let Some(ref spec) = spec_opt {
             build_base_form(sim.forms, fid, spec)
@@ -1966,19 +2163,40 @@ pub(crate) fn sync_phase2c_world(
         let edid = base.edid.clone();
         let full_name = base.name.clone();
         sim.forms.upsert_runtime_base(base);
+        // Rules may predate this overlay (restore or a new clone under the same key).
+        if sig != *b"CONT"
+            && spec_opt.as_ref().is_some_and(|s| s.kind() == RuntimeFormKind::WorldContainer)
+        {
+            let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.container_rules.retain(|_, (base, _)| *base != id);
+        }
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
         if let Some(ref rt) = script.rt {
+            let mut face_donor = None;
             let actor_def = spec_opt.as_ref().and_then(|s| match s {
                 RuntimeFormSpec::Npc(npc) => {
-                    let mut def = npc
-                        .clone_from
-                        .and_then(|src| rt.game.data.actors.get(&FormId(src)).cloned())
-                        .unwrap_or_default();
+                    let template = npc.clone_from.and_then(|src| rt.game.data.actors.get(&FormId(src)));
+                    let mut def = template.cloned().unwrap_or_default();
                     def.sig = *b"NPC_";
                     def.female = npc.female;
                     if let Some(race) = npc.race {
                         def.race = Some(FormId(race));
+                    }
+                    // Only a loaded NPC base can supply the resident's complete rig.
+                    let donor = npc.face_from.and_then(|id| {
+                        let actor = rt.game.data.actors.get(&FormId(id))?;
+                        (actor.sig == *b"NPC_").then_some((id, actor))
+                    });
+                    if let Some((id, actor)) = donor {
+                        face_donor = Some(id);
+                        def.race = actor.race;
+                        def.female = actor.female;
+                    } else if template.is_some() {
+                        face_donor = npc.clone_from;
+                    }
+                    if npc.face_from.is_some() {
+                        def.template_factions = false;
                     }
                     def.factions = npc
                         .factions
@@ -2003,8 +2221,13 @@ pub(crate) fn sync_phase2c_world(
                 .data
                 .upsert_runtime_form_meta(fid, sig, edid, full_name, actor_def);
             if let Some(RuntimeFormSpec::Npc(npc)) = &spec_opt {
-                if let Some(src) = npc.clone_from {
+                if npc.face_from.is_some() {
+                    rt.game.data.set_runtime_face_donor(fid, face_donor);
+                } else if let Some(src) = npc.clone_from {
                     rt.game.data.set_runtime_template_base(fid, src);
+                }
+                if bridge.state.lock().unwrap_or_else(PoisonError::into_inner).defined_npcs.insert(id) {
+                    first_defined.push(fid);
                 }
             }
         }
@@ -2055,6 +2278,9 @@ pub(crate) fn sync_phase2c_world(
     //    nonpersistent aggression/confidence layered overrides, and encounter spawner ticking.
     if let Some(rt) = script.rt.as_mut() {
         nvf_play::script::with_world(rt, &mut sim, |rt| {
+            for base in first_defined {
+                rt.game.restore_codemod_faces(base);
+            }
             let player_cell = rt.game.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
             for (ref_id, spec) in spawns {
                 let cell = spec.cell.map(FormId).or(player_cell);
@@ -2258,7 +2484,8 @@ pub(crate) fn sync_phase2c_world(
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
     // Share live decodes within this drain without pinning replaced voices or stale files.
     let mut lips = BTreeMap::new();
-    for req in voices {
+    for QueuedVoice { request: req, goodbye } in voices {
+        let mut sound = None;
         let mut lip = None;
         let mut envelope = Vec::new();
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
@@ -2288,14 +2515,15 @@ pub(crate) fn sync_phase2c_world(
                     envelope = pcm.pcm_envelope_30hz();
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
-                        commands.spawn((
+                        let entity = commands.spawn((
                             bevy::audio::AudioPlayer(handle),
                             bevy::audio::PlaybackSettings {
                                 mode: bevy::audio::PlaybackMode::Despawn,
                                 ..default()
                             },
                             nvf_play::audio_out::SoundCategory::Voice,
-                        ));
+                        )).id();
+                        sound = Some(entity);
                     }
                 }
             }
@@ -2308,6 +2536,12 @@ pub(crate) fn sync_phase2c_world(
             envelope,
             lip,
         );
+        if goodbye {
+            let actor = bridge.resolve_world_ref(req.actor);
+            let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.goodbye_sound = sound;
+            st.goodbye_jaw = Some(actor);
+        }
     }
 }
 
@@ -2592,7 +2826,10 @@ fn npc_entries(npc: &fnv_codemod::phase2c::NpcDef) -> impl Iterator<Item = Entry
 #[allow(clippy::too_many_arguments)]
 fn codemod_dialogue_input(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut input: ParamSet<(nvf_play::pad::ActionButtons<KeyCode>, ResMut<ButtonInput<KeyCode>>)>,
+    mut commands: Commands,
+    menu_key: Option<ResMut<nvf_play::flashlight::MenuKeyHold>>,
+    wheel: Option<Res<nvf_play::weapon_wheel::WeaponWheel>>,
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<nvf_play::sim::SimState>,
     mut script: ResMut<nvf_play::script::ScriptState>,
@@ -2618,6 +2855,8 @@ fn codemod_dialogue_input(
                         .map(|c| evaluate_dialogue_choice(c, &mut rt.game))
                         .collect::<Vec<_>>()
                 });
+                // World sync may already have started the previous reply this frame.
+                bridge.state.lock().unwrap_or_else(PoisonError::into_inner).stop_goodbye(&mut commands);
                 bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
                     owner_mod_id,
                     root_token: Some(root.token.get()),
@@ -2629,20 +2868,53 @@ fn codemod_dialogue_input(
                     choices: evaluated,
                     selected: 0,
                     close_after_line: false,
+                    goodbye_reply: false,
                 }));
             }
         }
     }
 
-    let Some(mut active) = bridge.active_dialogue() else {
+    let (active, screen) = {
+        let st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // The wheel owns even the frame it closes. Only the line clock keeps running.
+        let screen = if wheel.is_some_and(|w| w.holds_input()) {
+            DialogueInput::Hidden
+        } else {
+            st.dialogue_input
+        };
+        (st.active_dialogue.clone(), screen)
+    };
+    let Some(mut active) = active else {
         return;
     };
 
+    let keys = input.p0();
+    let escape = keys.just_pressed(KeyCode::Escape);
+    let tab = keys.just_pressed(KeyCode::Tab);
+    let exiting = screen != DialogueInput::Hidden && (escape || tab);
+    if exiting {
+        let mut raw = input.p1();
+        if escape {
+            raw.clear_just_pressed(KeyCode::Escape);
+        }
+        if tab {
+            raw.clear_just_pressed(KeyCode::Tab);
+            if let Some(mut hold) = menu_key {
+                hold.consume();
+            }
+        }
+    }
     // 2. Advance spoken line timer if a voiced response line is playing.
     if active.line_remaining > 0.0 {
         active.line_remaining = (active.line_remaining - dt).max(0.0);
+        if exiting && screen == DialogueInput::Offered {
+            active.line_remaining = 0.0;
+        }
         if active.line_remaining <= 0.0 {
             if active.close_after_line {
+                if active.goodbye_reply {
+                    bridge.state.lock().unwrap_or_else(PoisonError::into_inner).stop_goodbye(&mut commands);
+                }
                 bridge.set_active_dialogue(None);
                 menu.view = None;
                 return;
@@ -2653,43 +2925,44 @@ fn codemod_dialogue_input(
         return;
     }
 
-    // 3. Handle Escape / Tab to close, Up/Down to navigate, Enter/Space or click to pick.
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) {
-        bridge.set_active_dialogue(None);
-        menu.view = None;
+    // Activation, Talk or open-dialogue can replace the rows after input arrived.
+    if screen != DialogueInput::Offered {
         return;
     }
+    let keys = input.p0();
+    // A shortcut picks the first offered goodbye, even if another row is highlighted.
     let count = active.choices.len();
-    if count > 0 {
+    let mut picked = None;
+    if exiting {
+        let Some(idx) = active.choices.iter().position(|c| c.goodbye) else {
+            bridge.set_active_dialogue(None);
+            menu.view = None;
+            return;
+        };
+        picked = Some(idx);
+    } else if count > 0 {
         if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
             active.selected = active.selected.saturating_sub(1);
         }
         if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) {
             active.selected = (active.selected + 1).min(count - 1);
         }
-    }
-    let mut picked: Option<usize> = None;
-    for (ptr, btn) in &clicks {
-        if *ptr == nvf_play::ui_pointer::PointerState::Pressed && btn.0 < count {
-            picked = Some(btn.0);
+        for (ptr, btn) in &clicks {
+            if *ptr == nvf_play::ui_pointer::PointerState::Pressed && btn.0 < count {
+                picked = Some(btn.0);
+            }
         }
-    }
-    if picked.is_none()
-        && count > 0
-        && (keys.just_pressed(KeyCode::Enter)
-            || keys.just_pressed(KeyCode::NumpadEnter)
-            || keys.just_pressed(KeyCode::Space))
-    {
-        picked = Some(active.selected);
+        if picked.is_none()
+            && (keys.just_pressed(KeyCode::Enter)
+                || keys.just_pressed(KeyCode::NumpadEnter)
+                || keys.just_pressed(KeyCode::Space))
+        {
+            picked = Some(active.selected);
+        }
     }
 
     if let Some(idx) = picked {
-        let choice = active.choices[idx].clone();
-        if choice.goodbye {
-            bridge.set_active_dialogue(None);
-            menu.view = None;
-            return;
-        }
+        let choice = &active.choices[idx];
         let event = fnv_codemod::phase2c::DialogueChoiceEvent {
             npc: active.npc,
             node_id: active.node_id.clone(),
@@ -2697,10 +2970,16 @@ fn codemod_dialogue_input(
             check_passed: choice.check_passed,
         };
         let resp: Option<DialogueResponse> = script.rt.as_mut().and_then(|rt| {
-            crate::codemods::run_dialogue_choice(rt, &mut sim, &active.owner_mod_id, &event)
+            crate::codemods::run_dialogue_choice(rt, &mut sim, &active.owner_mod_id, &event, choice.goodbye)
         });
         if let Some(resp) = resp {
-            if !resp.text.is_empty() && resp.duration_secs > 0.0 {
+            // A handler can release its own root when the host commits the callback.
+            if bridge.state.lock().unwrap_or_else(PoisonError::into_inner).active_dialogue.is_none() {
+                menu.view = None;
+                return;
+            }
+            let has_line = !resp.text.is_empty() && resp.duration_secs > 0.0;
+            if has_line {
                 let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
                 push_pending_voice_bounded(
                     &mut st.pending_voice,
@@ -2708,10 +2987,26 @@ fn codemod_dialogue_input(
                         owner_mod_id: active.owner_mod_id.clone(),
                         actor: active.npc,
                         text: resp.text.clone(),
-                        audio_asset: resp.audio_asset.clone(),
+                        audio_asset: resp.audio_asset,
                         duration_secs: resp.duration_secs,
                     },
+                    choice.goodbye,
                 );
+            }
+            if choice.goodbye {
+                if has_line {
+                    active.line_text = Some(resp.text);
+                    active.line_remaining = resp.duration_secs;
+                    active.choices.clear();
+                    active.selected = 0;
+                    active.close_after_line = true;
+                    active.goodbye_reply = true;
+                    bridge.set_active_dialogue(Some(active));
+                } else {
+                    bridge.set_active_dialogue(None);
+                    menu.view = None;
+                }
+                return;
             }
             if resp.close && resp.duration_secs <= 0.0 {
                 bridge.set_active_dialogue(None);
@@ -2751,13 +3046,34 @@ fn codemod_dialogue_input(
 fn codemod_dialogue_draw(
     bridge: Res<Phase2cBridge>,
     mut menu: ResMut<nvf_play::dialogue_menu::DialogueMenu>,
+    listen: Option<Res<nvf_play::coop_listen::Listen>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    touch: Option<Res<nvf_play::dialogue_touch::TouchDialogue>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
 ) {
-    // Never clobber an active vanilla conversation (`nvf_play::dialogue::draw` runs immediately before us).
-    if menu.view.is_some() {
-        return;
-    }
-    let Some(active) = bridge.active_dialogue() else {
-        return;
+    let active = {
+        let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.dialogue_input = DialogueInput::Hidden;
+        // Vanilla and listening share this menu, including the wait for a remote list.
+        if menu.view.is_some() || listen.is_some_and(|l| l.listening()) {
+            return;
+        }
+        let Some(active) = st.active_dialogue.clone() else {
+            return;
+        };
+        // Touch presenters require Dialogue. In Playing the native menu draws our rows.
+        if touch.is_some_and(|t| t.enabled) {
+            if state.is_none_or(|s| *s.get() != nvf_play::PlayState::Playing) {
+                return;
+            }
+            menu.native_in_play = true;
+        }
+        if (active.line_remaining <= 0.0 || active.goodbye_reply)
+            && !creator.is_some_and(|c| c.is_open())
+        {
+            st.dialogue_input = DialogueInput::Offered;
+        }
+        active
     };
     let speaking = active.line_remaining > 0.0;
     let choices = if speaking {
@@ -2825,6 +3141,7 @@ impl Plugin for Phase2cPlugin {
                 codemod_dialogue_draw
                     .in_set(nvf_play::PlaySet::Ui)
                     .after(nvf_play::dialogue::draw)
+                    .after(nvf_play::coop_listen::show)
                     .before(nvf_play::dialogue_menu::DrawMenu)
                     .run_if(crate::codemods::host_active_or_standalone),
             );
@@ -2872,6 +3189,16 @@ mod tests {
         assert_eq!(changed, [SYNC_NPC_REF]);
     }
 
+    impl Phase2cBridge {
+        // Mirror the mapping published by sync_phase2c_world after placement.
+        fn link_spawn_for_test(&self, alias: u32, live: u32) {
+            let mut st = self.state.lock().unwrap();
+            st.spawned_refs.get_mut(&alias).unwrap().world_ref_id = Some(live);
+            st.bridge_to_world.insert(alias, live);
+            st.world_to_bridge.insert(live, alias);
+        }
+    }
+
     #[test]
     fn bidirectional_ref_translation_for_activator_dialogue_voice_ai_and_retire() {
         let bridge = Phase2cBridge::default();
@@ -2916,14 +3243,19 @@ mod tests {
         ]);
         // This voice starts before its actor is placed.
         bridge.push_active_voice("mod-a".into(), bridge_actor, "Early".into(), 2.0, vec![0.25]);
-        {
-            let mut st = bridge.state.lock().unwrap();
-            st.spawned_refs.get_mut(&bridge_actor).unwrap().world_ref_id = Some(live_actor);
-            st.spawned_refs.get_mut(&bridge_target).unwrap().world_ref_id = Some(live_target);
-            st.bridge_to_world.insert(bridge_actor, live_actor);
-            st.world_to_bridge.insert(live_actor, bridge_actor);
-            st.bridge_to_world.insert(bridge_target, live_target);
-            st.world_to_bridge.insert(live_target, bridge_target);
+        assert!(bridge.container_target(&owner, bridge_target).is_none());
+        bridge.link_spawn_for_test(bridge_actor, live_actor);
+        bridge.link_spawn_for_test(bridge_target, live_target);
+
+        for id in [bridge_target, live_target] {
+            assert_eq!(Phase2cHost::resolve_world_ref(&bridge, id), live_target);
+            assert_eq!(
+                bridge.container_target(&owner, id),
+                Some((live_target, Some(tok_tgt)))
+            );
+            assert!(bridge
+                .container_target(&test_owner("mod-a", 2), id)
+                .is_none());
         }
 
         // Register activator prompt, dialogue root, companion, and Follow(bridge_actor -> bridge_target).
@@ -3002,11 +3334,423 @@ mod tests {
         let (_, clears) = bridge.drain_ai_updates();
         assert_eq!(clears, vec![live_actor]);
         assert!(bridge.jaw_open(live_actor).is_none());
+        assert!(bridge.container_target(&owner, bridge_target).is_none());
+        assert!(bridge.container_target(&owner, live_target).is_none());
         assert!(bridge.active_mouths().is_empty());
         let st = bridge.state.lock().unwrap();
         assert!(!st.dirty_companions.contains(&live_actor));
         assert!(st.pending_despawn_refs.contains(&live_actor));
         assert!(!st.companion_owners.contains_key(&live_actor));
+    }
+
+    #[test]
+    fn deleting_a_container_releases_its_rule_slot() {
+        let id = FormId(0x123);
+        let mut sim = nvf_play::sim::SimState::over_placed([nvf_play::sim::placed_ref(id.0)]);
+        let mut state = Phase2cState::default();
+        state
+            .container_rules
+            .insert(id.0, (1, Arc::new(ContainerRulesView::default())));
+        state.prune_deleted_containers(&sim.world);
+        assert_eq!(state.container_rules.len(), 1);
+        sim.world.set_deleted(id, true).unwrap();
+        state.prune_deleted_containers(&sim.world);
+        assert!(state.container_rules.is_empty());
+    }
+
+    fn define_rack(
+        bridge: &Phase2cBridge,
+        owner: &OwnerScope,
+        token: HandleToken,
+        clone_from: Option<u32>,
+    ) -> u32 {
+        use fnv_codemod::phase2c::{WorldObjectDef, WorldObjectKind};
+
+        let base = bridge
+            .allocate_runtime_form(&owner.mod_id, "rack", RuntimeFormKind::WorldContainer)
+            .unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: owner.clone(),
+            token,
+            form_id: base,
+            spec: RuntimeFormSpec::WorldObject(WorldObjectDef {
+                key: "rack".into(),
+                clone_from,
+                kind: WorldObjectKind::Container,
+                name: "Rack".into(),
+                model: None,
+                light_radius: None,
+                light_color: None,
+            }),
+        })]);
+        base
+    }
+
+    mod container_menus {
+        use super::*;
+        use fnv_codemod::owned_handles::{HandleKind, OwnedResource};
+        use nvf_play::codemod_hooks::CodemodDialogueHooks;
+        use nvf_play::menu::model::{Command, MenuModel, Side};
+
+        const AMMO: u32 = 0x176;
+
+        // A cloned box and a stack large enough to open the quantity prompt.
+        fn runtime_box() -> (fnv_sim::World<'static>, Phase2cBridge, u32, OwnerScope, HandleToken) {
+            use bevy::ecs::system::RunSystemOnce;
+            use nvf_play::script::ScriptState;
+            use nvf_play::script_draw::tests::{play_over, record, sub, top};
+            use nvf_play::sim::SimState;
+
+            const BOX: u32 = 0x120;
+            let ammo = record(b"AMMO", 0, AMMO, &[
+                sub(b"EDID", b"TestBullets\0".to_vec()),
+                sub(b"FULL", b"Ammo\0".to_vec()),
+                sub(b"DATA", [1f32.to_le_bytes().as_slice(), &[0; 4], &2i32.to_le_bytes(), &[10]].concat()),
+                sub(b"DAT2", [1u32.to_le_bytes(), 0u32.to_le_bytes(), 0.1f32.to_le_bytes()].concat()),
+            ]);
+            let player = record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[
+                sub(b"EDID", b"Player\0".to_vec()),
+                sub(b"CNTO", [AMMO.to_le_bytes(), 10i32.to_le_bytes()].concat()),
+            ]);
+            let container = record(b"CONT", 0, BOX, &[
+                sub(b"EDID", b"TestBox\0".to_vec()),
+                sub(b"DATA", vec![0; 5]),
+            ]);
+            let play = play_over(&[top(b"AMMO", &ammo), top(b"CONT", &container), top(b"NPC_", &player)]);
+            let bridge = Phase2cBridge::default();
+            let owner = test_owner("rack", 1);
+            let token = HandleToken::new(1).unwrap();
+            let base = define_rack(&bridge, &owner, token, Some(BOX));
+            let mut world = World::new();
+            world.init_resource::<Time>();
+            world.insert_resource(bridge.clone());
+            world.insert_resource(ScriptState::over_plugins(play.lo.plugins));
+            world.insert_resource(SimState::new_with_mod_roots(play.lo, play.schema, play.index, &[]));
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let sim = world.remove_resource::<SimState>().unwrap();
+            (sim.world, bridge, base, owner, token)
+        }
+
+        fn select_ammo(m: &mut MenuModel) {
+            m.focus = Side::Player;
+            m.selected[Side::Player as usize] = m.list(Side::Player).rows.iter()
+                .position(|r| r.name == "Ammo").unwrap();
+        }
+
+        #[test]
+        fn replacement_rules_reach_an_open_quantity_prompt() {
+            use fnv_codemod::phase2c::ContainerItemRule;
+
+            let (mut w, bridge, base, owner, _) = runtime_box();
+            let hooks = CodemodDialogueHooks(Arc::new(bridge.clone()));
+            let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+            let mut m = MenuModel::open_container(&mut w, c).unwrap();
+            assert!(m.test_refresh_container_rules(&w, None));
+            let limit = |most| {
+                let rules = ContainerRules {
+                    only: Some(vec![ContainerItemRule {
+                        item: AMMO,
+                        most: Some(most),
+                        text: Some("Full.".into()),
+                    }]),
+                    ..Default::default()
+                };
+                bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                    owner: owner.clone(),
+                    container: c.0,
+                    base,
+                    rules: Some(rules),
+                })]);
+            };
+            limit(4);
+            assert!(m.test_refresh_container_rules(&w, Some(&hooks)));
+            select_ammo(&mut m);
+            m.apply(&mut w, Command::One);
+            assert_eq!(m.quantity.map(|q| q.amount), Some(4));
+            limit(2);
+            assert!(m.test_refresh_container_rules(&w, Some(&hooks)));
+            let result = m.apply(&mut w, Command::AmountOk);
+            assert!(result.refused && !result.changed);
+            assert_eq!(m.status.as_deref(), Some("Full."));
+            assert_eq!(w.item_count(c, FormId(AMMO)).unwrap(), 0);
+        }
+
+        #[test]
+        fn pending_deposit_allows_a_clear_but_requires_a_live_definition() {
+            let (mut w, bridge, base, owner, token) = runtime_box();
+            let hooks = CodemodDialogueHooks(Arc::new(bridge.clone()));
+            let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+            let mut m = MenuModel::open_container(&mut w, c).unwrap();
+            let set = |rules| {
+                bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                    owner: owner.clone(),
+                    container: c.0,
+                    base,
+                    rules,
+                })]);
+            };
+            let refresh = |m: &mut MenuModel, w: &fnv_sim::World<'_>| {
+                m.test_refresh_container_rules(w, Some(&hooks))
+            };
+            set(Some(ContainerRules::default()));
+            assert!(refresh(&mut m, &w) && m.test_has_container_rules());
+            select_ammo(&mut m);
+            m.apply(&mut w, Command::One);
+            assert!(m.quantity.is_some());
+            set(None);
+            assert!(refresh(&mut m, &w) && !m.test_has_container_rules());
+            let mut cleared = m.clone();
+            assert!(!cleared.test_refresh_container_rules(&w, None));
+            set(Some(ContainerRules::default()));
+            assert!(refresh(&mut m, &w) && m.test_has_container_rules());
+            bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+                owner,
+                released: vec![(token, OwnedResource::new(HandleKind::RuntimeForm, u64::from(base)))],
+            })]);
+            assert!(!w.peek(c).unwrap().deleted());
+            assert!(bridge.container_view(c.0, base).is_none());
+            assert!(bridge.ruled_containers().is_empty());
+            assert!(!refresh(&mut m, &w));
+            assert!(cleared.quantity.is_some());
+            assert!(!refresh(&mut cleared, &w));
+        }
+
+        #[test]
+        fn quantity_confirmation_allows_a_clear_only_on_the_same_container_definition() {
+            use nvf_play::menu::{test_input_app, ActiveMenu, MenuInput};
+            use nvf_play::sim::SimState;
+            use nvf_play::PlayState;
+
+            #[derive(Debug)]
+            enum Change {
+                ReuseId,
+                NonContainerClone,
+                Clear,
+            }
+            for change in [Change::ReuseId, Change::NonContainerClone, Change::Clear] {
+                let (mut w, bridge, base, owner, token) = runtime_box();
+                let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+                let mut m = MenuModel::open_container(&mut w, c).unwrap();
+                select_ammo(&mut m);
+                let mut app = test_input_app(w, m);
+                app.insert_resource(CodemodDialogueHooks(Arc::new(bridge.clone())));
+                let set = |rules| {
+                    bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                        owner: owner.clone(),
+                        container: c.0,
+                        base,
+                        rules,
+                    })]);
+                };
+                set(Some(ContainerRules::default()));
+                app.world_mut().write_message(MenuInput(Command::One));
+                app.update();
+                let menu = app.world().resource::<ActiveMenu>().0.as_ref().unwrap();
+                assert!(menu.test_has_container_rules());
+                assert_eq!(menu.quantity.unwrap().amount, 10);
+
+                match change {
+                    Change::ReuseId => {
+                        let resource = OwnedResource::new(HandleKind::RuntimeForm, u64::from(base));
+                        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+                            owner: owner.clone(),
+                            released: vec![(token, resource)],
+                        })]);
+                        let new_token = HandleToken::new(2).unwrap();
+                        assert_eq!(define_rack(&bridge, &owner, new_token, None), base);
+                    }
+                    Change::NonContainerClone => {
+                        // Model sync's overlay and rule removal with the same token
+                        // so a token mismatch cannot mask a missing signature check.
+                        let forms = app.world().resource::<SimState>().forms;
+                        let mut clone = forms.bases[&FormId::PLAYER_BASE].clone();
+                        clone.id = FormId(base);
+                        forms.upsert_runtime_base(clone);
+                        set(None);
+                    }
+                    Change::Clear => set(None),
+                }
+                assert!(bridge.container_view(c.0, base).unwrap().rules.is_none());
+                app.world_mut().write_message(MenuInput(Command::AmountOk));
+                app.update();
+                app.update(); // Apply the requested state transition on close.
+                let state = app.world().resource::<State<PlayState>>();
+                let w = &app.world().resource::<SimState>().world;
+                let count = |id| w.inspect_inventory(id).unwrap().count(FormId(AMMO));
+                let counts = (count(FormId::PLAYER_REF), count(c));
+                if matches!(change, Change::Clear) {
+                    assert_eq!(counts, (0, 10));
+                    assert_eq!(*state.get(), PlayState::Menu);
+                } else {
+                    assert_eq!(counts, (10, 0), "{change:?}");
+                    assert_eq!(*state.get(), PlayState::Playing, "{change:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn retired_spawn_cannot_receive_a_pending_transfer() {
+            let (mut w, bridge, base, owner, _) = runtime_box();
+            let hooks = CodemodDialogueHooks(Arc::new(bridge.clone()));
+            let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+            w.mark_transient_reference(c).unwrap();
+            // An unruled transient (e.g. an encounter) need not have a spawn alias.
+            let mut unruled = MenuModel::open_container(&mut w, c).unwrap();
+            assert!(unruled.test_refresh_container_rules(&w, Some(&hooks)));
+            let alias = bridge.allocate_world_ref(base).unwrap();
+            let token = HandleToken::new(2).unwrap();
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                owner: owner.clone(),
+                token,
+                ref_id: alias,
+                spec: SpawnRefSpec {
+                    base,
+                    cell: None,
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                },
+            })]);
+            bridge.link_spawn_for_test(alias, c.0);
+            let set = |rules| {
+                bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                    owner: owner.clone(),
+                    container: c.0,
+                    base,
+                    rules,
+                })]);
+            };
+            let refresh = |m: &mut MenuModel, w: &fnv_sim::World<'_>| {
+                m.test_refresh_container_rules(w, Some(&hooks))
+            };
+            let mut m = MenuModel::open_container(&mut w, c).unwrap();
+            set(Some(ContainerRules::default()));
+            assert!(refresh(&mut m, &w) && m.test_has_container_rules());
+            let mut ruled = m.clone();
+            select_ammo(&mut ruled);
+            ruled.apply(&mut w, Command::One);
+            assert!(ruled.quantity.is_some());
+            set(None);
+            assert!(refresh(&mut m, &w) && !m.test_has_container_rules());
+            select_ammo(&mut m);
+            m.apply(&mut w, Command::One);
+            assert!(m.quantity.is_some());
+            bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+                owner,
+                released: vec![(token, OwnedResource::new(HandleKind::WorldReference, u64::from(alias)))],
+            })]);
+            assert!(bridge.container_view(c.0, base).is_some());
+            assert!(w.peek(c).unwrap().enabled());
+            assert!(!refresh(&mut m, &w));
+            w.set_enabled(c, false).unwrap();
+            assert!(!refresh(&mut ruled, &w));
+            assert!(ruled.test_has_container_rules());
+        }
+    }
+
+    fn world_with_first_rule(dir: &std::path::Path) -> (World, Phase2cBridge, OwnerScope) {
+        use bevy::ecs::system::RunSystemOnce;
+        let bridge = Phase2cBridge::default();
+        let owner = test_owner("racks", 1);
+        let base = define_rack(&bridge, &owner, HandleToken::new(1).unwrap(), None);
+        let mut world = build_actor_play_world(dir, &bridge);
+        world.insert_resource(nvf_play::Location { world: 1, interior: None });
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let container = world
+            .resource_mut::<nvf_play::sim::SimState>()
+            .world
+            .place(FormId(base), None, [0.0; 3], [0.0; 3], 1)
+            .unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+            owner: owner.clone(),
+            container: container.0,
+            base,
+            rules: Some(ContainerRules::default()),
+        })]);
+        assert!(bridge.container_view(container.0, base).unwrap().rules.is_some());
+        (world, bridge, owner)
+    }
+
+    #[test]
+    fn first_rule_between_sync_and_travel_expires_on_arrival() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut world, bridge, _) = world_with_first_rule(dir.path());
+        world.resource_mut::<nvf_play::Location>().world = 2;
+        world.run_system_once(sync_phase2c_world).unwrap();
+        assert!(bridge.ruled_containers().is_empty());
+    }
+
+    #[test]
+    fn replacing_a_container_with_an_actor_clone_releases_its_rule_slot() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut world, bridge, owner) = world_with_first_rule(dir.path());
+        world.run_system_once(sync_phase2c_world).unwrap();
+        assert_eq!(bridge.ruled_containers().len(), 1);
+        let base = define_rack(
+            &bridge,
+            &owner,
+            HandleToken::new(2).unwrap(),
+            Some(SYNC_NPC_BASE),
+        );
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let sim = world.resource::<nvf_play::sim::SimState>();
+        assert_eq!(sim.forms.sig(FormId(base)), Some(*b"NPC_"));
+        assert!(bridge.ruled_containers().is_empty());
+    }
+
+    #[test]
+    fn container_rules_follow_the_reference_and_the_defining_owner() {
+        const PLACED: u32 = 0xFF00_0123;
+        let bridge = Phase2cBridge::default();
+        let owner = test_owner("racks", 1);
+        let other = test_owner("other", 1);
+        let token = HandleToken::new(42).unwrap();
+        let base = define_rack(&bridge, &owner, token, None);
+        let set = |who: &OwnerScope, text: Option<&str>| {
+            let rules = text.map(|s| ContainerRules {
+                only: Some(Vec::new()),
+                text: Some(s.into()),
+                ..Default::default()
+            });
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                owner: who.clone(),
+                container: PLACED,
+                base,
+                rules,
+            })]);
+            bridge
+                .container_view(PLACED, base)
+                .and_then(|view| view.rules)
+                .and_then(|r| r.text.clone())
+        };
+        assert!(bridge.container_token(&other, base).is_none());
+        assert_eq!(bridge.container_token(&owner, base), Some(token));
+        assert!(bridge
+            .container_target(&owner, WORLD_REF_ALIAS_BASE)
+            .is_none());
+        assert_eq!(set(&other, Some("No.")), None);
+        assert_eq!(
+            set(&owner, Some("Tools only.")).as_deref(),
+            Some("Tools only.")
+        );
+        assert_eq!(set(&owner, Some("Full.")).as_deref(), Some("Full."));
+        assert_eq!(set(&other, None).as_deref(), Some("Full."));
+        assert!(bridge.container_view(PLACED + 1, base).unwrap().rules.is_none());
+        assert!(bridge.container_view(PLACED, base + 1).is_none());
+        assert_eq!(set(&owner, None), None);
+        set(&owner, Some("Full."));
+        bridge.reset_for_new_session(2, []);
+        assert!(bridge.ruled_containers().is_empty());
+        set(&owner, Some("Full."));
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+            owner,
+            reason: RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        assert!(bridge.ruled_containers().is_empty());
     }
 
     #[test]
@@ -3062,6 +3806,7 @@ mod tests {
             choices: Vec::new(),
             selected: 0,
             close_after_line: false,
+            goodbye_reply: false,
         }));
 
         let dlg_res = fnv_codemod::owned_handles::OwnedResource::new(
@@ -3470,6 +4215,15 @@ mod tests {
 
     const SYNC_NPC_BASE: u32 = 0x200;
     const SYNC_BOONE_BASE: u32 = 0x201;
+    const SYNC_ITEM: u32 = 0x20c;
+    const SYNC_CREATURE: u32 = 0x203;
+    const SYNC_FACE: u32 = 0x204;
+    const SYNC_INHERITED: u32 = 0x205;
+    const SYNC_RACE: u32 = 0x206;
+    const SYNC_CLASS: u32 = 0x208;
+    const SYNC_VOICE: u32 = 0x209;
+    const SYNC_FORM_ONLY: u32 = 0x20a;
+    const SYNC_ACTOR_ONLY: u32 = 0x20b;
     const SYNC_CELL: u32 = 0x300;
     const SYNC_NPC_REF: u32 = 0x400;
     const SYNC_BOONE_REF: u32 = 0x401;
@@ -3497,6 +4251,11 @@ mod tests {
             d.extend(0i32.to_le_bytes());
             sub(b"AIDT", d)
         };
+        let mut female = vec![0; 24];
+        female[0] = 1;
+        let mut inherited = vec![0; 24];
+        inherited[22] = 0x05; // Use Traits and Factions (fnv-game/tests/factions.rs).
+
         let carried = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
         let armor = |id, mask: u32| {
             record(
@@ -3527,8 +4286,19 @@ mod tests {
                 b"NPC_",
                 0,
                 SYNC_BOONE_BASE,
-                &[sub(b"EDID", z("SyncBooneBase")), aidt(1, 3)],
+                &[
+                    sub(b"EDID", z("SyncBooneBase")), aidt(1, 3),
+                    sub(b"CNAM", SYNC_CLASS.to_le_bytes().to_vec()),
+                    sub(b"VTCK", SYNC_VOICE.to_le_bytes().to_vec()),
+                ],
             ),
+            record(b"NPC_", 0, SYNC_FORM_ONLY, &[aidt(1, 3)]),
+            record(b"NPC_", 0, SYNC_FACE, &[
+                sub(b"ACBS", female), sub(b"RNAM", SYNC_RACE.to_le_bytes().to_vec()),
+            ]),
+            record(b"NPC_", 0, SYNC_INHERITED, &[
+                sub(b"ACBS", inherited), sub(b"TPLT", SYNC_FACE.to_le_bytes().to_vec()),
+            ]),
         ]
         .concat();
         let cell = record(
@@ -3561,6 +4331,9 @@ mod tests {
         let groups = vec![
             top(b"ARMO", &[armor(0x500, 4), armor(0x501, 1)].concat()),
             top(b"NPC_", &npcs),
+            top(b"RACE", &record(b"RACE", 0, SYNC_RACE, &[sub(b"EDID", z("SyncRace"))])),
+            top(b"MISC", &record(b"MISC", 0, SYNC_ITEM, &[sub(b"EDID", z("SyncItem"))])),
+            top(b"CREA", &record(b"CREA", 0, SYNC_CREATURE, &[aidt(1, 4)])),
             top(
                 b"CELL",
                 &cell_group(
@@ -3576,7 +4349,11 @@ mod tests {
         world.init_resource::<Time>();
         world.insert_resource(bridge.clone());
         let index = fnv_world::WorldIndex::build(play.lo, play.schema);
-        world.insert_resource(ScriptState::over_plugins(play.lo.plugins));
+        world.insert_resource(ScriptState::over_plugins_with(play.lo.plugins, |data| {
+            // Move just the actor definition to simulate disagreement in both directions.
+            let actor = data.actors.remove(&FormId(SYNC_FORM_ONLY)).unwrap();
+            data.actors.insert(FormId(SYNC_ACTOR_ONLY), actor);
+        }));
         world.insert_resource(SimState::new(play.lo, play.schema, &index));
         world.insert_resource(play);
         world.insert_resource(nvf_play::save::SaveConfig::with_dir(Some(dir.to_owned())));
@@ -3586,6 +4363,393 @@ mod tests {
         world.init_resource::<Messages<nvf_play::save::SaveDone>>();
         world.init_resource::<Messages<AppExit>>();
         world
+    }
+
+    fn dialogue_world(dir: &std::path::Path, api: &str) -> (World, Phase2cBridge, std::path::PathBuf) {
+        let home = fnv_install::EngineHome::new(dir);
+        let package = home.root.join("codemods").join("exit-test");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("codemod.toml"),
+            format!(r#"id = "exit-test"
+name = "Exit test"
+version = "0.2.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Test dialogue exits."
+permissions = ["dialogue.write"]
+function-prefix = "ExitTest_"
+"#),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("main.luau"),
+            r#"
+local calls = 0
+local root = assert(dialogue_audio.register_dialogue_root({ actor_ref = 0x400 }, "once", "Hello", {
+    { id = "ask", text = "Ask" },
+    { id = "release", text = "Leave", goodbye = true },
+    { id = "other", text = "Later", goodbye = true },
+}))
+assert(dialogue_audio.open_dialogue(0x400, "once"))
+function on_dialogue_choice(ev)
+    if ev.choice_id == "ask" then return { text = "calls" .. calls, duration_secs = 0.4 } end
+    calls += 1
+    if ev.choice_id == "release" then
+        assert(mod_scope.release_handle(root))
+        return { text = "Released", duration_secs = 2 }
+    end
+    if ev.choice_id == "voiced" then
+        return { text = "Done", duration_secs = 2, audio_asset = "assets/exit.wav" }
+    end
+    if ev.choice_id == "silent" then return nil end
+    return { text = ev.choice_id .. calls, duration_secs = 0.4,
+             choices = { { id = "more", text = "More" } } }
+end
+"#,
+        )
+        .unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut launch = crate::codemods::Launch::discover(
+            Some(&home),
+            Arc::new(fnv_vfs::Vfs::open(&home.root, &[]).unwrap()),
+            &[],
+            None,
+        )
+        .unwrap();
+        launch.set_phase2c_bridge(bridge.clone());
+        launch
+            .set_enabled("exit-test", Some("dialogue.write"))
+            .unwrap();
+        let mut world = build_actor_play_world(dir, &bridge);
+        world.insert_resource(launch);
+        world.insert_resource(nvf_play::codemod_hooks::CodemodDialogueHooks(Arc::new(bridge.clone())));
+        world.init_resource::<nvf_play::dialogue::DialogueScreen>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.init_resource::<nvf_play::dialogue_menu::DialogueMenu>();
+        assert!(crate::codemods::sync_live_session(&mut world));
+        (world, bridge, package)
+    }
+
+    fn draw(world: &mut World) {
+        use bevy::ecs::system::RunSystemOnce;
+        world.run_system_once(nvf_play::dialogue::draw).unwrap();
+        world.run_system_once(codemod_dialogue_draw).unwrap();
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(key);
+        world.insert_resource(keys);
+    }
+
+    #[test]
+    fn cancelling_the_weapon_wheel_leaves_the_offered_dialogue_alone() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::weapon_wheel::{Frame, Outcome, WeaponWheel};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut world, bridge, _) = dialogue_world(dir.path(), "0.4");
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        let mut offered = bridge.active_dialogue().unwrap();
+        offered.selected = 2;
+        bridge.set_active_dialogue(Some(offered.clone()));
+        draw(&mut world);
+        let mut wheel = WeaponWheel::default();
+        let open = Frame { wheel_pressed: true, wheel_key: true, ..default() };
+        assert_eq!(wheel.step(&open), [Outcome::Opened(0)]);
+        world.insert_resource(wheel);
+        press(&mut world, KeyCode::ArrowUp);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert_eq!(bridge.active_dialogue().as_ref(), Some(&offered));
+
+        draw(&mut world);
+        press(&mut world, KeyCode::Escape);
+        let cancelled = world.resource_mut::<WeaponWheel>().step(&Frame { cancel: true, ..default() });
+        assert_eq!(cancelled, [Outcome::Cancelled]);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape));
+        assert_eq!(bridge.active_dialogue(), Some(offered));
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        // Only this explicit choice reaches the owner, as its first call.
+        assert!(world.resource_mut::<WeaponWheel>().step(&Frame::default()).is_empty());
+        draw(&mut world);
+        press(&mut world, KeyCode::Enter);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert_eq!(bridge.drain_pending_voice()[0].text, "other1");
+
+        // Reopening the wheel neither dismisses the reply nor freezes its clock.
+        assert_eq!(world.resource_mut::<WeaponWheel>().step(&open), [Outcome::Opened(0)]);
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+        draw(&mut world);
+        press(&mut world, KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().unwrap().goodbye_reply);
+        draw(&mut world);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+    }
+
+    #[test]
+    fn touch_in_playing_draws_native_buttons_and_accepts_a_goodbye() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::dialogue::ChoiceButton;
+        use nvf_play::dialogue_menu::{self, DialogueMenu, GoodbyeHint};
+        use nvf_play::dialogue_touch::TouchDialogue;
+        use nvf_play::ui_pointer::PointerState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut world, bridge, _) = dialogue_world(dir.path(), "0.4");
+        world.insert_resource(TouchDialogue { enabled: true, ..default() });
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<nvf_play::pad::PadGlyphs>();
+        world.init_resource::<GoodbyeHint>();
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        draw(&mut world);
+        dialogue_menu::run_draw(&mut world);
+        let mut buttons = world.query::<(&ChoiceButton, &mut PointerState)>();
+        let (_, mut pointer) = buttons.iter_mut(&mut world).find(|(b, _)| b.0 == 2).unwrap();
+        *pointer = PointerState::Pressed;
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert_eq!(bridge.drain_pending_voice()[0].text, "other1");
+        draw(&mut world);
+        assert!(world.resource::<DialogueMenu>().view.as_ref().unwrap().choices.is_empty());
+        press(&mut world, KeyCode::Escape);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+        draw(&mut world);
+        assert!(!world.resource::<DialogueMenu>().native_in_play);
+    }
+
+    #[test]
+    fn legacy_goodbyes_close_without_calling_the_owner() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        for api in ["0.2", "0.3", "0.3.1"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut world, bridge, _) = dialogue_world(dir.path(), api);
+            world.run_system_once(codemod_dialogue_input).unwrap();
+            let offered = bridge.active_dialogue().unwrap();
+            for key in [KeyCode::Enter, KeyCode::Tab, KeyCode::Escape] {
+                // Enter selects the second goodbye. The first would release the root.
+                let mut rows = offered.clone();
+                rows.selected = 2;
+                bridge.set_active_dialogue(Some(rows));
+                draw(&mut world);
+                press(&mut world, key);
+                world.run_system_once(codemod_dialogue_input).unwrap();
+                assert!(bridge.active_dialogue().is_none(), "{api} {key:?}");
+                assert!(bridge.drain_pending_voice().is_empty());
+            }
+            assert!(bridge.find_dialogue_root(SYNC_NPC_REF, None, Some("once")).is_some());
+            // Ordinary choices still reach the same handler and can report silent side effects.
+            bridge.set_active_dialogue(Some(offered));
+            draw(&mut world);
+            press(&mut world, KeyCode::Enter);
+            world.run_system_once(codemod_dialogue_input).unwrap();
+            assert_eq!(bridge.drain_pending_voice()[0].text, "calls0", "{api}");
+        }
+    }
+
+    #[test]
+    fn goodbye_replies_close_once_and_silent_exits_still_close_immediately() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut world, bridge, package) = dialogue_world(dir.path(), "0.4");
+        let open = |id: &str, goodbye| {
+            bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
+                owner_mod_id: "exit-test".into(),
+                root_token: None,
+                npc: SYNC_NPC_REF,
+                speaker_name: "Guide".into(),
+                node_id: "start".into(),
+                line_text: None,
+                line_remaining: 0.0,
+                choices: vec![EvaluatedDialogueChoice {
+                    id: id.into(),
+                    label: "Leave".into(),
+                    check_passed: true,
+                    has_check: false,
+                    goodbye,
+                }],
+                selected: 0,
+                close_after_line: false,
+                goodbye_reply: false,
+            }));
+        };
+        use nvf_play::bindings::{Binding, Bindings, Control, InputDevice};
+        use nvf_play::flashlight::{KeyOutcome, MenuKeyHold};
+
+        world.init_resource::<MenuKeyHold>();
+        let mut step = |key| {
+            draw(&mut world);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            if key == Some(KeyCode::Tab) {
+                let mut hold = world.resource_mut::<MenuKeyHold>();
+                hold.step(true, true, 0.01, true);
+            }
+            if let Some(key) = key {
+                keys.press(key);
+            }
+            world.insert_resource(keys);
+            world
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(250));
+            world.run_system_once(codemod_dialogue_input).unwrap();
+            let keys = world.resource::<ButtonInput<KeyCode>>();
+            assert!(!keys.just_pressed(KeyCode::Escape));
+            assert!(!keys.just_pressed(KeyCode::Tab));
+            let mut hold = world.resource_mut::<MenuKeyHold>();
+            assert_eq!(hold.step(false, false, 0.01, true), KeyOutcome::Nothing);
+        };
+        // The queued root replaces this screen. Its first goodbye only runs once shown.
+        open("ask", false);
+        step(Some(KeyCode::Tab));
+        let once = bridge.active_dialogue().unwrap();
+        assert_eq!(once.node_id, "once");
+        assert_eq!(once.choices.len(), 3);
+        assert!(bridge.drain_pending_voice().is_empty());
+        step(Some(KeyCode::Escape));
+        assert!(bridge.find_dialogue_root(SYNC_NPC_REF, None, Some("once")).is_none());
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        open("ask", false);
+        step(Some(KeyCode::Tab));
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        open("bye", true);
+        step(Some(KeyCode::Enter));
+        let reply = bridge.active_dialogue().unwrap();
+        assert_eq!(reply.line_text.as_deref(), Some("bye2"));
+        assert!(reply.goodbye_reply && reply.close_after_line && reply.choices.is_empty());
+        assert_eq!(bridge.drain_pending_voice().len(), 1);
+        step(None);
+        assert!(bridge.active_dialogue().is_some());
+        step(None);
+        assert!(bridge.active_dialogue().is_none());
+
+        open("bye", true);
+        step(Some(KeyCode::Tab));
+        assert_eq!(bridge.drain_pending_voice()[0].text, "bye3");
+        step(Some(KeyCode::Tab));
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        open("bye", true);
+        step(Some(KeyCode::Escape));
+        assert_eq!(bridge.drain_pending_voice()[0].text, "bye4");
+        step(Some(KeyCode::Escape));
+        assert!(bridge.active_dialogue().is_none());
+
+        for key in [KeyCode::Enter, KeyCode::Escape, KeyCode::Tab] {
+            open("silent", true);
+            step(Some(key));
+            assert!(bridge.active_dialogue().is_none());
+            assert!(bridge.drain_pending_voice().is_empty());
+        }
+        open("ask", false);
+        step(Some(KeyCode::Escape));
+        assert!(bridge.active_dialogue().is_none());
+
+        world.init_resource::<Bindings>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<Time<Real>>();
+        world.init_resource::<nvf_play::flashlight::Flashlight>();
+        world.init_resource::<Messages<nvf_play::menu::OpenInventory>>();
+        open("voiced", true);
+        draw(&mut world);
+        // Another conversation owns the shared menu, even after a successful draw.
+        world.resource_mut::<nvf_play::dialogue_menu::DialogueMenu>().view = Some(default());
+        world.run_system_once(codemod_dialogue_draw).unwrap();
+        press(&mut world, KeyCode::Escape);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape));
+        assert!(!bridge.active_dialogue().unwrap().goodbye_reply);
+
+        // Neither a device-switch press nor a key under a platform cover can pick a row.
+        draw(&mut world);
+        world.resource_mut::<Bindings>().device = InputDevice::Controller;
+        press(&mut world, KeyCode::Escape);
+        nvf_play::pad::device::test_support::switch_on_key(&mut world, KeyCode::Escape);
+        assert_eq!(world.resource::<Bindings>().device, InputDevice::KeyboardMouse);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(!bridge.active_dialogue().unwrap().goodbye_reply);
+        assert!(world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape));
+        world.remove_resource::<nvf_play::pad::SwitchingInput>();
+        world.init_resource::<nvf_play::pad::PlatformInputGate>();
+        world.resource_mut::<nvf_play::pad::PlatformInputGate>().set_blocked(true);
+        draw(&mut world);
+        press(&mut world, KeyCode::Enter);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(!bridge.active_dialogue().unwrap().goodbye_reply);
+        assert!(bridge.drain_pending_voice().is_empty());
+        world.remove_resource::<nvf_play::pad::PlatformInputGate>();
+
+        // A tap can start and finish in Input, before the Scripts step consumes Tab.
+        world.resource_mut::<Bindings>().set(Control::ToggleLight, Binding {
+            key: Some(KeyCode::KeyL),
+            mouse: None,
+        });
+        draw(&mut world);
+        press(&mut world, KeyCode::Tab);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Tab);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyL);
+        nvf_play::flashlight::run_menu_key(&mut world);
+        assert!(world.resource::<nvf_play::flashlight::Flashlight>().on);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().unwrap().goodbye_reply);
+        assert!(world.resource::<Messages<nvf_play::menu::OpenInventory>>().is_empty());
+
+        // Run the real voice drain before skipping, with a synthetic mono PCM clip.
+        std::fs::create_dir_all(package.join("assets")).unwrap();
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x22\x56\0\0\x44\xac\0\0\x02\0\x10\0data\x04\0\0\0\0\0\x40\0";
+        std::fs::write(package.join("assets/exit.wav"), wav).unwrap();
+        let assets = crate::codemod_p2a::Phase2aBridge::default();
+        assets.register_package_root("exit-test", package);
+        world.insert_resource(assets);
+        world.init_resource::<Assets<nvf_play::sfx::PcmSound>>();
+        draw(&mut world);
+        press(&mut world, KeyCode::Escape);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mut players = world.query_filtered::<Entity, With<bevy::audio::AudioPlayer<nvf_play::sfx::PcmSound>>>();
+        let player = players.single(&world).unwrap();
+        assert!(bridge.jaw_open(SYNC_NPC_REF).is_some());
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.jaw_open(SYNC_NPC_REF).is_none());
+        assert!(world.get_entity(player).is_err());
+
+        // Timeout also stops the clip, without removing later speech on the same actor.
+        open("voiced", true);
+        draw(&mut world);
+        press(&mut world, KeyCode::Enter);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let player = players.single(&world).unwrap();
+        bridge.push_active_voice("other".into(), SYNC_NPC_REF, "Next".into(), 4.0, vec![0.5]);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        for _ in 0..8 {
+            draw(&mut world);
+            world.run_system_once(codemod_dialogue_input).unwrap();
+        }
+        assert!(bridge.active_dialogue().is_none());
+        assert_eq!(bridge.active_subtitle().as_deref(), Some("Next"));
+        assert!(world.get_entity(player).is_err());
+
+        // With the dialogue closed the same tap still opens the inventory.
+        press(&mut world, KeyCode::Tab);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Tab);
+        nvf_play::flashlight::run_menu_key(&mut world);
+        assert_eq!(world.resource::<Messages<nvf_play::menu::OpenInventory>>().len(), 1);
     }
 
     #[test]
@@ -3728,6 +4892,296 @@ assert(#actors.equipped(ref) == 0)
         let plugins = nvf_play::save::plugin_list(&world.resource::<nvf_play::PlayWorld>().0);
         let (_header, body, _) = nvf_play::save::read_for_load(&path, &plugins).unwrap();
         body
+    }
+
+    #[test]
+    fn face_donor_changes_appearance_and_keeps_the_clone_and_runtime_identity() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{NpcDef, NpcItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge
+            .allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc)
+            .unwrap();
+        let fid = FormId(form_id);
+        let clone = Some(SYNC_BOONE_BASE);
+        let donor = Some(SYNC_NPC_BASE);
+        let forms = world.resource::<nvf_play::sim::SimState>().forms;
+        assert_eq!(forms.bases[&FormId(SYNC_ITEM)].sig, *b"MISC");
+        let script = world.resource::<nvf_play::script::ScriptState>();
+        let data = &script.rt.as_ref().unwrap().game.data;
+        assert_eq!(data.actors[&FormId(SYNC_CREATURE)].confidence, Some(4));
+        for (token, clone_from, face_from, expected) in [
+            (1, clone, None, clone),
+            (2, None, None, clone),
+            (3, None, Some(SYNC_CELL), None),
+            (4, clone, Some(SYNC_CELL), clone),
+            (5, clone, donor, donor),
+            (6, None, None, None),
+            (7, Some(SYNC_ITEM), donor, donor),
+            (8, Some(SYNC_CREATURE), Some(SYNC_CELL), None),
+            (9, Some(SYNC_FORM_ONLY), Some(SYNC_CELL), None),
+            (10, Some(SYNC_ACTOR_ONLY), Some(SYNC_CELL), None),
+        ] {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: owner.clone(),
+                token: HandleToken::new(token).unwrap(),
+                form_id,
+                spec: RuntimeFormSpec::Npc(NpcDef {
+                    key: "scout".into(),
+                    name: "Scout".into(),
+                    clone_from,
+                    face_from,
+                    race: Some(123),
+                    female: true,
+                    level: 1,
+                    health: None,
+                    factions: vec![],
+                    inventory: vec![NpcItem { item: SYNC_ITEM, count: 2, equip: false }],
+                }),
+            })]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let script = world.resource::<nvf_play::script::ScriptState>();
+            let data = &script.rt.as_ref().unwrap().game.data;
+            assert_eq!(data.runtime_template_base(fid), expected);
+            assert_eq!(data.name(fid), "Scout");
+            let actor = data.runtime_actor(fid).unwrap();
+            let base = forms.get(fid).unwrap();
+            assert_eq!(base.sig, *b"NPC_");
+            let BaseData::Actor(npc) = &base.data else { panic!("expected an NPC") };
+            // The mod's items come on top of a matching clone's (the clone here has none).
+            assert_eq!(npc.entries, [Entry::added(FormId(SYNC_ITEM), 2)]);
+            if clone_from == clone {
+                let template = data.runtime_actor(FormId(SYNC_BOONE_BASE)).unwrap();
+                assert_eq!(actor.confidence, template.confidence);
+            } else {
+                assert_eq!(actor.confidence, None);
+            }
+            if face_from == donor {
+                let source = data.runtime_actor(FormId(SYNC_NPC_BASE)).unwrap();
+                assert_eq!((actor.race, actor.female), (source.race, source.female));
+            } else {
+                assert_eq!((actor.race, actor.female), (Some(FormId(123)), true));
+            }
+        }
+    }
+
+    #[test]
+    fn spawned_donor_uses_resolved_traits_and_definition_factions() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{NpcDef, NpcFactionRank};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+        let faction = FormId(0x207);
+        let mut first = None;
+        for (token, clone_from, face_from, female) in [
+            (1, SYNC_BOONE_BASE, SYNC_INHERITED, true),
+            (3, SYNC_INHERITED, SYNC_CELL, true), // Missing donor falls back to the clone.
+            (5, SYNC_INHERITED, SYNC_NPC_BASE, false),
+            (7, SYNC_ITEM, SYNC_CELL, false), // No valid donor or fallback, still has factions.
+        ] {
+            let alias = bridge.allocate_world_ref(form_id).unwrap();
+            bridge.apply_actions(&[
+                Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                    owner: owner.clone(),
+                    token: HandleToken::new(token).unwrap(),
+                    form_id,
+                    spec: RuntimeFormSpec::Npc(NpcDef {
+                        key: "scout".into(), name: "Scout".into(),
+                        clone_from: Some(clone_from), face_from: Some(face_from),
+                        race: None, female: false, level: 1, health: None,
+                        factions: vec![NpcFactionRank { faction: faction.0, rank: 3 }],
+                        inventory: vec![],
+                    }),
+                }),
+                Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                    owner: owner.clone(),
+                    token: HandleToken::new(token + 1).unwrap(),
+                    ref_id: alias,
+                    spec: SpawnRefSpec {
+                        base: form_id, cell: Some(SYNC_CELL), position: [0.0; 3],
+                        rotation: [0.0; 3], scale: 1.0,
+                    },
+                }),
+            ]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let live = FormId(bridge.resolve_world_ref(alias));
+            let original = *first.get_or_insert(live);
+            world.resource_scope(|world, mut sim: Mut<nvf_play::sim::SimState>| {
+                let mut script = world.resource_mut::<nvf_play::script::ScriptState>();
+                nvf_play::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                    let game = &mut rt.game;
+                    assert!(game.world.is_transient_reference(live));
+                    assert_eq!(game.world.peek(live).unwrap().base, FormId(form_id));
+                    assert_eq!(game.actor_race(live), female.then_some(FormId(SYNC_RACE)));
+                    assert_eq!(game.actor_female(live), female);
+                    if clone_from == SYNC_BOONE_BASE {
+                        use fnv_game::functions::{actor, Args, Ctx};
+                        use fnv_script::vm::{ArgValue, Value};
+
+                        let ctx = Ctx {
+                            unit: "scout".into(), opcode: 0, on: Some(live), self_ref: None,
+                            action_ref: None, quest: None, inst: None, in_condition: true,
+                        };
+                        let class = [ArgValue::Value(Value::Ref(SYNC_CLASS))];
+                        let voice = [ArgValue::Value(Value::Ref(SYNC_VOICE))];
+                        assert_eq!(actor::get_is_class(game, &ctx, &Args(&class)).unwrap(), Value::Num(1.0));
+                        assert_eq!(actor::get_is_voice_type(game, &ctx, &Args(&voice)).unwrap(), Value::Num(1.0));
+                    }
+                    assert!(!game.data.runtime_actor(FormId(form_id)).unwrap().template_factions);
+                    assert_eq!(fnv_game::functions::faction_rank(game, live, faction), 3);
+                    assert_eq!(fnv_game::functions::factions_of(game, live), [faction]);
+                    assert_eq!(game.actor_race(original), Some(FormId(SYNC_RACE)));
+                    assert!(game.actor_female(original));
+                    // The donor must not be sent to the renderer as AgeRace or SexChange.
+                    assert!(game.extra.get(&live).is_none_or(|e| e.race.is_none() && e.female.is_none()));
+                    if face_from == SYNC_NPC_BASE {
+                        // BaseCopyFaceGenFrom takes the copied template's race but
+                        // leaves each spawn's donor sex alone, even on a shared base.
+                        game.face_from_base.insert(FormId(form_id), FormId(SYNC_INHERITED));
+                        assert_eq!(game.actor_race(live), Some(FormId(SYNC_RACE)));
+                        assert!(!game.actor_female(live));
+                        assert!(game.actor_female(original));
+                        game.face_from_base.remove(&FormId(form_id));
+                    }
+                });
+            });
+        }
+    }
+
+    /// A save keeps no face donor: after a load the references in it take race and sex from
+    /// the mod's first definition again, also when the form was rebound to another FormID or
+    /// the donor is another one now.
+    #[test]
+    fn saved_references_take_the_donor_of_the_first_definition_after_a_load() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::NpcDef;
+        use nvf_play::{script::ScriptState, sim::SimState};
+
+        fn in_game<R>(world: &mut World, f: impl FnOnce(&mut fnv_game::Game<'_>) -> R) -> R {
+            world.resource_scope(|world, mut sim: Mut<SimState>| {
+                let mut script = world.resource_mut::<ScriptState>();
+                nvf_play::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| f(&mut rt.game))
+            })
+        }
+        let looks = |world: &mut World, r: FormId| in_game(world, |g| (g.actor_race(r), g.actor_female(r)));
+        let place = |world: &mut World, base: u32| {
+            in_game(world, |g| g.create_at(FormId(base), Some(FormId(SYNC_CELL)), [0.0; 3], [0.0; 3]).unwrap())
+        };
+        let define = |world: &mut World, bridge: &Phase2cBridge, token: u64, form_id: u32, face_from: Option<u32>| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: test_owner("sample", 1),
+                token: HandleToken::new(token).unwrap(),
+                form_id,
+                spec: RuntimeFormSpec::Npc(NpcDef {
+                    key: "scout".into(), name: "Scout".into(),
+                    clone_from: None, face_from,
+                    race: None, female: false, level: 1, health: None,
+                    factions: vec![], inventory: vec![],
+                }),
+            })]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+        };
+        let donors_look = (Some(FormId(SYNC_RACE)), true);
+        let no_look = (None, false);
+
+        // The donor before the save: the same female one as after it, then a male one.
+        for (saved_donor, saved_look) in [(SYNC_INHERITED, donors_look), (SYNC_NPC_BASE, no_look)] {
+            let dir = tempfile::tempdir().unwrap();
+            let bridge = Phase2cBridge::default();
+            let mut world = build_actor_play_world(dir.path(), &bridge);
+            let saved_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+            define(&mut world, &bridge, 1, saved_id, None);
+            let plain = place(&mut world, saved_id);
+            define(&mut world, &bridge, 2, saved_id, Some(saved_donor));
+            let scout = place(&mut world, saved_id);
+            assert_eq!(looks(&mut world, scout), saved_look);
+            // Within a session a definition leaves the references made before it alone.
+            define(&mut world, &bridge, 3, saved_id, Some(SYNC_INHERITED));
+            assert_eq!(looks(&mut world, plain), no_look);
+            assert_eq!(looks(&mut world, scout), saved_look);
+            let section = bridge.export_runtime_forms_section().unwrap();
+            let body = save_and_read_body(&mut world, "scout");
+
+            // Another mod has the saved FormID now, so the load rebinds the scout's.
+            let bridge = Phase2cBridge::default();
+            let mut world = build_actor_play_world(dir.path(), &bridge);
+            assert_eq!(bridge.allocate_runtime_form("other", "first", RuntimeFormKind::Misc).unwrap(), saved_id);
+            let (rebind, tombstones) = bridge.plan_runtime_forms_restore(&section, &["sample".to_string()].into());
+            let mut value = fnv_game::snapshot_serde::snapshot_to_value(&body.game).unwrap();
+            fnv_save::rebind_runtime_forms_json(&mut value, &rebind, &tombstones);
+            let snapshot = fnv_game::snapshot_serde::snapshot_from_value(value).unwrap();
+            world.resource_scope(|world, mut sim: Mut<SimState>| {
+                let mut script = world.resource_mut::<ScriptState>();
+                script.rt.as_mut().unwrap().restore_save(&mut sim, snapshot).unwrap();
+                bridge.reset_for_new_session(sim.world.instance_id(), sim.world.legacy_spawn_ids());
+            });
+            let live_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+            assert_ne!(live_id, saved_id);
+            in_game(&mut world, |g| {
+                assert_eq!(g.world.peek(scout).unwrap().base, FormId(live_id));
+                assert!(!g.loaded_cells.contains(&FormId(SYNC_CELL)), "the scout's cell is not loaded");
+            });
+            // Without the definition nothing supplies them.
+            world.run_system_once(sync_phase2c_world).unwrap();
+            assert_eq!(looks(&mut world, scout), no_look);
+
+            define(&mut world, &bridge, 1, live_id, Some(SYNC_INHERITED));
+            assert_eq!(looks(&mut world, scout), donors_look);
+            // The renderer draws this one from the definition after a load as well.
+            assert_eq!(looks(&mut world, plain), donors_look);
+            // Only the first definition does this.
+            define(&mut world, &bridge, 2, live_id, Some(SYNC_NPC_BASE));
+            assert_eq!(looks(&mut world, scout), donors_look);
+            let later = place(&mut world, live_id);
+            assert_eq!(looks(&mut world, later), no_look);
+        }
+    }
+
+    #[test]
+    fn replacing_a_donor_npc_with_an_item_retires_its_actor_metadata() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::NpcDef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: owner.clone(), token: HandleToken::new(1).unwrap(), form_id,
+            spec: RuntimeFormSpec::Npc(NpcDef {
+                key: "scout".into(), name: "Scout".into(),
+                clone_from: None, face_from: Some(SYNC_NPC_BASE),
+                race: None, female: false, level: 1, health: None,
+                factions: vec![], inventory: vec![],
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let data = world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.data;
+        assert!(data.runtime_actor(FormId(form_id)).is_some());
+        assert_eq!(data.runtime_template_base(FormId(form_id)), Some(SYNC_NPC_BASE));
+        let item = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Misc).unwrap();
+        assert_eq!(item, form_id);
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner, token: HandleToken::new(2).unwrap(), form_id: item,
+            spec: RuntimeFormSpec::Misc(fnv_codemod::phase2c::MiscDef {
+                key: "scout".into(), name: "Token".into(), clone_from: None,
+                model: None, value: None, weight: None,
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let data = world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.data;
+        assert_eq!(data.sig(FormId(item)), Some(*b"MISC"));
+        assert_eq!(data.runtime_template_base(FormId(item)), None);
+        assert!(data.runtime_actor(FormId(item)).is_none());
     }
 
     /// A perk a mod registers with `define-perk` is a PERK in the game's data: the
@@ -4434,6 +5888,7 @@ function-prefix = "AiOwn_"
             let spec = RuntimeFormSpec::Npc(NpcDef {
                 key: "scout".into(),
                 clone_from: clone_from.map(|f| f.0),
+                face_from: None,
                 name: "Scout".into(),
                 race: None,
                 female: false,

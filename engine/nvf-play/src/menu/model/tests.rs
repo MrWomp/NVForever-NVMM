@@ -12,6 +12,7 @@ use fnv_esm::{LoadOrder, Plugin, Schema};
 use bevy::app::{App, Update};
 use bevy::state::app::AppExtStates;
 use fnv_sim::SimConfig;
+use crate::codemod_hooks::ContainerItemRuleView;
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
     Subrecord { sig: *sig, data, extended: false }
@@ -933,6 +934,74 @@ fn shared_vendor_trades_at_the_hosts_prices_whoever_has_the_tweak() {
     }
 }
 
+/// #11187. A price a script set in one game only. The host's goes to the guest, whose menu
+/// shows it for both sides' items; the guest's own counts for nothing there. With an older
+/// game on either side the host's is not told and both keep the records' prices. The host
+/// settles a sale and a purchase at the price shown in every case.
+#[test]
+fn shared_vendor_trades_at_the_hosts_script_prices_whoever_set_them() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    // By the records the pistol sells for 90 and a lid costs 2.2.
+    for (on_host, told, sale, lid) in [(true, true, "45", "33"), (true, false, "90", "2"), (false, true, "90", "2")] {
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let scripted = if on_host { &mut host } else { &mut guest };
+        scripted.mutate_item_override(FormId(PISTOL), |o| o.value = Some(50));
+        scripted.mutate_item_override(FormId(CAN), |o| o.value = Some(30));
+        let sent = if told { vendor::script_prices(&host) } else { Vec::new() };
+        let mut screen = barter(&mut guest);
+        screen.wait_for_vendor();
+        for (side, name, price) in [(Side::Player, "Pistol", sale), (Side::Container, "tin lid", lid)] {
+            let (caps, rows) = barter(&mut host).vendor_stock();
+            screen.set_vendor_prices(&sent);
+            screen.show_vendor(caps, &rows, None);
+            screen.refresh(&mut guest).unwrap();
+            let shown = prices(screen.list(side)).into_iter().find(|r| r.0 == name).unwrap().2;
+            assert_eq!(shown, price, "{name}, on host: {on_host}, told: {told}");
+            select(&mut screen, side, name);
+            screen.apply(&mut guest, Command::One);
+            screen.apply(&mut guest, Command::Accept);
+            let order = screen.vendor_request().unwrap().clone();
+            let Body::Trade { paid, .. } = &order.body else { panic!("no order") };
+            assert_eq!(paid.abs().to_string(), price);
+            let mut shop = barter(&mut host);
+            shop.set_vendor_prices(&sent);
+            let (goods, _) = shop.settle_vendor(&mut host, &order, None).expect("the host agrees to the price shown");
+            screen.vendor_answer(&mut guest, &Vendor { body: Body::Granted(goods), ..order }).unwrap();
+        }
+        assert_eq!((count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAN)), (0, 1));
+        assert_eq!(count(&mut guest, 0x14, CAPS) + count(&mut host, BOX_REF, CAPS), 205, "no caps are made or lost");
+    }
+}
+
+/// #11187. What the guest is told: the prices that are not the record's, of items both games
+/// know by one number, or none when there are too many.
+#[test]
+fn shared_vendor_script_prices_are_bounded_and_name_no_clone() {
+    use nvf_coop::vendor::PRICES_MAX;
+    let mut f = fixture();
+    let lid = f.forms.bases[&FormId(CAN)].clone();
+    let many: Vec<_> = (0..PRICES_MAX as u32).map(|i| FormId(0x10_0000 + i)).collect();
+    for &id in &many {
+        f.forms.bases.insert(id, fnv_sim::forms::BaseForm { id, ..lid.clone() });
+    }
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let clone = FormId(fnv_game::ext_state::nvse_data::CLONE_LOCAL + 1);
+    assert!(w.add_clone_item(clone, FormId(PISTOL)));
+    w.mutate_item_override(clone, |o| o.value = Some(7));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(100));
+    w.mutate_item_override(FormId(RIFLE), |o| o.weight = Some(1.0));
+    w.mutate_item_override(FormId(BOX), |o| o.value = Some(9));
+    assert!(vendor::script_prices(&w).is_empty(), "a clone's, the record's own, none, and no item's");
+    for &id in &many {
+        w.mutate_item_override(id, |o| o.value = Some(50));
+    }
+    assert_eq!(vendor::script_prices(&w).len(), PRICES_MAX);
+    w.mutate_item_override(FormId(CAN), |o| o.value = Some(0));
+    assert!(vendor::script_prices(&w).is_empty());
+}
+
 /// #10692. What the guest may sell is the host's to say, by either tweak: its menu offers
 /// no sale the host refuses, and its own tweak forbids none the host allows.
 #[test]
@@ -1185,6 +1254,28 @@ fn shared_vendor_refuses_a_stale_payout_without_taking_the_sale() {
     assert!(screen.vendor_answer(&mut guest, &refusal).is_none());
     assert_eq!((count(&mut host, BOX_REF, CAPS), count(&mut host, BOX_REF, PISTOL)), (25, 0));
     assert_eq!((count(&mut guest, 0x14, CAPS), count(&mut guest, 0x14, PISTOL)), (5, 1));
+}
+
+/// A price a script set is the one the lists show and the trade asks.
+#[test]
+fn a_script_set_price_is_listed_and_asked() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let price = |w: &mut World<'_>| {
+        let m = barter(w);
+        let row = m.list(Side::Player).rows.iter().find(|r| r.item == FormId(PISTOL)).unwrap();
+        (row.value, row.price.unwrap())
+    };
+    let (value, asked) = price(&mut w);
+    assert_eq!(value, Some(100));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(300));
+    let (value, now) = price(&mut w);
+    assert_eq!(value, Some(300));
+    assert!((now - 3.0 * asked).abs() < 0.01, "{asked} -> {now}");
+    // The column's total too.
+    w.mutate_item_override(FormId(RIFLE), |o| o.value = Some(40));
+    let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    assert_eq!(m.list(Side::Container).value, 200 + 4 + 40 + 1);
 }
 
 #[test]
@@ -2164,20 +2255,7 @@ fn app_on_the_box() -> App {
     let f: &'static Fixture = Box::leak(Box::new(fixture()));
     let mut world = World::new(&f.forms, &f.refs, SimConfig::default());
     let m = MenuModel::open_container(&mut world, FormId(BOX_REF)).unwrap();
-    let mut app = App::new();
-    app.add_plugins(bevy::state::app::StatesPlugin)
-        .insert_state(crate::PlayState::Menu)
-        .insert_resource(crate::sim::SimState { forms: &f.forms, refs: &f.refs, world })
-        .insert_resource(crate::menu::ActiveMenu(Some(m)))
-        .init_resource::<crate::menu::PromptKeys>()
-        .add_message::<crate::menu::MenuInput>()
-        .add_message::<crate::RefChanged>()
-        .add_message::<crate::ItemUsed>()
-        .add_message::<crate::ui_sounds::UiSound>()
-        .add_message::<crate::crime::ItemsTaken>()
-        .add_message::<crate::pickpocket::Pickpocketed>()
-        .add_systems(Update, crate::menu::apply_input);
-    app
+    crate::menu::test_input_app(world, m)
 }
 
 fn send(app: &mut App, commands: &[Command]) {
@@ -2583,6 +2661,162 @@ fn store_all_gives_a_teammate_what_fits() {
     assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
+
+fn restricted_box(item: u32, most: Option<u32>) -> Arc<ContainerRulesView> {
+    Arc::new(ContainerRulesView {
+        only: Some(vec![ContainerItemRuleView {
+            item,
+            most,
+            text: Some("Full.".into()),
+        }]),
+        text: Some("Not in here.".into()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn refused_deposits_leave_equipment_alone_and_allow_withdrawals() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.equip(PLAYER, FormId(PISTOL)).unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let before = w.inspect_inventory(PLAYER).unwrap().clone();
+    m.container_rules = Some(restricted_box(AID, Some(1)));
+    select(&mut m, Side::Player, "Pistol");
+    for cmd in [Command::One, Command::OneSingle, Command::Stack] {
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed);
+        assert_eq!(super::super::note(&m).as_deref(), Some("Not in here."));
+        assert_eq!(*w.inspect_inventory(PLAYER).unwrap(), before);
+    }
+    assert!(m.selected_row(Side::Player).unwrap().equipped);
+    m.apply(&mut w, Command::Hover(Side::Player, 0));
+    assert!(m.refusal.is_some());
+    m.apply(&mut w, Command::Down);
+    assert!(m.refusal.is_none());
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert!(m.quantity.is_none());
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed && a.refused);
+    assert_eq!(m.refusal.as_deref(), Some("Full."));
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    select(&mut m, Side::Container, "Varnish Rifle");
+    assert!(m.apply(&mut w, Command::One).changed);
+    m.container_rules = None;
+    select(&mut m, Side::Player, "Pistol");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, BOX_REF, PISTOL), 1);
+}
+
+#[test]
+fn quantity_confirmation_uses_the_latest_deposit_limit() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(BULLETS, Some(4)));
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| (q.max, q.amount)), Some((4, 4)));
+    m.apply(&mut w, Command::Amount(3));
+    assert!(m.apply(&mut w, Command::AmountOk).changed);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert!(m.quantity.is_none());
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    m.container_rules = Some(restricted_box(BULLETS, None));
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| q.max), Some(6));
+    m.container_rules = Some(restricted_box(BULLETS, Some(5)));
+    assert!(m.apply(&mut w, Command::AmountOk).refused);
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+}
+
+#[test]
+fn deposit_weight_follows_cloned_ammo_in_both_modes() {
+    let f = fixture();
+    let ammo = FormId(0xFF00_0176);
+    for hardcore in [false, true] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig { hardcore, ..Default::default() });
+        assert!(w.add_clone_item(ammo, FormId(BULLETS)));
+        w.add_item(PLAYER, ammo, 1).unwrap();
+        let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+        m.container_rules = Some(Arc::new(ContainerRulesView {
+            max_weight: Some(0.0),
+            ..Default::default()
+        }));
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = m.list(Side::Player).rows.iter()
+            .position(|r| r.item == ammo).unwrap();
+        assert_eq!(m.selected_row(Side::Player).unwrap().kind, None);
+        assert_eq!(w.effective_weight(ammo), Some(0.1));
+        let result = m.apply(&mut w, Command::One);
+        assert_eq!((result.changed, result.refused), (!hardcore, hardcore));
+        assert_eq!(count(&mut w, BOX_REF, ammo.0), i32::from(!hardcore));
+    }
+}
+
+#[test]
+fn guest_quest_items_and_counts_above_signed_capacity_stay_with_the_player() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    w.add_item(FormId(BOX_REF), FormId(CAPS), i32::MAX - 201)
+        .unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.guest = true;
+    m.container_rules = Some(Arc::new(ContainerRulesView::default()));
+    select(&mut m, Side::Player, "Plywood Token");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+    m.container_rules = Some(restricted_box(CAPS, Some(u32::MAX)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), i32::MAX);
+    assert_eq!(count(&mut w, 0x14, CAPS), 4);
+}
+
+#[test]
+fn store_all_respects_existing_counts_and_weight_and_quest_rules() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(CAPS, Some(202)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, CAPS), count(&mut w, 0x14, CAPS)),
+        (202, 3)
+    );
+    assert_eq!(count(&mut w, 0x14, AID), 2);
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    m.container_rules = Some(Arc::new(ContainerRulesView {
+        quest_text: Some("Keep it.".into()),
+        max_weight: Some(260.5),
+        weight_text: Some("Too heavy.".into()),
+        ..Default::default()
+    }));
+    for (name, line) in [("Pistol", "Too heavy."), ("Plywood Token", "Keep it.")] {
+        select(&mut m, Side::Player, name);
+        assert!(!m.apply(&mut w, Command::One).changed);
+        assert_eq!(m.refusal.as_deref(), Some(line));
+    }
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+}
 
 #[test]
 fn switching_cancels_quantity_meter_drag_and_preserves_the_mouse_release() {

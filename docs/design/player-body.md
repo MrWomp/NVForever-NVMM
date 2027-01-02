@@ -651,7 +651,7 @@ settings-page.md) [design]:
 | | `sprint` | Sprint | Off by default (`--sprint`, `MovementInertia::sprint_on`): the Sprint control held runs faster for AP, a stop low on AP leaves the player winded; it has no key until the player binds one (Controls › Movement) and Run keeps Left Shift [design, #3000: the maintainer's decision on #3002]; the shared state and input are `nvf_play::stance`'s (#3000) |
 | *(an empty line)* | | | |
 | Visual Only | `weapon-inertia` | Weapon Inertia | The arms' lag, steps, bob, jump and landing dip, the muzzle tip in the air, the breathing drift, the gun's recoil springs, the weapon's weight in all of it (§1.4a); `--no-weapon-sway`, a saved `weapon-sway` read as it |
-| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams, the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
+| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams (from round to round of a reload that loads them one by one nothing eases, at the first round the arms only: animation.md §9.8), the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
 | | `camera-motion` | Camera Motion | The head bob and the head's lag from the body's acceleration (§1.4a.1), the breathing camera, out of breath (the view's and the gun's breath faster and deeper after running), a blow's jolt of the view and the gun; `--no-head-bob`, a saved `head-bob` read as it |
 | | `third-person-motion` | Third-person body motion | Off by default (`--third-person-motion`, owner 2026-12-07, #6536): in third person the body leans, trails, turns into a diagonal run and sways on quick turns, and the camera trails, bobs and sits lower indoors; the rows under it tune each part (§1.4a.5) |
 
@@ -814,7 +814,8 @@ summary: weapon sway on`). Until 2026-11-16 all were on by default. Third-person
 
 ### 1.4a.4 Advanced Movement: Sprint (#3000)
 
-[design] These are the defaults. `sprint-speed` and `sprint-agility-bonus` tune speed.
+[design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
 `sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
 With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
 Guests use the host's fighting or searching state. `sprint-while-reloading` and
@@ -1047,7 +1048,10 @@ by eye]), the wiring `player_body.rs` [design throughout]:
   `nif_mirror::ScriptHeldNode`, on a node for as long as its hold lives) on `Bip01 Spine`,
   `Spine1`, `Spine2`, `Neck`, `Neck1` or `Head` or on a node of the rig above them (the
   spine- and head-tracking nodes some skeletons carry). Only the nodes from those bones up
-  are looked at.
+  are looked at. A script's own node standing at its rest (no turn, no place) moves nothing and
+  does not count, held or not (`script_node_rests`): a mod that tilts the body leaves its node
+  level in between, and above the spine that kept the head from following the camera for the
+  rest of the session [observed 2027-01-01, InsertNode above `Bip01 Spine`].
 - **Placements.** The game putting the player somewhere (a door, a load, a script's move: a
   new `Player::placed`, or a step over 500 units in a frame) starts the motion from rest,
   and that frame's step and turn are not counted in the body's ground speed, velocity and
@@ -1120,6 +1124,17 @@ and "Body in first person" on the settings page (key `first-person-body`).
   (3–6), even where a named `Arms…` shape already draws that arm, and of an outfit with no
   `Arms…` shape every arm partition (`first_person::hidden_arm_partitions`, #5863); and
   its weapon while it is in the hand. With
+  a one-handed gun (the `1hp` animations) the body's **left** arm is the exception (owner
+  2027-01-01, #8581): at the hip the arms rig shows the right hand alone [observed in
+  NVForever, 2026-12-30: 9mm Pistol], so with both hidden the left arm was missing looking
+  down. It stays drawn and is hidden as soon as the arms rig's left hand is in use or in the
+  picture, so that no second pair shows (#5863): while aiming or going to or from the sights,
+  reloading, with the Pip-Boy up, and whenever a bone of that hand or the middle of its forearm
+  is within 3 units of the picture's edge (`in_picture`), whatever clip brought it there. It comes back 0.25 s after
+  (`LEFT_ARM_BACK`). Every other weapon hides both arms as before. For it the body's arm
+  shapes of both sides are split by their triangles' weights on the left and right bones
+  (`split_left_arms`), only with the switch on. Log: `player body: first person, a weapon up:
+  the body's left arm is drawn` / `hidden`. With
   the weapon away the body's arms hang at its sides and its weapon is in its holster.
 - On furniture the seated body is drawn without its head and the view is its eye, as
   before, and (owner decision 2026-10-10: "limited to a real person's head movement")

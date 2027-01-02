@@ -135,6 +135,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Sitting / lying | `PlayerSeat`; NPCs' seats in `Furnishings`/`OnFurniture` (engine/nvforever/src/furniture.rs); the use scripts read in `RefExtra::furniture` | not found | rebuild: a load stands the player and every NPC up (furniture stays free): `Game::restore` clears each actor's saved furniture use (`Game::stand_everyone_up`), so GetSitting and its kin read 0 until the engine seats the body again and reports it (`furniture: … goes to` / `is on`) [design, #1573 for the player, #2797 for NPCs]. The original keeps the seat: Easy Pete saved seated reads GetSitting 3 at his saved spot from the first sample after the load [observed 2026-11-25, observer check 220]; ours differs |
 | Current sky weather and fade | `SkyState` (engine/nvforever) | global type 8: two weather refs (§5.1) | **yes: add** the current and previous weather; the fade restarts |
 | Corpse poses | `Ragdolls.rest` | REFR/ACHR moved data [hypothesis] | **yes** (#10151, 2026-12-27): the engine's part `corpses`, for each dead actor its ragdoll's body poses, whether it was still falling, and where a script had moved it if it had not started there yet (#10272) (engine/nvforever/src/ragdoll/saved.rs); not poses the records have |
+| Moved clutter skeletons | `LooseSkeletons` | the pose is in the save [observed: #11275]; where is not known | **yes** (#11275): the engine's part `loose_skeletons`, each moved one's body poses by reference, in the world or not; one still moving as it last lay (engine/nvforever/src/loose_skeletons.rs) |
 | Music, radio playback position | `Music`, `Radio` | global type 10 [hypothesis] | drop: start a new track |
 | Menus, messages, dialogue screen, hacking/lockpick sessions, Wait menu, physics world, drawn items | Bevy resources | none | drop (see §5 on saving inside menus) |
 | Settings, key bindings, volumes | `Settings`, `Bindings` etc. | the INI files, not the save | **not in the save**: a separate preferences file (`NVForever.ini` in the home folder) |
@@ -389,8 +390,9 @@ restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-
   `--still-sky` its day stays the one it started on, with `--time-scale` its own clock
   counts on from there. Loading while playing (console `load`, F9, the pause and
   main menus) starts NVForever again with the same arguments and `--load` (those the save decides left out),
-  so a save always lands in a world built fresh from the plugins and nothing of the run
-  before carries over.
+  so a save always lands in a world built fresh from the plugins. Of the run before only what
+  scripts changed in the plugins' forms carries over, as in the original
+  (`docs/spec-notes/ext-save.md` §5, #11202).
 - **The change of run is hidden** (`engine/nvf-platform/src/handoff.rs`) [design, owner
   2026-10-16: the window closing and another opening was jarring; owner 2026-11-01,
   #1357: the two runs no longer overlap for the whole load]: the old run puts a loading

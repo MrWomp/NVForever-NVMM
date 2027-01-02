@@ -22,7 +22,9 @@
 //!   `look.rs`'s `Q_*`) is read here: the places come from the files. The few numbers this
 //!   module keeps are each tagged where they stand.
 
+use super::key_hints::KeyHint;
 use crate::message_menu::{PanelView, VISIBLE_ROWS};
+use bevy::prelude::KeyCode;
 use fnv_ui::{Origin, TileId, Ui, Value};
 use std::collections::HashMap;
 
@@ -647,6 +649,27 @@ pub fn write_quantity(ui: &mut Ui, q: Amount) {
     }
 }
 
+/// The keys beside the prompt's OK and Cancel: the file's strings for A and E, and over any
+/// menu A (Enter) and B (Esc) with a controller, as the hand-built prompt
+/// (`crate::menu::look`). With the WASD-as-arrow-keys tweak A steps down and Space accepts
+/// (`crate::pad::accept_keys`) (#11277).
+pub(super) fn quantity_hints(game: &fnv_game::Game<'_>) -> [KeyHint; 2] {
+    let any = crate::pad::MenuAt::default();
+    let ok = if game.tweaks.wasd_as_arrow_keys {
+        KeyHint::of_keys(game, "sPCMenuHintA", &[KeyCode::Space, KeyCode::Enter], any)
+    } else {
+        KeyHint::of_game(game, "sPCMenuHintA", &[KeyCode::KeyA, KeyCode::Enter], any)
+    };
+    [ok, KeyHint::of_game(game, "sPCMenuHintE", &[KeyCode::KeyE, KeyCode::Escape], any)]
+}
+
+/// Write [`quantity_hints`]' keys.
+pub(super) fn write_quantity_hints(ui: &mut Ui, hints: &[KeyHint; 2]) {
+    for (button, hint) in ["QM_OKButton", "QM_CancelButton"].into_iter().zip(hints) {
+        hint.write(ui, &format!("{MAIN_RECT}/{button}"));
+    }
+}
+
 /// What the prompt's tiles stand for, by name [documented: quantity_menu.xml].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantityTile {
@@ -676,10 +699,12 @@ pub fn quantity_tile(ui: &Ui, tile: TileId) -> Option<QuantityTile> {
     None
 }
 
-/// The meter's box in interface units, for a press or a drag on it.
+/// The meter's box in interface units, for a press or a drag on it. By `tile_box`, not by
+/// what is drawn: a mod's file can make the meter a `<hotrect>`, which draws nothing itself
+/// (barter-menu.md §7).
 pub fn meter_box(ui: &Ui) -> Option<super::layout::Rect> {
     let meter = ui.find_tile(METER)?;
-    super::layout::layout(ui, meter, &|_, _, _| (0.0, 0.0), true).into_iter().find(|i| i.tile == meter).map(|i| i.rect)
+    super::layout::tile_box(ui, meter, &|_, _, _| (0.0, 0.0), true).map(|b| b.rect)
 }
 
 // ---- the prompt in the sharp design -----------------------------------------------------------
@@ -1094,7 +1119,7 @@ pub(crate) fn load_quantity_fixture_for_touch_tests(ui:&mut Ui,change:impl FnOnc
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::{pieces, Look, Select};
     use super::*;
     use fnv_ui::MemSource;
@@ -1153,6 +1178,35 @@ mod tests {
 
     fn f(ui: &Ui, path: &str) -> f64 {
         ui.get_float(&format!("MessageMenu/NOGLOW_BRANCH/MM_MainRect/{path}")).unwrap()
+    }
+
+    #[test]
+    fn with_uio_every_texts_zoom_scales_it_and_its_written_size() {
+        // Made-up files in the shape of a mod that hides a number by its zoom.
+        let src = MemSource::default()
+            .with("menus/m.xml", r#"<menu name="M"><text name="Hidden"><string>25</string></text><text name="Half"><string>25</string></text><text name="Off"><string>25</string></text><text name="Own"><string>25</string><zoom>75</zoom></text><text name="Wrapped"><string>abcdefgh</string><zoom>50</zoom><wrapwidth>40</wrapwidth></text></menu>"#)
+            .with_loose("menus/prefabs/mod/hide.xml", "<zoom>0.1</zoom>")
+            .with_loose("menus/prefabs/mod/half.xml", "<zoom>50</zoom>")
+            .with_loose("menus/prefabs/mod/off.xml", r#"<zoom><copy>0.1</copy><onlyif src="io()" trait="_on"/></zoom>"#)
+            .with("uio/public/mod.txt", "mod\\hide.xml::M::Hidden\ntrue\nmod\\half.xml::M::Half\ntrue\nmod\\off.xml::M::Off\ntrue\n");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |_| false);
+        let menu = ui.load_menu(&src, "menus/m.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, s: &str, wrap: Option<f64>| {
+            let (letters, most) = (s.len() as f64, wrap.map_or(f64::MAX, |w| w / 10.0));
+            (letters.min(most) * 10.0, 20.0 * (letters / most).ceil().max(1.0))
+        };
+        let mut last = SizesWritten::new();
+        write_text_sizes(&mut ui, menu, &mut last, &measure);
+        let scale = |name: &str| super::super::layout::text_scale(&ui, ui.find_tile(&format!("M/{name}")).unwrap(), &measure);
+        assert!((scale("Hidden") - 0.001).abs() < 1e-9, "under the least scale drawn");
+        assert_eq!(scale("Half"), 0.5);
+        assert_eq!(scale("Off"), 1.0, "the mod's switch off: zoom 0");
+        assert_eq!(scale("Own"), 0.75, "the menu file's own zoom");
+        assert_eq!((ui.get_float("M/Half/width"), ui.get_float("M/Half/height")), (Some(10.0), Some(10.0)));
+        // Made smaller first, wrapped then: eight letters fit where four do at full size.
+        assert_eq!((ui.get_float("M/Wrapped/width"), ui.get_float("M/Wrapped/height")), (Some(40.0), Some(10.0)));
     }
 
     #[test]
@@ -1356,7 +1410,7 @@ mod tests {
     fn whole_prompt() -> Ui {
         let mut ui=Ui::new();load_whole_prompt(&mut ui,str::to_owned);ui
     }
-    pub(super) fn load_whole_prompt(ui:&mut Ui,change:impl FnOnce(&str)->String) {
+    pub(in crate::tiles) fn load_whole_prompt(ui:&mut Ui,change:impl FnOnce(&str)->String) {
         let xml=r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH"><image name="QM_Background"/><rect name="QM_MainRect"><rect name="QM_AmountMeter"/></rect></rect></menu>"#;
         let src=MemSource::default().with("q.xml",&change(xml));
         ui.load_menu(&src,"q.xml").unwrap();

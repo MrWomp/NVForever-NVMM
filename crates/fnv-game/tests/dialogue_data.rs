@@ -36,6 +36,8 @@ struct Loaded {
 }
 
 fn load(dir: &Path) -> Loaded {
+    // For the tests that use the script runner, which installs nothing (#11259).
+    fnv_extender::install();
     let plugins: Vec<Plugin> = MASTERS.iter().map(|m| Plugin::open(dir.join(m)).unwrap()).collect();
     let lo = LoadOrder::new(&plugins).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

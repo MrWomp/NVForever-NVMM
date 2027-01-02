@@ -65,7 +65,7 @@ pub fn damage_report(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &
     let Some(w) = c.weapons.get(&weapon) else { bail!("not a weapon") };
     let ch = c.chain(weapon, ammo).expect("weapon present");
     let rules = Rules::from_forms(c);
-    let t = CombatTuning::default();
+    let t = CombatTuning { dt_floor: CombatTuning::floor_of(c), ..CombatTuning::default() };
     let eff = ammo_effects(c, &ch.ammo_effects);
     let h = HitInput { weapon: w, projectiles: ch.projectiles_per_shot, condition: f.condition, ammo_effects: &eff, part: HitPart { damage_mult: f.part_mult, head: f.head }, power: 1.0 };
     let normal = damage::hit(&rules, &t, &h, &attacker(f), &target(f), &NoPerks, &NoPerks, 0.999_999);
@@ -163,7 +163,7 @@ pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: 
         bail!("{} fires no projectile (melee or tool)", w.edid.as_deref().unwrap_or("weapon"));
     }
     let rules = Rules::from_forms(c);
-    let t = CombatTuning::default();
+    let t = CombatTuning { dt_floor: CombatTuning::floor_of(c), ..CombatTuning::default() };
     let eff = ammo_effects(c, &ch.ammo_effects);
     let eye = [0.0, 0.0, 100.0];
     let world = Range { target: [r.distance, 0.0, 100.0], radius: r.radius };

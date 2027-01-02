@@ -550,7 +550,7 @@ pub fn drive(
         let moving = ev == WalkEvent::Moved;
         let stage = (&mut tr.spawned, &mut tr.root);
         let air = tr.walker.air.is_some();
-        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false, lying: false, tilt: [0.0, 0.0] }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
+        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false, lying: false, tilt: [0.0, 0.0], rides: false }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
             warn!("nav: {} could not be drawn", tr.label);
             tr.failed = Some(e.into());
         }
@@ -585,6 +585,9 @@ pub(crate) struct Who {
     pub lying: bool,
     /// Per-actor X/Y root tilt angles in radians (`SetActorTiltAngle`).
     pub tilt: [f32; 2],
+    /// In a vehicle's seat: neither its step nor its turn is its own, so its legs stand
+    /// still (#11266).
+    pub rides: bool,
 }
 
 /// Root orientation of an actor at compass `heading` (radians) with optional X/Y `tilt`
@@ -634,7 +637,7 @@ pub(crate) fn show_actor(
     moving: bool,
     dt: f32,
 ) -> Result<(), &'static str> {
-    let Who { reference, base, creature, scale, strafe, air, jumped, at_once, lying, tilt } = who;
+    let Who { reference, base, creature, scale, strafe, air, jumped, at_once, lying, tilt, rides } = who;
     if !visible {
         if let Some(e) = root.take() {
             crate::stray_commands::despawn(commands, e, "nav::show_actor, out of view");
@@ -731,15 +734,23 @@ pub(crate) fn show_actor(
         return Ok(());
     }
     let before = (t.translation, tr_heading(&t));
-    t.translation = Vec3::from_array(feet);
-    t.rotation = actor_rotation(heading, tilt);
+    let want_translation = Vec3::from_array(feet);
+    let want_rotation = actor_rotation(heading, tilt);
+    if t.translation != want_translation {
+        t.translation = want_translation;
+    }
+    if t.rotation != want_rotation {
+        t.rotation = want_rotation;
+    }
     // Locomotion takes the velocity in the actor's axes and own scale (y forward)
     // and the turn rate (positive = left, counter-clockwise; the compass heading
     // turns the other way).
     if let Some(mut lo) = lo {
         let step = t.translation.truncate() - before.0.truncate();
         let turned = (heading - before.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-        if let Some((velocity, turn)) = step_motion(step, turned, heading, t.scale.x.max(1e-3), dt, moving, strafe, jumped || found_now) {
+        if rides {
+            (lo.velocity, lo.turn) = ([0.0; 2], 0.0);
+        } else if let Some((velocity, turn)) = step_motion(step, turned, heading, t.scale.x.max(1e-3), dt, moving, strafe, jumped || found_now) {
             (lo.velocity, lo.turn) = (velocity, turn);
         }
         lo.in_air = air;

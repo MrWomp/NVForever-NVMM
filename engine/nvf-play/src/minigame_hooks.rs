@@ -182,8 +182,6 @@ pub struct MinigameState {
     pub poker_hint: Option<MenuAt>,
     /// Controller hint page while Caravan is open (`CaravanScreen::hint_at`).
     pub caravan_hint: Option<MenuAt>,
-    /// True while blackjack, roulette, or slots has its help overlay open.
-    pub casino_help_open: bool,
     /// True while an arm-wrestling screen card is open (hides crosshair rollover prompts).
     pub armwrestle_open: bool,
     /// True while an arm-wrestling bout HUD owns the screen (hides player HUD and crosshair).

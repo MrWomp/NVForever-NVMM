@@ -284,6 +284,27 @@ fn dr_and_dt_together_reach_the_floor() {
     assert!(close(d.dealt, 4.0) && !d.armour_penetrated, "{d:?}");
 }
 
+/// `fMinDamMultiplier` is the share of a hit, and of a blast, that armour always lets
+/// through: at 0 armour can stop all of it.
+#[test]
+fn the_least_damage_through_armour_is_the_settings_share() {
+    let w = gun(20);
+    let h = HitInput { weapon: &w, projectiles: 1, condition: 1.0, ammo_effects: &[], part: HitPart::default(), power: 1.0 };
+    for (set, least) in [(None, 4.0), (Some(0.5), 10.0), (Some(0.0), 0.0), (Some(-1.0), 0.0)] {
+        let mut c = fnv_combat::CombatForms::default();
+        if let Some(share) = set {
+            c.settings.insert("fmindammultiplier".into(), fnv_sim::settings::Setting::Float(share));
+        }
+        let t = CombatTuning { dt_floor: CombatTuning::floor_of(&c), ..CombatTuning::default() };
+        let on = |dt: f32, dr: f32| damage::hit(&Rules::defaults(), &t, &h, &skilled(), &Target { dt, dr, ..Target::default() }, &NoPerks, &NoPerks, 0.99);
+        let stopped = on(50.0, 30.0);
+        assert!(close(stopped.dealt, least) && !stopped.armour_penetrated, "{set:?}: {stopped:?}");
+        assert!(close(damage::blast_hit(&Rules::defaults(), &t, 20.0, 50.0, 0.0, &NoPerks, &NoPerks).dealt, least), "{set:?}: a blast");
+        // What gets through on its own is not touched.
+        assert!(close(on(4.0, 0.0).dealt, 16.0), "{set:?}");
+    }
+}
+
 #[test]
 fn shotgun_damage_is_shared() {
     let d = hit(&gun(100), 14, &skilled(), &Target::default(), &[], HitPart::default(), 0.99);
@@ -415,9 +436,28 @@ fn knockdown_knockback_explosion_falloff() {
     assert!(close(damage::knockback_force(&r, 10.0, 5.0), 90.0));
     let t = CombatTuning::default();
     assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 0.0), 100.0));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 62.5));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 25.0));
+    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 75.0));
+    assert_eq!(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 0.0);
     assert_eq!(damage::explosion_damage(&t, 100.0, 400.0, 401.0), 0.0);
+}
+
+/// The original's Health lost at a distance from where the target stands, no armor, Normal
+/// (#11176, combat-rules.md §11): (damage, radius), then distance and loss.
+#[test]
+fn a_blast_falls_off_as_measured_in_the_original() {
+    let t = CombatTuning::default();
+    type Readings = [(f32, f32)];
+    let measured: [(f32, f32, &Readings); 2] = [
+        (125.0, 900.0, &[(64.0, 124.37), (136.0, 122.14), (233.9, 116.56), (306.8, 110.48), (454.5, 93.12), (603.4, 68.81), (752.7, 37.56), (852.4, 12.87), (892.3, 2.13), (922.2, 0.0)]),
+        (100.0, 192.0, &[(5.0, 99.93), (64.0, 88.89), (96.3, 74.83), (115.4, 63.89), (128.0, 55.56), (150.1, 38.90), (179.8, 12.33), (190.0, 2.07), (197.2, 0.0)]),
+    ];
+    for (full, radius, points) in measured {
+        for &(distance, lost) in points {
+            let ours = damage::explosion_damage(&t, full, radius, distance);
+            // The distances are rounded to 0.1.
+            assert!((ours - lost).abs() < 0.12, "{full} over {radius} at {distance}: {ours}, measured {lost}");
+        }
+    }
 }
 
 fn ops(point: u8, op: damage::PerkOp) -> damage::EntryOps {
@@ -432,9 +472,9 @@ fn a_blast_passes_the_damage_and_dt_entry_points() {
     let blast = |dt, dr, a: &dyn damage::PerkHooks, d: &dyn damage::PerkHooks| damage::blast_hit(&r, &t, 100.0, dt, dr, a, d);
     let demolition = ops(CALCULATE_WEAPON_DAMAGE, Mul(1.2));
     let deck = ops(MODIFY_DAMAGE_THRESHOLD_DEFENDER, Add(25.0));
-    // Without perks: DT off the damage, then DR (a blast's own order, [`damage::blast_hit`]).
+    // Without perks: DR off the damage, then DT, as for a hit (DT first would be 72).
     let plain = blast(10.0, 20.0, &NoPerks, &NoPerks);
-    assert!(close(plain.modified, 100.0) && close(plain.dt, 10.0) && close(plain.dealt, 72.0), "{plain:?}");
+    assert!(close(plain.modified, 100.0) && close(plain.dt, 10.0) && close(plain.dealt, 70.0), "{plain:?}");
     assert!(close(blast(0.0, 0.0, &NoPerks, &NoPerks).dealt, 100.0));
     // The damage perk comes before the defender's DT: 100 x 1.2 - 25.
     let both = blast(0.0, 0.0, &demolition, &deck);
@@ -443,11 +483,27 @@ fn a_blast_passes_the_damage_and_dt_entry_points() {
     let surgeon = ops(MODIFY_DAMAGE_THRESHOLD_ATTACKER, Set(10.0));
     assert!(close(blast(25.0, 0.0, &surgeon, &NoPerks).dealt, 85.0));
     assert!(close(blast(4.0, 0.0, &surgeon, &NoPerks).dt, 0.0));
-    // The DT floor holds with a perk's DT; DR scales what is left, under its cap.
+    // The DT floor holds with a perk's DT; DR has its cap, and the floor holds against it too.
     let floor = blast(0.0, 0.0, &NoPerks, &ops(MODIFY_DAMAGE_THRESHOLD_DEFENDER, Add(500.0)));
     assert!(close(floor.dealt, 100.0 * t.dt_floor), "{floor:?}");
     let capped = blast(0.0, 500.0, &NoPerks, &NoPerks);
-    assert!(close(capped.dr, r.max_armor_rating) && close(capped.dealt, 100.0 * (1.0 - r.max_armor_rating / 100.0)), "{capped:?}");
+    assert!(close(capped.dr, r.max_armor_rating) && close(capped.dealt, 100.0 * t.dt_floor), "{capped:?}");
+}
+
+/// The blasts measured in the original without JIP LN's patches: a frag grenade's (125 on a
+/// bare target) and a frag mine's (100), at the DR and DT the test set
+/// (docs/spec-notes/damage-armour.md §2, #10893).
+#[test]
+fn a_blast_takes_dr_before_dt_and_dr_spares_the_floor() {
+    let (r, t) = (Rules::defaults(), CombatTuning::default());
+    let measured = [
+        (125.0, 0.0, 0.0, 125.0), (125.0, 50.0, 0.0, 62.5), (125.0, 0.0, 20.0, 105.0), (125.0, 50.0, 20.0, 42.5), (125.0, 0.0, 200.0, 25.0), (125.0, 50.0, 200.0, 25.0),
+        (100.0, 0.0, 0.0, 100.0), (100.0, 50.0, 0.0, 50.0), (100.0, 0.0, 20.0, 80.0), (100.0, 50.0, 20.0, 30.0), (100.0, 0.0, 200.0, 20.0), (100.0, 50.0, 200.0, 20.0),
+    ];
+    for (damage, dr, dt, lost) in measured {
+        let d = damage::blast_hit(&r, &t, damage, dt, dr, &NoPerks, &NoPerks);
+        assert!(close(d.dealt, lost), "{damage} at DR {dr}, DT {dt}: {} of {lost}", d.dealt);
+    }
 }
 
 #[test]
@@ -1403,6 +1459,40 @@ impl CombatWorld for Scorpion {
     }
 }
 
+/// #11367: who a standing power attack meets, straight ahead, when its small step has the
+/// player as far forward as the clip is at its `Hit` key (23 units one-handed, 6.7
+/// two-handed) or where the bodies touch (44). The original's knife hit at 62 and 100 and
+/// missed at 150 and 250; the switchblade and the super sledge hit up to 150 [observed].
+/// The player's reach is the weapon's and their radius of 22 (`player_melee_reach`).
+#[test]
+fn a_standing_power_attack_reaches_as_far_as_the_originals() {
+    let (t, rules) = (CombatTuning::default(), Rules::defaults());
+    for (name, weapon, step, farthest) in [("knife", 0.5, 23.0, 100.0), ("switchblade", 1.0, 23.0, 150.0), ("super sledge", 1.0, 6.7, 150.0)] {
+        let reach = damage::melee_reach(&rules, &WeaponStats { reach: weapon, ..gun(1) }, 1.0) + 22.0;
+        for away in [62.0f32, 100.0, 150.0, 250.0] {
+            let at = f32::min(step, away - 44.0);
+            let world = Toy { actors: vec![(7, [away, 0.0, 64.0], 22.0)], fence: false, wall: None };
+            let hit = !swing_reaching(&world, &t, [at, 0.0, 112.0], 0.0, [1.0, 0.0, 0.0], reach, 1).is_empty();
+            assert_eq!(hit, away <= farthest, "{name} at {away}");
+        }
+    }
+}
+
+/// #11386: the player's ordinary blows with the Fists and with a knife hit somebody 62 to 98
+/// units straight ahead and miss at 102 [observed: the original, every 4 units, twice each].
+#[test]
+fn the_fists_reach_as_far_as_a_knife() {
+    let (t, rules) = (CombatTuning::default(), Rules::defaults());
+    for weapon in [0.0, 0.5] {
+        let reach = damage::melee_reach(&rules, &WeaponStats { reach: weapon, ..gun(1) }, 1.0) + 22.0;
+        for away in (62..=102).step_by(4) {
+            let world = Toy { actors: vec![(7, [away as f32, 0.0, 64.0], 22.0)], fence: false, wall: None };
+            let hit = !swing_reaching(&world, &t, [0.0, 0.0, 112.0], 0.0, [1.0, 0.0, 0.0], reach, 1).is_empty();
+            assert_eq!(hit, away < 102, "Reach {weapon} at {away}");
+        }
+    }
+}
+
 #[test]
 fn a_swing_reaches_a_low_creature_whose_bounds_centre_is_in_the_air() {
     let t = CombatTuning::default();
@@ -1416,9 +1506,8 @@ fn a_swing_reaches_a_low_creature_whose_bounds_centre_is_in_the_air() {
 }
 
 /// A grenade beside a giant radscorpion: the centre of its bounds high over its back and
-/// past the radius, its body (an aim point) close by. It is caught, at its body's
-/// distance; one whose body only reaches into the radius takes the edge's damage; a wall
-/// still shields it.
+/// past the radius, its body (an aim point) close by. It is caught; one with every part
+/// beyond the radius is not; a wall still shields it.
 #[test]
 fn a_blast_catches_a_big_creature_by_its_body() {
     let t = CombatTuning::default();
@@ -1428,9 +1517,39 @@ fn a_blast_catches_a_big_creature_by_its_body() {
     assert_eq!(b.len(), 1);
     assert!(b[0].damage > 50.0, "{b:?}");
     let edge = blast(&world(false, None), &t, &e, [40.0, 0.0, 0.0], None);
-    assert_eq!(edge.len(), 1);
-    assert!(close(edge[0].damage, 25.0), "{edge:?}");
+    assert!(edge.is_empty(), "{edge:?}");
     assert!(blast(&world(true, Some(80.0)), &t, &e, [40.0, 0.0, 0.0], None).is_empty());
+}
+
+/// Two actors that stand 100 units from the blast: one small, one whose body reaches over it.
+struct Standing(Toy);
+
+impl CombatWorld for Standing {
+    fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit> {
+        self.0.ray(from, to, ignore)
+    }
+
+    fn actors_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)> {
+        self.0.actors_near(point, radius)
+    }
+
+    fn stands_at(&self, actor: ActorId) -> Option<V3> {
+        Some(if actor == 7 { [100.0, 0.0, 0.0] } else { [-100.0, 0.0, 0.0] })
+    }
+}
+
+/// A blast's distance is to where a living actor stands, whatever its size (#11176).
+#[test]
+fn a_blast_is_measured_to_where_the_target_stands() {
+    let t = CombatTuning::default();
+    let world = Standing(Toy { actors: vec![(7, [100.0, 0.0, 60.0], 20.0), (8, [-30.0, 0.0, 60.0], 90.0)], fence: false, wall: None });
+    let e = ExplosionStats { damage: 100.0, radius: 200.0, ..ExplosionStats::default() };
+    let hits = blast(&world, &t, &e, [0.0; 3], None);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| close(h.distance, 100.0) && close(h.damage, 75.0)), "{hits:?}");
+    // Its body reaches in, it stands outside: nothing.
+    let short = ExplosionStats { radius: 95.0, ..e };
+    assert!(blast(&world, &t, &short, [0.0; 3], None).is_empty());
 }
 
 /// A living actor and a corpse that has no hit volume (a ragdoll's, #2346): the corpse is
@@ -1565,12 +1684,12 @@ fn cleared_blasts_keep_cover_ceiling_and_radius_checks() {
     let ceiling_contact = BlastSurfaces { planes: vec![([0.0, 0.0, -1.0], 0.0)], ..ground };
     assert!(blast(&ceiling_contact, &t, &e, [0.0, 0.0, 0.01], Some([0.0, 0.0, -1.0])).is_empty(), "no visibility from above a contacted ceiling");
     // Moving the LOS origin must neither admit an actor outside the physical radius
-    // nor change the edge damage for one exactly on it.
+    // nor change the damage of one near the edge.
     let at = [0.0, 0.0, 0.01];
-    let edge = BlastSurfaces { actor: [300.0, 0.0, 0.01], ..ground.clone() };
+    let edge = BlastSurfaces { actor: [285.0, 0.0, 0.01], ..ground.clone() };
     let hits = blast(&edge, &t, &e, at, Some(up));
     assert_eq!(hits.len(), 1);
-    assert!(close(hits[0].damage, 25.0));
+    assert!(close(hits[0].damage, 9.75), "{hits:?}");
     let outside = BlastSurfaces { actor: [300.01, 0.0, 0.01], ..edge };
     assert!(blast(&outside, &t, &e, at, Some(up)).is_empty());
     for invalid in [None, Some([0.0; 3]), Some([f32::NAN, 0.0, 1.0]), Some([0.0, f32::INFINITY, 1.0]), Some([f32::MAX; 3])] {
@@ -1938,6 +2057,35 @@ fn a_thrown_grenade_loses_energy_on_every_surface_whatever_the_restitution() {
     }
 }
 
+/// `fGrenadeFriction` slows a grenade's roll: at the base game's 5 as fitted, at a mod's 2000
+/// it stays where it lands, on a slope too, and it still goes off by its fuse.
+#[test]
+fn a_thrown_grenades_roll_follows_the_friction_setting() {
+    let frag = ProjectileStats { alt_trigger_timer: 2.5, ..proj("Lobber", &["Explosion", "Alt. Trigger"], 1900.0, 1.0) };
+    // How far it goes from where it first touches to where it goes off.
+    let slide = |friction: f32, normal: V3| {
+        let t = CombatTuning { grenade_restitution: -1000.0, grenade_friction: friction, ..CombatTuning::default() };
+        let world = Planes(vec![([0.0; 3], vec::normalize(normal))]);
+        let mut g = Projectile::spawn(&frag, Some(BOOM), [0.0, 0.0, 120.0], [1.0, 0.0, 0.0], Some(1), G, &t);
+        for _ in 0..180 {
+            if let Some(ProjEvent::Explode { point, .. }) = g.step(&world, 1.0 / 60.0).last() {
+                return vec::len(vec::sub(*point, g.first_contact.unwrap().0));
+            }
+        }
+        panic!("friction {friction}: its fuse sets it off");
+    };
+    let flat = [0.0, 0.0, 1.0];
+    let base = slide(5.0, flat);
+    assert!(base > 1000.0, "as before: {base}");
+    assert_eq!(slide(CombatTuning::default().grenade_friction, flat), base);
+    assert_eq!(slide(f32::NAN, flat), base, "no number: the base game's");
+    assert!(slide(50.0, flat) < 0.6 * base, "ten times the friction");
+    for ground in [flat, [0.36, 0.0, 1.0], [-0.36, 0.0, 1.0]] {
+        assert!(slide(2000.0, ground) < 60.0, "{ground:?}: {}", slide(2000.0, ground));
+    }
+    assert!(slide(0.0, flat) > base && slide(-3.0, flat) == slide(0.0, flat));
+}
+
 /// A pond on the toy floor: water 50 deep (its surface at z = 50) from x = 300 on.
 struct Pond(Toy);
 
@@ -2038,7 +2186,7 @@ fn melee_swing_and_blast() {
     let open = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: None };
     let b = blast(&open, &t, &e, [0.0, 0.0, 30.0], None);
     assert_eq!(b.len(), 1);
-    assert!(close(b[0].damage, 62.5) && close(b[0].push[0], 1.0));
+    assert!(close(b[0].damage, 75.0) && close(b[0].push[0], 1.0));
     // A wall between the blast and the actor shields it, unless the EXPL ignores LOS.
     let walled = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: Some(100.0) };
     assert!(blast(&walled, &t, &e, [0.0, 0.0, 30.0], None).is_empty());
@@ -2148,20 +2296,20 @@ fn melee_reach_power_and_block() {
     let knife = WeaponStats { anim_type: Some("Melee (1 Hand)".into()), reach: 0.5, ..gun(10) };
     let fists = WeaponStats { anim_type: Some("Hand to Hand".into()), reach: 0.0, ..gun(0) };
     assert!(close(damage::melee_reach(&r, &knife, 1.0), 0.5 * r.combat_distance));
-    // A reach of 0 (the Fists) counts as 1.
-    assert!(close(damage::melee_reach(&r, &fists, 1.0), r.combat_distance));
+    // The Fists, a reach of 0, reach as far as a knife [observed: #11386].
+    assert!(close(damage::melee_reach(&r, &fists, 1.0), damage::melee_reach(&r, &knife, 1.0)));
     // V.A.T.S. (issue #2656): the swing's reach doubled, at most 300 [documented: GECK wiki
     // "VATS Settings", fVATSMeleeReachMult 2, fVATSMeleeMaxDistance 300].
     assert!(close(r.vats_melee_reach_mult, 2.0) && close(r.vats_melee_max_distance, 300.0));
     assert!(close(damage::vats_melee_reach(&r, &knife, 1.0), 107.0));
-    assert!(close(damage::vats_melee_reach(&r, &fists, 1.0), 214.0));
+    assert!(close(damage::vats_melee_reach(&r, &fists, 1.0), 107.0));
     let pipe = WeaponStats { anim_type: Some("Melee (2 Hand)".into()), reach: 1.25, ..gun(10) };
     assert!(close(damage::vats_melee_reach(&r, &pipe, 1.0), 267.5));
     let long = WeaponStats { reach: 1.5, ..pipe.clone() };
     assert!(close(damage::vats_melee_reach(&r, &long, 1.0), 300.0), "capped");
     let mut far = Rules::defaults();
     (far.vats_melee_reach_mult, far.vats_melee_max_distance) = (6.0, 1000.0);
-    assert!(close(damage::vats_melee_reach(&far, &fists, 1.0), 642.0), "the settings are read");
+    assert!(close(damage::vats_melee_reach(&far, &fists, 1.0), 321.0), "the settings are read");
     // A power attack multiplies the base before armour, by its direction's setting.
     let a = Attacker { strength: 10.0, ..skilled() };
     let power = fnv_combat::melee::PowerDir::Stand.damage(&r);
@@ -2340,7 +2488,11 @@ fn the_radius_buff_keeps_the_inner_part_whole() {
     let t = CombatTuning { explosion_inner: 0.3, explosion_inner_edge: 0.2, ..CombatTuning::default() };
     assert_eq!(fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 20.0), 100.0);
     assert!((fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 100.0) - 20.0).abs() < 1e-3);
-    assert!((fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, 100.0) - 25.0).abs() < 1e-3);
+    // Never weaker than without it.
+    for d in 0..=100 {
+        let d = d as f32;
+        assert!(fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, d) >= fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, d) - 1e-3, "{d}");
+    }
 }
 
 /// #3023: a weapon whose Ammo Use is 0 (the Laser Detonator: automatic, a clip of one, Fire

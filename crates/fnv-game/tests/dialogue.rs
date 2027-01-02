@@ -30,6 +30,8 @@ mod response_pause;
 mod unsaid_say_to;
 #[path = "dialogue/topic_without_lines.rs"]
 mod topic_without_lines;
+#[path = "dialogue/line_speaker.rs"]
+mod line_speaker;
 
 const G_OUT: u32 = 0x800;
 const G_GATE: u32 = 0x801;
@@ -892,6 +894,8 @@ fn fixture_bytes(bytes: &[u8]) -> Fixture {
 }
 
 fn fixture_plugins(plugins: &[(&[u8], &str)]) -> Fixture {
+    // For the tests that use the script runner, which installs nothing (#11259).
+    fnv_extender::install();
     let plugins: Vec<Plugin> = plugins.iter().map(|(bytes, name)| Plugin::parse(bytes, (*name).into()).unwrap()).collect();
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
@@ -1742,6 +1746,23 @@ fn shared_only_quests_follow_qsti_order_before_index_order() {
     let source = [(0xB90, QEQ), (0xB91, QEQ), (0xB92, QA), (0xB93, QA)].into_iter().map(|(id, quest)| L { id, quest, ..L::default() }).collect();
     let f = shared_order_fixture(listing, source);
     assert_eq!(f.data.lines_tried(FormId(0xB80)), [0xB90, 0xB91, 0xB92, 0xB93].map(FormId));
+}
+
+/// A quest with no own line in the topic: its shared lines are put in one after another as
+/// the record stores them, so indices at or past the end of the list so far leave them in
+/// stored order (dialogue.md §1.2; the numbers are made up).
+#[test]
+fn shared_lines_keep_their_stored_order_when_their_indices_pass_the_list() {
+    for (indices, order) in [
+        ([7, 8, 3, 12], [0xB90, 0xB91, 0xB92, 0xB93]),
+        ([5, 6, 5, 6], [0xB90, 0xB91, 0xB92, 0xB93]),
+        ([1, 0, 1, 0], [0xB93, 0xB91, 0xB92, 0xB90]), // A place inside the list still counts.
+    ] {
+        let pairs: Vec<_> = indices.into_iter().zip(0xB90..).map(|(index, id)| (QA, id, index)).collect();
+        let listing = topic_sharing(0xB80, "SharedOrder", "Listing", topic_type::TOPIC, 0, 50.0, &pairs, vec![]);
+        let f = shared_order_fixture(listing, (0xB90..0xB94).map(|id| L { id, quest: QA, ..L::default() }).collect());
+        assert_eq!(f.data.lines_tried(FormId(0xB80)), order.map(FormId), "{indices:?}");
+    }
 }
 
 #[test]

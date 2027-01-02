@@ -63,7 +63,7 @@
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
 //!   (default: the current folder).
-//! - `NVF_PLAY_TEST_FACE=<seconds:reference FormID hex,...>`: at each time, put the player
+//! - `NVF_PLAY_TEST_FACE=<seconds:reference,...>` (a FormID in hex, else an editor ID): at each time, put the player
 //!   [`FACE_DISTANCE`] units in front of the reference, by the arrival rule, facing it
 //!   level. In front: towards the door's own arrival point (where its partner door's XTEL
 //!   puts travellers, so on the side the door is used from), else towards the player. A
@@ -558,14 +558,10 @@ fn shots(v: &str, dir: &Path) -> Vec<(f32, PathBuf)> {
         .collect()
 }
 
-/// `"14:116424, 30:0x13BB0D"` → (time, reference); bad entries are skipped.
-fn faces(v: &str) -> Vec<(f32, FormId)> {
-    v.split(',')
-        .filter_map(|e| {
-            let (t, id) = e.trim().split_once(':')?;
-            Some((t.trim().parse().ok()?, id.trim().parse().ok()?))
-        })
-        .collect()
+/// The reference `NVF_PLAY_TEST_FACE` names: a FormID where it can be read as one, else an
+/// editor ID.
+fn faced(name: &str, refs: &fnv_sim::RefTable) -> Option<FormId> {
+    name.parse().ok().or_else(|| refs.edids.get(&name.to_ascii_lowercase()).copied())
 }
 
 /// The ones of `due` whose time has come (removed from it), in time order.
@@ -928,7 +924,7 @@ pub(crate) fn wait_crossings(
 #[derive(Resource, Default)]
 struct Aids {
     shots: Vec<(f32, PathBuf)>,
-    face: Vec<(f32, FormId)>,
+    face: Vec<(f32, String)>,
     looks: Vec<(f32, (f32, f32))>,
     gotos: Vec<(f32, [f32; 3])>,
     moves: Vec<(f32, MoveIntent)>,
@@ -1017,7 +1013,10 @@ pub(crate) fn setup(app: &mut App) {
         aids.shots = shots(&v, &dir);
     }
     if let Some(v) = var("NVF_PLAY_TEST_FACE") {
-        aids.face = faces(&v);
+        match timed(&v) {
+            Ok(f) => aids.face = f.into_iter().map(|(s, r)| (s, r.to_string())).collect(),
+            Err(e) => warn!("NVF_PLAY_TEST_FACE: {e}"),
+        }
     }
     if let Some(v) = var("NVF_PLAY_TEST_LOOK") {
         match timed(&v).and_then(|items| items.into_iter().map(|(s, r)| look_angles(r).map(|a| (s, a))).collect()) {
@@ -1395,7 +1394,11 @@ fn one_colour(pixels: &[u8], width: usize, height: usize) -> (u32, u8) {
 
 fn face_reference(time: crate::pause::AidTime, mut aids: ResMut<Aids>, sim: Res<SimState>, mut phys: ResMut<PhysState>, mut player: ResMut<Player>) {
     // The stage's clock (`AidTime::stage_secs`): nothing is due before it starts.
-    for id in take_due(&mut aids.face, time.stage_secs().unwrap_or(f32::NEG_INFINITY)) {
+    for name in take_due(&mut aids.face, time.stage_secs().unwrap_or(f32::NEG_INFINITY)) {
+        let Some(id) = faced(&name, sim.refs) else {
+            warn!("test aid: face {name}: unknown reference");
+            continue;
+        };
         let Some(at) = sim.world.peek(id).map(|s| s.pos).or_else(|| sim.refs.get(id).map(|p| p.pos)) else {
             warn!("test aid: face {id}: unknown reference");
             continue;
@@ -1736,7 +1739,9 @@ mod tests {
             shots("6, 12.5,x, 7:C:/a/b.png", dir),
             vec![(6.0, dir.join("play-6s.png")), (12.5, dir.join("play-12.5s.png")), (7.0, PathBuf::from("C:/a/b.png"))]
         );
-        assert_eq!(faces("14:116424, 30:0x13BB0D, bad"), vec![(14.0, FormId(0x116424)), (30.0, FormId(0x13BB0D))]);
+        let mut refs = fnv_sim::RefTable::default();
+        refs.edids.insert("ownedref".into(), FormId(0x801));
+        assert_eq!(["116424", "0x13BB0D", "OwnedREF", "nobody"].map(|n| faced(n, &refs)), [Some(FormId(0x116424)), Some(FormId(0x13BB0D)), Some(FormId(0x801)), None]);
         let mut due = vec![(2.0, 'b'), (1.0, 'a')];
         assert_eq!(take_due(&mut due, 1.5), vec!['a']);
         assert_eq!(take_due(&mut due, 1.6), Vec::<char>::new());
